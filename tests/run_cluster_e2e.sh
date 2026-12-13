@@ -286,9 +286,10 @@ PYEOF
     pid1=""
 
     # Poll until node2 auto-promotes to view=1 leader (deterministic lowest live ID = 2)
-    python3 - "$h2" "$h3" <<'PYEOF'
+    python3 - "$h2" "$h3" "$tmpdir/n2.log" "$tmpdir/n3.log" <<'PYEOF'
 import base64, http.client, json, sys, time
 h2, h3 = map(int, sys.argv[1:3])
+n2log, n3log = sys.argv[3], sys.argv[4]
 def req(port, m, p, b=None, t=None):
     hdrs = {"Host": f"127.0.0.1:{port}"}
     if t: hdrs["Authorization"] = f"Bearer {t}"
@@ -308,6 +309,11 @@ for _ in range(40):
             elected = True
             break
     time.sleep(0.15)
+if not elected:
+    print("=== n2.log ===", open(n2log).read())
+    print("=== n3.log ===", open(n3log).read())
+    st, d = req(h2, "GET", "/cluster/members", None, tok2)
+    print("=== n2 /cluster/members ===", st, d.decode())
 assert elected, "node2 did not auto-elect after primary SIGKILL!"
 # Verify zero split-brain: node3 MUST remain follower!
 tok3 = json.loads(req(h3, "POST", "/users/login", {"username": "iggy", "password": "iggy"})[1])["access_token"]["token"]

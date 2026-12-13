@@ -644,7 +644,11 @@ fn cluster_tick_step(db: const kboot_orm::Db&, auto_failover: bool,
                             needs_catchup = false;
                             write_stderr(str("kmq cluster: quorum-elected node=", local_id, " as primary at view=", new_v, " (votes=", votes, ")\n"));
                         }
+                    } else {
+                        write_stderr(str("kmq cluster: view-change vote short node=", local_id, " cand_view=", cand_view, " log=", cand_log_len, " votes=", votes, "/", g_srv_ctx.cluster.quorum, "\n"));
                     }
+                } else {
+                    write_stderr(str("kmq cluster: self-vote rejected node=", local_id, " cand_view=", cand_view, " log=", cand_log_len, " local_v=", self_v, "\n"));
                 }
             }
         }
