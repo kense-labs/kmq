@@ -445,8 +445,19 @@ fn cmd_login_user(db: const kboot_orm::Db&, username: const u8[:], password: con
     var u = identity_ctx::UserAggregate { .. };
     let found, qerr = qry_get_user_by_name(db, username, u);
     if kboot_ddd::is_err(qerr) { return qerr; }
-    if !found || !crypto_kmq::verify_password(password, u.password_hash[..]) {
+    if !found {
         return identity_ctx::err_iggy(identity_ctx::ERR_INVALID_CREDENTIALS, "invalid username or password");
+    }
+    var cred_in: u8[>..] = [];
+    cred_in.append(u.password_hash[..]);
+    cred_in.push(0);
+    cred_in.append(password);
+    let cred_dig = kboot_auth::sha256(cred_in[..]);
+    if !hot_engine::check_pw_cache(db, u.user_id, cred_dig[..]) {
+        if !crypto_kmq::verify_password(password, u.password_hash[..]) {
+            return identity_ctx::err_iggy(identity_ctx::ERR_INVALID_CREDENTIALS, "invalid username or password");
+        }
+        hot_engine::put_pw_cache(db, u.user_id, cred_dig[..]);
     }
     let aerr = identity_ctx::user_can_authenticate(u);
     if kboot_ddd::is_err(aerr) { return aerr; }

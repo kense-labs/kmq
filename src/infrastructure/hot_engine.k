@@ -23,6 +23,7 @@ import src.infrastructure.segment_store;
 
 let MAX_JWT_CACHE: i64       = 128;
 let MAX_USER_CACHE: i64      = 128;
+let MAX_PW_CACHE: i64        = 16;
 let MAX_TOPIC_CACHE: i64     = 128;
 let MAX_HOT_PARTITIONS: i64  = 256;
 let HOT_PART_BUCKETS: i64    = 512;
@@ -122,10 +123,18 @@ struct UserCacheEntry {
     user: identity_ctx::UserAggregate = identity_ctx::UserAggregate { .. },
 }
 
+struct PwCacheEntry {
+    active: bool = false,
+    user_id: u32 = 0,
+    digest: u8[32] = [0; 32],
+}
+
 var g_jwt_cache: JwtCacheEntry[128] = [JwtCacheEntry { .. }; 128];
 var g_jwt_next: i64 = 0;
 var g_user_cache: UserCacheEntry[128] = [UserCacheEntry { .. }; 128];
 var g_user_next: i64 = 0;
+var g_pw_cache: PwCacheEntry[16] = [PwCacheEntry { .. }; 16];
+var g_pw_next: i64 = 0;
 
 // 3. Topic Topology Cache
 struct TopicCacheEntry {
@@ -273,6 +282,8 @@ fn clear_all_caches() {
     g_jwt_next = 0;
     for i in MAX_USER_CACHE { g_user_cache[i] = UserCacheEntry { .. }; }
     g_user_next = 0;
+    for i in MAX_PW_CACHE { g_pw_cache[i] = PwCacheEntry { .. }; }
+    g_pw_next = 0;
     for i in MAX_TOPIC_CACHE { g_topic_cache[i] = TopicCacheEntry { .. }; }
     g_topic_next = 0;
     for i in MAX_HOT_PARTITIONS {
@@ -428,9 +439,31 @@ fn put_user_cache(db: const kboot_orm::Db&, user: const identity_ctx::UserAggreg
     };
 }
 
+fn check_pw_cache(db: const kboot_orm::Db&, user_id: u32, digest: const u8[:]) -> bool {
+    bind_db(db);
+    if digest.len != 32 { return false; }
+    for i in MAX_PW_CACHE {
+        if g_pw_cache[i].active && g_pw_cache[i].user_id == user_id && g_pw_cache[i].digest[..] == digest {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn put_pw_cache(db: const kboot_orm::Db&, user_id: u32, digest: const u8[:]) {
+    bind_db(db);
+    if digest.len != 32 { return; }
+    let idx = g_pw_next % MAX_PW_CACHE;
+    g_pw_next += 1;
+    g_pw_cache[idx].active = true;
+    g_pw_cache[idx].user_id = user_id;
+    for j in 32 { g_pw_cache[idx].digest[j] = digest[j]; }
+}
+
 fn invalidate_auth_cache() {
     for i in MAX_JWT_CACHE { g_jwt_cache[i].active = false; }
     for i in MAX_USER_CACHE { g_user_cache[i].active = false; }
+    for i in MAX_PW_CACHE { g_pw_cache[i].active = false; }
 }
 
 // ---------------------------------------------------------------------------
