@@ -11,21 +11,22 @@
 | **TCP 256B VSR Binary** | `:8090` | 256-byte VSR `RequestHeader`/`ReplyHeader`/`EvictionHeader`, Result-Framed replies, 61 active commands, retired command rejection, live `POLL_MESSAGES_DEFERRED` (`106`) & `CANCEL_DEFERRED_REQUEST` (`108`). |
 | **WebSocket 256B VSR** | `:8092` | RFC 6455 handshake (`SHA-1` Accept key), masked binary VSR framing, `PING`/`PONG` heartbeat. |
 | **Storage Engine** | Disk + SQLite WAL | Iggy segment `.log` + 24B sparse `.index` + `XxHash3_64` bitrot detection + crash-recovery tail truncation + optional `KMQE1` Encrypt-then-MAC encryption-at-rest. |
-| **Multi-Node VSR Cluster** | `--peers`, `--quorum` | Physical TCP 256B VSR replication from Primary to Followers, follower write fencing (`503 not_leader`), live view-change promotion (`POST /cluster/promote` & `kmq cluster promote`), quorum loss safety (`503 quorum_unavailable`). |
+| **Multi-Node VSR Cluster** | `--peers`, `--quorum`, `--auto-failover` | Physical TCP 256B VSR replication, follower write fencing (`503 not_leader`), manual & deterministic automatic heartbeat leader election, returning old-primary higher-view step-down & automatic catch-up sync, quorum loss safety (`503 quorum_unavailable`). |
 | **Streaming Semantics** | All Protocols | Balanced / PartitionId / MessagesKey (`xxhash32`) partitioning, 7 polling strategies, idempotent producer epoch fencing + dedup, cooperative consumer group rebalancing + generation fencing. |
 
 ## Quickstart
 
 ```bash
-# Run lockfile check, audit, 15 unit tests, zero-warning -O2 build, multi-protocol + 3-node cluster E2E, and 9-spec TLA+ verification
+# Run lockfile check, audit, 15 unit tests, zero-warning -O2 build, 100% full-platform E2E + 3-node cluster E2E, and 10-spec TLA+ verification
 make all
 
 # Individual targets
-make test         # 15 unit tests across domain, infrastructure, application, interfaces
-make build        # Compile ./build/kmq (-O2, 0 warnings)
-make e2e          # Live multi-protocol E2E + 3-node physical VSR cluster E2E (supports RUNS=3 CLUSTER_RUNS=2)
-make e2e-cluster  # Live 3-node VSR replication, follower fencing, SIGKILL failover, quorum loss E2E
-make verify       # 9 TLA+ specs / 34 invariants (Base + +1 + 34/34 mutants + 0 escape hatches)
+make test          # 15 unit tests across domain, infrastructure, application, interfaces
+make build         # Compile ./build/kmq (-O2, 0 warnings)
+make e2e           # Live multi-protocol E2E + 3-node cluster/auto-failover E2E + 100% surface coverage audit (>=95% gate)
+make e2e-cluster   # Live 3-node VSR replication, follower fencing, SIGKILL manual & auto-failover, returning-node catch-up, quorum loss
+make e2e-coverage  # Full-platform surface coverage ledger (52/52 HTTP, 61/61 VSR, 21/21 CLI, 21/21 Engine/Security/Chaos = 100.0%)
+make verify        # 10 TLA+ specs / 38 invariants (Base + +1 + 38/38 mutants + 0 escape hatches)
 ```
 
 ### Running the Server & CLI

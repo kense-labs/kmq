@@ -7,7 +7,7 @@ cd "$ROOT"
 export PATH="/opt/homebrew/opt/openjdk/bin:$PATH"
 export TLA2TOOLS_JAR="${TLA2TOOLS_JAR:-/Volumes/GXF-Q-8T/kense/kact/build/tla2tools.jar}"
 SCRIPTS="${DMOKA_TLA_SCRIPTS:-/Users/roylin/.gemini/config/plugins/dmoka-skills/skills/model-check-design/scripts}"
-BASE_REF="${BASE_REF:-dcbbdcecfcc5}"
+BASE_REF="${BASE_REF:-6eb8862d083b}"
 
 SPECS=(
     PartitionLogAndSegmentRoll
@@ -19,12 +19,13 @@ SPECS=(
     AuthJwtPatAndRbacSafety
     SegmentBitrotAndCrashRecovery
     MultiNodeVsrReplicationAndFailover
+    AutoElectionAndNodeCatchUp
 )
 
 TMP_CFGS="$(mktemp -d "/tmp/kmq-tla-large-XXXXXX")"
 trap 'rm -rf "$TMP_CFGS"' EXIT
 
-echo "=== KMQ Formal Verification Suite (9 TLA+ Specs / 34 Invariants, base=$BASE_REF) ==="
+echo "=== KMQ Formal Verification Suite (10 TLA+ Specs / 38 Invariants, base=$BASE_REF) ==="
 
 echo ""
 echo "--- [1/5] Code Anchor Verification (anchors.sh) ---"
@@ -145,13 +146,26 @@ INVARIANT MonotonicClusterView
 INVARIANT ReplicaLogPrefixMatchesPrimary
 CFG
 
+cat > "$TMP_CFGS/AutoElectionAndNodeCatchUp.large.cfg" <<'CFG'
+SPECIFICATION Spec
+CONSTANTS
+    Nodes = {1, 2, 3, 4}
+    Quorum = 3
+    MaxView = 2
+    MaxEntries = 3
+INVARIANT AtMostOneLeaderPerView
+INVARIANT OldLeaderStepsDownOnHigherView
+INVARIANT CatchUpPreservesLogPrefix
+INVARIANT NoDataLossAfterFullRecovery
+CFG
+
 for s in "${SPECS[@]}"; do
     echo "[$s — +1 size]"
     "$SCRIPTS/model-check-design.sh" "specs/tla/$s.tla" --config "$TMP_CFGS/$s.large.cfg" | grep -E "states:|actions|VERDICT:|reason:"
 done
 
 echo ""
-echo "--- [4/5] Able-to-Fail Mutant Proofs (All 34 Invariants) ---"
+echo "--- [4/5] Able-to-Fail Mutant Proofs (All 38 Invariants) ---"
 run_mutant() {
     local label="$1" spec="$2" cfg="$3" line="$4" from="$5" to="$6"
     echo "[$label]"
@@ -306,9 +320,26 @@ run_mutant "MultiNodeVsrReplicationAndFailover / ReplicaLogPrefixMatchesPrimary"
     specs/tla/MultiNodeVsrReplicationAndFailover.tla specs/tla/MultiNodeVsrReplicationAndFailover.cfg 54 \
     "logLen' = [logLen EXCEPT ![f] = logLen[f] + 1]" "logLen' = [logLen EXCEPT ![f] = logLen[l] + 1]"
 
+# 10. AutoElectionAndNodeCatchUp (4 invariants)
+run_mutant "AutoElectionAndNodeCatchUp / AtMostOneLeaderPerView" \
+    specs/tla/AutoElectionAndNodeCatchUp.tla specs/tla/AutoElectionAndNodeCatchUp.cfg 63 \
+    'LET nv == view[f] + 1' 'LET nv == 0'
+
+run_mutant "AutoElectionAndNodeCatchUp / OldLeaderStepsDownOnHigherView" \
+    specs/tla/AutoElectionAndNodeCatchUp.tla specs/tla/AutoElectionAndNodeCatchUp.cfg 80 \
+    'IF view[l] > view[n]' 'IF FALSE'
+
+run_mutant "AutoElectionAndNodeCatchUp / CatchUpPreservesLogPrefix" \
+    specs/tla/AutoElectionAndNodeCatchUp.tla specs/tla/AutoElectionAndNodeCatchUp.cfg 93 \
+    "logLen' = [logLen EXCEPT ![f] = logLen[f] + 1]" "logLen' = [logLen EXCEPT ![f] = logLen[l] + 1]"
+
+run_mutant "AutoElectionAndNodeCatchUp / NoDataLossAfterFullRecovery" \
+    specs/tla/AutoElectionAndNodeCatchUp.tla specs/tla/AutoElectionAndNodeCatchUp.cfg 41 \
+    "committedLen' = logLen[l] + 1" "committedLen' = logLen[l] + 2"
+
 echo ""
 echo "--- [5/5] Escape-Hatch Audit (escape-hatches.sh $BASE_REF) ---"
 "$SCRIPTS/escape-hatches.sh" "$BASE_REF"
 
 echo ""
-echo "=== ALL 9 TLA+ SPECS / 34 INVARIANTS FORMALLY VERIFIED (BASE + +1 + 34/34 MUTANTS + 0 ESCAPE HATCHES) ==="
+echo "=== ALL 10 TLA+ SPECS / 38 INVARIANTS FORMALLY VERIFIED (BASE + +1 + 38/38 MUTANTS + 0 ESCAPE HATCHES) ==="

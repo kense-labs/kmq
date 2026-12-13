@@ -47,7 +47,7 @@ flowchart TD
 
 ## 4. Formal Verification (TLA+ / TLC)
 
-All 9 specifications under `specs/tla/` are code-anchored to git commits (`127823fb00df` / `dcbbdcecfcc5`) via `anchors.sh`, exhaustively verified with deadlock checking enabled at both **Base** and **`+1` Larger** bounds (`model-check-design.sh`), proven non-vacuous via **34/34** planted able-to-fail mutants (`able-to-fail.sh`), and audited for **0 escape hatches** (`escape-hatches.sh`).
+All 10 specifications under `specs/tla/` are code-anchored to git commits (`127823fb00df` / `dcbbdcecfcc5` / `6eb8862d083b`) via `anchors.sh`, exhaustively verified with deadlock checking enabled at both **Base** and **`+1` Larger** bounds (`model-check-design.sh`), proven non-vacuous via **38/38** planted able-to-fail mutants (`able-to-fail.sh`), and audited for **0 escape hatches** (`escape-hatches.sh`).
 
 | # | TLA+ Spec | Invariants | Base Distinct States | `+1` Distinct States | Mutants Killed |
 | :-: | :--- | :-: | :-: | :-: | :-: |
@@ -60,4 +60,5 @@ All 9 specifications under `specs/tla/` are code-anchored to git commits (`12782
 | 7 | `AuthJwtPatAndRbacSafety.tla` | 4 | 119 | 22,033 | 4/4 |
 | 8 | `SegmentBitrotAndCrashRecovery.tla` | 4 | 66 | 132 | 4/4 |
 | 9 | `MultiNodeVsrReplicationAndFailover.tla` | 4 | 46 | 176 | 4/4 |
-| **Total** | **9 Specs** | **34** | **531** | **26,976** | **34/34** |
+| 10 | `AutoElectionAndNodeCatchUp.tla` | 4 | 75 | 791 | 4/4 |
+| **Total** | **10 Specs** | **38** | **606** | **27,767** | **38/38** |

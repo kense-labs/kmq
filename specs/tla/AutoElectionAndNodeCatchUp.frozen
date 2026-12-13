@@ -1,0 +1,18 @@
+# model-check-design freeze: spec=AutoElectionAndNodeCatchUp.tla config=AutoElectionAndNodeCatchUp.cfg at 2026-12-13T11:20Z
+# Do not edit. Weakening any line needs the user's approval and a fresh judge (references/judge.md).
+inv 8063c971563e6ffac7cf8c21d9881635751488b3b7be9272474ccdad118f0d5a AtMostOneLeaderPerView
+inv 9d00c9e7ecc98d122e868c46f081cb812cfbd3baf7368553b3d0c71842e28275 OldLeaderStepsDownOnHigherView
+inv 5453ce7984bba1a8ca3d9156c99e7d0114c339b25087f6e27930f8b4a84e1cab CatchUpPreservesLogPrefix
+inv 689453aaf862384b18285b61566c703401fd6d6f4e4d88e1a447cded92f497e8 NoDataLossAfterFullRecovery
+const Nodes {1, 2, 3}
+const Quorum 2
+const MaxView 1
+const MaxEntries 2
+action AutoElectLowestLive
+action CatchUpStep
+action CrashPrimary
+action Done
+action ObserveHigherViewStepDown
+action QuorumAppend
+action RestartOldPrimary
+deadlock on
