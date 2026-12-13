@@ -131,8 +131,9 @@ let CLI_FLAGS: const cordis_cli::Flag[30] = [
     cordis_cli::Flag { command: CMD_SERVER, name: "max-batch-bytes", kind: cordis_cli::INTEGER, value_name: "BYTES", default_value: "0", has_default: true, summary: "Optional max produce batch payload bytes (0 = default 64 MiB)" },
 ];
 
-// Global immutable server context, deferred poll slot state, and hot-reloadable TLS PKI buffers
+// Global immutable server context, DB handle, deferred poll slot state, and hot-reloadable TLS PKI buffers
 var g_srv_ctx: http_router::ServerCtx = http_router::ServerCtx { .. };
+var g_srv_db: kboot_orm::Db = kboot_orm::Db { .. };
 var g_defer_specs: binary_router::DeferredPollSpec[256] = [binary_router::DeferredPollSpec { .. }; 256];
 var g_defer_sess: binary_router::BinarySession[256] = [binary_router::BinarySession { .. }; 256];
 var g_tls_dir: u8[..255] = "";
@@ -219,7 +220,7 @@ fn process_http_frame(db: const kboot_orm::Db&, rbuf: u8[>..]&, wbuf: u8[>..]&,
     return 1;
 }
 
-async fn handle_http_conn(fd: i64, db: kboot_orm::Db) {
+async fn handle_http_conn(fd: i64) {
     hot_engine::conn_opened();
     defer hot_engine::conn_closed();
     defer net::close(fd);
@@ -231,14 +232,14 @@ async fn handle_http_conn(fd: i64, db: kboot_orm::Db) {
     var resp = kboot_http::Response { .. };
     while !is_cancelled() {
         var want_close = false;
-        var parsed = process_http_frame(db, rbuf, wbuf, req, resp, want_close);
+        var parsed = process_http_frame(g_srv_db, rbuf, wbuf, req, resp, want_close);
         while parsed == 0 {
             var n = try_read_hot(fd, rbuf, 1048576);
             if n == -2 {
                 n = await net::read_async(fd, rbuf, 1048576, 30000);
             }
             if n <= 0 { return; }
-            parsed = process_http_frame(db, rbuf, wbuf, req, resp, want_close);
+            parsed = process_http_frame(g_srv_db, rbuf, wbuf, req, resp, want_close);
         }
         if parsed < 0 {
             let _ = await net::write_async(fd, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", 5000);
@@ -279,7 +280,7 @@ fn try_hot_reload_tls_pki() {
     }
 }
 
-async fn handle_tls_conn(fd: i64, db: kboot_orm::Db) {
+async fn handle_tls_conn(fd: i64) {
     hot_engine::conn_opened();
     defer hot_engine::conn_closed();
     defer net::close(fd);
@@ -297,10 +298,10 @@ async fn handle_tls_conn(fd: i64, db: kboot_orm::Db) {
     var resp = kboot_http::Response { .. };
     while !is_cancelled() {
         var want_close = false;
-        var parsed = process_http_frame(db, rbuf, wbuf, req, resp, want_close);
+        var parsed = process_http_frame(g_srv_db, rbuf, wbuf, req, resp, want_close);
         while parsed == 0 {
             if !(await crypto_tls::receive_app_async(fd, ch, rbuf, 30000)) { return; }
-            parsed = process_http_frame(db, rbuf, wbuf, req, resp, want_close);
+            parsed = process_http_frame(g_srv_db, rbuf, wbuf, req, resp, want_close);
         }
         if parsed < 0 { break; }
         if !(await tls_write_chunked_async(fd, ch, wbuf[..])) { break; }
@@ -326,7 +327,7 @@ fn probe_deferred_slot(db: const kboot_orm::Db&, slot: i64) -> bool {
 
 // Park asynchronously for a deferred poll until new messages arrive, cancelled, or wait_timeout_ms expires.
 // Anchored in DeferredPollLifecycle.tla (`CancelledNeverCommits`, `WakeDeliversAppendedBatch`).
-async fn wait_deferred_slot_async(db: kboot_orm::Db, slot: i64, wait_ms: i64) -> bool {
+async fn wait_deferred_slot_async(slot: i64, wait_ms: i64) -> bool {
     let deadline_ns = clock_ns() + wait_ms * 1000000;
     var last_seq = messaging_service::partition_notify_seq();
     var cancelled = false;
@@ -342,7 +343,7 @@ async fn wait_deferred_slot_async(db: kboot_orm::Db, slot: i64, wait_ms: i64) ->
                 cancelled = true;
                 break;
             }
-            if probe_deferred_slot(db, slot) { break; }
+            if probe_deferred_slot(g_srv_db, slot) { break; }
         }
         if clock_ns() >= deadline_ns { break; }
         let _ = await delay_ms(10);
@@ -378,7 +379,7 @@ fn dispatch_vsr_step(db: const kboot_orm::Db&, sess: binary_router::BinarySessio
     return 1;
 }
 
-async fn handle_tcp_vsr_conn(fd: i64, db: kboot_orm::Db) {
+async fn handle_tcp_vsr_conn(fd: i64) {
     hot_engine::conn_opened();
     defer hot_engine::conn_closed();
     defer net::close(fd);
@@ -386,26 +387,26 @@ async fn handle_tcp_vsr_conn(fd: i64, db: kboot_orm::Db) {
     let _ = net::raw_set_nonblock((fd - 1) as! u64, true);
     var sess = binary_router::BinarySession { transport: cluster_ctx::TRANSPORT_TCP, .. };
     defer if sess.client_id > 0 {
-        system_service::cmd_disconnect_client(db, sess.client_id, (kboot_ddd::now_ms() as! u64) * 1000);
+        system_service::cmd_disconnect_client(g_srv_db, sess.client_id, (kboot_ddd::now_ms() as! u64) * 1000);
     };
     var rbuf: u8[>..] = [];
     var rpos: i64 = 0;
     var wbuf: u8[>..] = [];
     while !is_cancelled() {
         var dslot: i64 = -1; var dwait: i64 = 0;
-        var rc = dispatch_vsr_step(db, sess, rbuf, rpos, wbuf, dslot, dwait);
+        var rc = dispatch_vsr_step(g_srv_db, sess, rbuf, rpos, wbuf, dslot, dwait);
         while rc == 0 {
             var n = try_read_hot(fd, rbuf, 1048576);
             if n == -2 {
                 n = await net::read_async(fd, rbuf, 1048576, 60000);
             }
             if n <= 0 { return; }
-            rc = dispatch_vsr_step(db, sess, rbuf, rpos, wbuf, dslot, dwait);
+            rc = dispatch_vsr_step(g_srv_db, sess, rbuf, rpos, wbuf, dslot, dwait);
         }
         if rc < 0 { return; }
         if dslot >= 0 {
-            let cancelled = await wait_deferred_slot_async(db, dslot, dwait);
-            finish_deferred_slot(db, dslot, cancelled, wbuf);
+            let cancelled = await wait_deferred_slot_async(dslot, dwait);
+            finish_deferred_slot(g_srv_db, dslot, cancelled, wbuf);
         }
         if wbuf.len > 0 {
             let sent = try_write_hot(fd, wbuf[..]);
@@ -418,7 +419,7 @@ async fn handle_tcp_vsr_conn(fd: i64, db: kboot_orm::Db) {
     }
 }
 
-async fn handle_ws_vsr_conn(fd: i64, db: kboot_orm::Db) {
+async fn handle_ws_vsr_conn(fd: i64) {
     hot_engine::conn_opened();
     defer hot_engine::conn_closed();
     defer net::close(fd);
@@ -437,7 +438,7 @@ async fn handle_ws_vsr_conn(fd: i64, db: kboot_orm::Db) {
 
     var sess = binary_router::BinarySession { transport: cluster_ctx::TRANSPORT_WS, .. };
     defer if sess.client_id > 0 {
-        system_service::cmd_disconnect_client(db, sess.client_id, (kboot_ddd::now_ms() as! u64) * 1000);
+        system_service::cmd_disconnect_client(g_srv_db, sess.client_id, (kboot_ddd::now_ms() as! u64) * 1000);
     };
     var payload: u8[>..] = [];
     var reply_raw: u8[>..] = [];
@@ -464,11 +465,11 @@ async fn handle_ws_vsr_conn(fd: i64, db: kboot_orm::Db) {
         }
         if op == net_transport::WS_OP_BINARY && payload.len >= wire_ctx::VSR_HEADER_SIZE {
             var dslot: i64 = -1; var dwait: i64 = 0; var ws_rpos: i64 = 0;
-            let rc = dispatch_vsr_step(db, sess, payload, ws_rpos, reply_raw, dslot, dwait);
+            let rc = dispatch_vsr_step(g_srv_db, sess, payload, ws_rpos, reply_raw, dslot, dwait);
             if rc != 1 { return; }
             if dslot >= 0 {
-                let cancelled = await wait_deferred_slot_async(db, dslot, dwait);
-                finish_deferred_slot(db, dslot, cancelled, reply_raw);
+                let cancelled = await wait_deferred_slot_async(dslot, dwait);
+                finish_deferred_slot(g_srv_db, dslot, cancelled, reply_raw);
             }
             ws_out.clear();
             net_transport::encode_ws_frame(net_transport::WS_OP_BINARY, reply_raw[..], ws_out);
@@ -494,39 +495,39 @@ async fn accept_loop(listen_fd: i64, ch: channel::Channel<i64>) {
     channel::close(ch);
 }
 
-async fn http_worker(ch: channel::Channel<i64>, db: kboot_orm::Db) {
+async fn http_worker(ch: channel::Channel<i64>) {
     while true {
         let fd, ok = await channel::recv_async<i64>(ch);
         if !ok { break; }
-        await handle_http_conn(fd, db);
+        await handle_http_conn(fd);
     }
 }
 
-async fn tls_worker(ch: channel::Channel<i64>, db: kboot_orm::Db) {
+async fn tls_worker(ch: channel::Channel<i64>) {
     while true {
         let fd, ok = await channel::recv_async<i64>(ch);
         if !ok { break; }
-        await handle_tls_conn(fd, db);
+        await handle_tls_conn(fd);
     }
 }
 
-async fn tcp_vsr_worker(ch: channel::Channel<i64>, db: kboot_orm::Db) {
+async fn tcp_vsr_worker(ch: channel::Channel<i64>) {
     while true {
         let fd, ok = await channel::recv_async<i64>(ch);
         if !ok { break; }
-        await handle_tcp_vsr_conn(fd, db);
+        await handle_tcp_vsr_conn(fd);
     }
 }
 
-async fn ws_vsr_worker(ch: channel::Channel<i64>, db: kboot_orm::Db) {
+async fn ws_vsr_worker(ch: channel::Channel<i64>) {
     while true {
         let fd, ok = await channel::recv_async<i64>(ch);
         if !ok { break; }
-        await handle_ws_vsr_conn(fd, db);
+        await handle_ws_vsr_conn(fd);
     }
 }
 
-async fn bg_cleaner_task(db: kboot_orm::Db) {
+async fn bg_cleaner_task() {
     var tick: i64 = 0;
     while !is_cancelled() {
         let _ = await delay_ms(50);
@@ -537,16 +538,16 @@ async fn bg_cleaner_task(db: kboot_orm::Db) {
             try_hot_reload_tls_pki();
         }
         if tick % 40 == 0 {
-            hot_engine::flush_all(db);
+            hot_engine::flush_all(g_srv_db);
         }
         if tick >= 100 {
             tick = 0;
             let now_us: u64 = (kboot_ddd::now_ms() as! u64) * 1000;
-            let _ = identity_service::cmd_sweep_expired_pats(db, now_us);
-            let _ = topology_service::cmd_sweep_retention(db, g_srv_ctx.data_dir[..], now_us);
+            let _ = identity_service::cmd_sweep_expired_pats(g_srv_db, now_us);
+            let _ = topology_service::cmd_sweep_retention(g_srv_db, g_srv_ctx.data_dir[..], now_us);
         }
     }
-    hot_engine::flush_all(db);
+    hot_engine::flush_all(g_srv_db);
 }
 
 // Synchronous one-tick cluster heartbeat probe, step-down, catch-up sync, and deterministic auto-election.
@@ -657,7 +658,7 @@ fn cluster_tick_step(db: const kboot_orm::Db&, auto_failover: bool,
     }
 }
 
-async fn bg_cluster_task(db: kboot_orm::Db, auto_failover: bool, hb_ms: i64) {
+async fn bg_cluster_task(auto_failover: bool, hb_ms: i64) {
     if g_srv_ctx.cluster.peer_count <= 0 || !auto_failover { return; }
     let base_ms: i64 = if hb_ms < 50 { 250 } else { hb_ms };
     // Coprime per-node heartbeat period prevents synchronous mutual probe lock-step across VMs
@@ -670,7 +671,7 @@ async fn bg_cluster_task(db: kboot_orm::Db, auto_failover: bool, hb_ms: i64) {
     while !is_cancelled() {
         let _ = await delay_ms(step_ms);
         if is_cancelled() { break; }
-        cluster_tick_step(db, auto_failover, missed, needs_catchup, tick_no);
+        cluster_tick_step(g_srv_db, auto_failover, missed, needs_catchup, tick_no);
     }
 }
 
@@ -877,6 +878,7 @@ fn cmd_server(app: cordis_cli::App&, inv: cordis_cli::Invocation&) -> i64 {
 
     let eff_root_u: const u8[:] = if root_u.len > 0 { root_u[..] } else { identity_ctx::DEFAULT_ROOT_USERNAME };
     let eff_root_p: const u8[:] = if root_p.len > 0 { root_p[..] } else { identity_ctx::DEFAULT_ROOT_PASSWORD };
+    g_srv_db = db;
     g_srv_ctx = http_router::ServerCtx {
         data_dir: kboot_ddd::clip(data_dir, 255),
         db_path: kboot_ddd::clip(db_path[..], 255),
@@ -907,27 +909,20 @@ fn cmd_server(app: cordis_cli::App&, inv: cordis_cli::Invocation&) -> i64 {
 
     task_scope(
         accept_loop(http_fd, http_ch),
-        http_worker(http_ch, db), http_worker(http_ch, db), http_worker(http_ch, db), http_worker(http_ch, db),
-        http_worker(http_ch, db), http_worker(http_ch, db), http_worker(http_ch, db), http_worker(http_ch, db),
-        http_worker(http_ch, db), http_worker(http_ch, db), http_worker(http_ch, db), http_worker(http_ch, db),
-        http_worker(http_ch, db), http_worker(http_ch, db), http_worker(http_ch, db), http_worker(http_ch, db),
-        http_worker(http_ch, db), http_worker(http_ch, db), http_worker(http_ch, db), http_worker(http_ch, db),
-        http_worker(http_ch, db), http_worker(http_ch, db), http_worker(http_ch, db), http_worker(http_ch, db),
+        http_worker(http_ch), http_worker(http_ch), http_worker(http_ch), http_worker(http_ch),
+        http_worker(http_ch), http_worker(http_ch), http_worker(http_ch), http_worker(http_ch),
+        http_worker(http_ch), http_worker(http_ch), http_worker(http_ch), http_worker(http_ch),
+        http_worker(http_ch), http_worker(http_ch), http_worker(http_ch), http_worker(http_ch),
         accept_loop(https_fd, tls_ch),
-        tls_worker(tls_ch, db), tls_worker(tls_ch, db), tls_worker(tls_ch, db), tls_worker(tls_ch, db),
-        tls_worker(tls_ch, db), tls_worker(tls_ch, db), tls_worker(tls_ch, db), tls_worker(tls_ch, db),
+        tls_worker(tls_ch), tls_worker(tls_ch), tls_worker(tls_ch), tls_worker(tls_ch),
         accept_loop(tcp_fd, tcp_ch),
-        tcp_vsr_worker(tcp_ch, db), tcp_vsr_worker(tcp_ch, db), tcp_vsr_worker(tcp_ch, db), tcp_vsr_worker(tcp_ch, db),
-        tcp_vsr_worker(tcp_ch, db), tcp_vsr_worker(tcp_ch, db), tcp_vsr_worker(tcp_ch, db), tcp_vsr_worker(tcp_ch, db),
-        tcp_vsr_worker(tcp_ch, db), tcp_vsr_worker(tcp_ch, db), tcp_vsr_worker(tcp_ch, db), tcp_vsr_worker(tcp_ch, db),
-        tcp_vsr_worker(tcp_ch, db), tcp_vsr_worker(tcp_ch, db), tcp_vsr_worker(tcp_ch, db), tcp_vsr_worker(tcp_ch, db),
-        tcp_vsr_worker(tcp_ch, db), tcp_vsr_worker(tcp_ch, db), tcp_vsr_worker(tcp_ch, db), tcp_vsr_worker(tcp_ch, db),
-        tcp_vsr_worker(tcp_ch, db), tcp_vsr_worker(tcp_ch, db), tcp_vsr_worker(tcp_ch, db), tcp_vsr_worker(tcp_ch, db),
+        tcp_vsr_worker(tcp_ch), tcp_vsr_worker(tcp_ch), tcp_vsr_worker(tcp_ch), tcp_vsr_worker(tcp_ch),
+        tcp_vsr_worker(tcp_ch), tcp_vsr_worker(tcp_ch), tcp_vsr_worker(tcp_ch), tcp_vsr_worker(tcp_ch),
+        tcp_vsr_worker(tcp_ch), tcp_vsr_worker(tcp_ch), tcp_vsr_worker(tcp_ch), tcp_vsr_worker(tcp_ch),
         accept_loop(ws_fd, ws_ch),
-        ws_vsr_worker(ws_ch, db), ws_vsr_worker(ws_ch, db), ws_vsr_worker(ws_ch, db), ws_vsr_worker(ws_ch, db),
-        ws_vsr_worker(ws_ch, db), ws_vsr_worker(ws_ch, db), ws_vsr_worker(ws_ch, db), ws_vsr_worker(ws_ch, db),
-        bg_cleaner_task(db),
-        bg_cluster_task(db, auto_failover, hb_ms_i),
+        ws_vsr_worker(ws_ch), ws_vsr_worker(ws_ch), ws_vsr_worker(ws_ch), ws_vsr_worker(ws_ch),
+        bg_cleaner_task(),
+        bg_cluster_task(auto_failover, hb_ms_i),
     ) { scope =>
         scope.join();
     }
