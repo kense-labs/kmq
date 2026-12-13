@@ -239,4 +239,55 @@ fn test_binary_vsr_follower_fencing_and_promotion() {
     let h_cs2 = wire_ctx::VsrRequestHeader { client_lo: 202, request: 4, session: sess.session_id, operation: wire_ctx::VSR_OP_CREATE_STREAM, command_code: wire_ctx::CMD_CREATE_STREAM, .. };
     binary_router::dispatch(ctx, db, sess, h_cs2, sbody[..], out, dspec);
     assert(out.len >= 264 && binary::u32le(out[..], 256) == 0 && binary::u32le(out[..], 260) == 2);
+
+    // 4. Quorum VSR view-change vote RPC over CMD_MANAGE_CLUSTER("vote_view")
+    var vbody: u8[>..] = [];
+    wire_ctx::write_wire_name(vbody, "vote_view");
+    binary::write_u32le(vbody, 2); // candidate_view = 2 (> current view 1)
+    binary::write_u32le(vbody, 3); // candidate_id = 3
+    binary::write_u64le(vbody, 0); // candidate_log_len = 0
+    let h_vote1 = wire_ctx::VsrRequestHeader { client_lo: 202, request: 5, session: sess.session_id, operation: wire_ctx::VSR_OP_MANAGE_CLUSTER, command_code: wire_ctx::CMD_MANAGE_CLUSTER, .. };
+    binary_router::dispatch(ctx, db, sess, h_vote1, vbody[..], out, dspec);
+    assert(out.len >= 265 && binary::u32le(out[..], 256) == 0 && out[260] == 1); // granted = 1!
+
+    // Conflicting candidate 4 for same view 2 MUST be denied (granted = 0)!
+    var vbody2: u8[>..] = [];
+    wire_ctx::write_wire_name(vbody2, "vote_view");
+    binary::write_u32le(vbody2, 2);
+    binary::write_u32le(vbody2, 4);
+    binary::write_u64le(vbody2, 0);
+    let h_vote2 = wire_ctx::VsrRequestHeader { client_lo: 202, request: 6, session: sess.session_id, operation: wire_ctx::VSR_OP_MANAGE_CLUSTER, command_code: wire_ctx::CMD_MANAGE_CLUSTER, .. };
+    binary_router::dispatch(ctx, db, sess, h_vote2, vbody2[..], out, dspec);
+    assert(out.len >= 265 && binary::u32le(out[..], 256) == 0 && out[260] == 0); // denied = 0!
+}
+
+fn test_http_rate_limit_and_metrics_bypass() {
+    var db, oerr = kboot_orm::db_open_sqlite(":memory:");
+    assert(!kboot_ddd::is_err(oerr));
+    defer kboot_orm::db_close(db);
+    assert(!kboot_ddd::is_err(schema::migrate_all(db)));
+    assert(!kboot_ddd::is_err(identity_service::cmd_bootstrap_root(db, "", "", true, 1000)));
+
+    let ctx = http_router::ServerCtx {
+        jwt_secret: "kmq-rl-secret-123456",
+        start_time_us: 1000000,
+        ..
+    };
+    hot_engine::set_rate_limit_rps(2);
+    defer hot_engine::set_rate_limit_rps(0);
+
+    var req = kboot_http::Request { method: "POST", path: "/users/login", body: "{\"username\":\"iggy\",\"password\":\"iggy\"}", .. };
+    var resp = kboot_http::Response { .. };
+    http_router::dispatch(ctx, db, req, resp);
+    assert(resp.status == 200);
+    http_router::dispatch(ctx, db, req, resp);
+    assert(resp.status == 200);
+    // 3rd request in same 1-second window MUST be rejected with HTTP 429 Too Many Requests!
+    http_router::dispatch(ctx, db, req, resp);
+    assert(resp.status == 429);
+
+    // /ping MUST bypass rate limiting for health probes!
+    var ping_req = kboot_http::Request { method: "GET", path: "/ping", .. };
+    http_router::dispatch(ctx, db, ping_req, resp);
+    assert(resp.status == 200 && resp.body[..] == "pong");
 }

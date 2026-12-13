@@ -47,6 +47,7 @@ let ERR_CLUSTER_OP_CONFLICT: u32          = 230;
 let ERR_METADATA_HISTORY_CHANGED: u32     = 231;
 let ERR_NOT_LEADER: u32                   = 232;
 let ERR_QUORUM_UNAVAILABLE: u32           = 233;
+let ERR_RATE_LIMITED: u32                 = 429;
 let ERR_STREAM_ID_NOT_FOUND: u32          = 1009;
 let ERR_STREAM_NAME_NOT_FOUND: u32        = 1010;
 let ERR_STREAM_ALREADY_EXISTS: u32        = 1011;
@@ -157,6 +158,7 @@ fn iggy_code_name(code: u32) -> const u8[:] {
     if code == ERR_CLUSTER_OP_CONFLICT { return "cluster_operation_conflict"; }
     if code == ERR_NOT_LEADER { return "not_leader"; }
     if code == ERR_QUORUM_UNAVAILABLE { return "quorum_unavailable"; }
+    if code == ERR_RATE_LIMITED { return "rate_limited"; }
     return "error";
 }
 
@@ -185,6 +187,9 @@ fn iggy_http_status(code: u32) -> i32 {
        code == ERR_STALE_CG_GENERATION || code == ERR_CLUSTER_OP_CONFLICT ||
        code == ERR_METADATA_HISTORY_CHANGED {
         return 409;
+    }
+    if code == ERR_RATE_LIMITED {
+        return 429;
     }
     if code == ERR_DEFERRED_POLL_CAPACITY || code == ERR_NOT_LEADER || code == ERR_QUORUM_UNAVAILABLE {
         return 503;

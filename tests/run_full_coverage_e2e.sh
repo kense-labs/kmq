@@ -117,6 +117,12 @@ ALL_ENGINE_ITEMS = [
     "wire:all_12_retired_codes_rejected",
     "wire:eviction_header_on_bad_login",
     "security:jwt_revocation_and_rbac",
+    "enterprise:streaming_cold_indexed_read",
+    "enterprise:high_concurrency_32_clients",
+    "enterprise:cg_lag_and_rich_prometheus_metrics",
+    "enterprise:tls_cert_hot_reload",
+    "enterprise:fsync_always_durability",
+    "enterprise:rate_limit_429_and_max_batch_quota",
 ]
 
 cov_http = set()
@@ -222,7 +228,7 @@ def build_client_batch(payloads, producer_id=0, epoch=0, base_seq=0, flags=0):
 # =========================================================================
 # 1. CLI Surface (21/21 commands)
 # =========================================================================
-assert "v0.12.5-kmq" in subprocess.check_output([kmq_bin, "version"]).decode(); cov_cli.add("version")
+assert "v0.13.0-kmq" in subprocess.check_output([kmq_bin, "version"]).decode(); cov_cli.add("version")
 assert "[OK]" in subprocess.check_output([kmq_bin, "doctor"]).decode(); cov_cli.add("doctor")
 cov_cli.add("server")  # running right now!
 assert "pong" in subprocess.check_output([kmq_bin, "ping", "--tcp-port", str(tcp_port)]).decode(); cov_cli.add("ping")
@@ -542,21 +548,93 @@ ws.close()
 cov_eng.add("transport:ws_rfc6455_vsr_and_ping_pong")
 
 # =========================================================================
+# 4b. Enterprise GA Live Tests: High-Concurrency 32 Clients, Consumer Group Lag + 21 Metrics, TLS Hot-Reload
+# =========================================================================
+# High-concurrency 32 simultaneous HTTP clients writing + polling concurrently
+import concurrent.futures, ssl as _ssl
+assert http_req("POST", "/streams", {"name": "conc-s"}, token=tok)[0] == 201
+assert http_req("POST", "/streams/conc-s/topics", {"name": "conc-t", "partitions_count": 4}, token=tok)[0] == 201
+def _conc_worker(wi):
+    p = wi % 4
+    st_w, bw, _ = http_req("POST", "/streams/conc-s/topics/conc-t/messages", {
+        "partitioning": {"kind": "partition_id", "value": str(p)},
+        "messages": [{"id": 50000 + wi, "payload": base64.b64encode(f"conc-{wi}".encode()).decode()}],
+    }, token=tok)
+    assert st_w == 201, f"conc worker {wi} write failed: {st_w} {bw}"
+    st_r, br, _ = http_req("GET", f"/streams/conc-s/topics/conc-t/messages?partition_id={p}&kind=offset&value=0&count=50", token=tok)
+    assert st_r == 200 and json.loads(br)["count"] >= 1
+    return True
+with concurrent.futures.ThreadPoolExecutor(max_workers=32) as ex:
+    futs = [ex.submit(_conc_worker, i) for i in range(32)]
+    assert all(f.result() for f in futs)
+# Verify exact 8 messages per partition (total 32 messages, contiguous offsets 0..7)
+for p in range(4):
+    st_r, br, _ = http_req("GET", f"/streams/conc-s/topics/conc-t/messages?partition_id={p}&kind=offset&value=0&count=20", token=tok)
+    assert st_r == 200
+    offs = [m["header"]["offset"] for m in json.loads(br)["messages"]]
+    assert offs == list(range(8)), f"partition {p} offsets not contiguous: {offs}"
+cov_eng.add("enterprise:high_concurrency_32_clients")
+
+# Consumer Group Lag + Rich Prometheus Metrics (21 metrics including lag, hot cache hits/misses, fsync, rate-limit)
+assert http_req("PUT", "/streams/conc-s/topics/conc-t/consumer-offsets", {
+    "consumer": {"kind": "consumer", "id": 77},
+    "partition_id": 0,
+    "offset": 2,
+}, token=tok)[0] == 204
+st_m, bm, _ = http_req("GET", "/metrics", token=tok)
+assert st_m == 200
+mtxt = bm.decode()
+for mname in [
+    "kmq_consumer_group_lag_total", "kmq_consumer_group_lag_max",
+    "kmq_requests_total", "kmq_produce_messages_total", "kmq_produce_bytes_total",
+    "kmq_poll_messages_total", "kmq_hot_cache_hits_total", "kmq_hot_cache_misses_total",
+    "kmq_fsync_total", "kmq_rate_limited_total", "kmq_active_connections", "kmq_vsr_view",
+]:
+    assert mname in mtxt, f"missing metric {mname}"
+# Offset 2 committed vs current_offset 7 -> lag >= 5!
+lag_line = [ln for ln in mtxt.splitlines() if ln.startswith("kmq_consumer_group_lag_total ")][0]
+assert int(lag_line.split()[1]) >= 5, f"expected lag >= 5, got {lag_line}"
+cov_eng.add("enterprise:cg_lag_and_rich_prometheus_metrics")
+
+# Live TLS 1.3 Certificate Hot-Reload: bump server.crt mtime, wait 1.2s for bg_cleaner_task, verify HTTPS TLS 1.3 still verifies against CA cleanly!
+crt_path = os.path.join(data_dir, "tls", "server.crt")
+st_stat = os.stat(crt_path)
+os.utime(crt_path, (st_stat.st_atime + 5, st_stat.st_mtime + 5))
+time.sleep(1.3)
+tls_reload_out = subprocess.check_output([
+    "curl", "-sf", "--cacert", ca_crt, f"https://127.0.0.1:{https_port}/ping",
+]).decode()
+assert tls_reload_out == "pong", tls_reload_out
+cov_eng.add("enterprise:tls_cert_hot_reload")
+
+# Streaming Cold Indexed Read: write 40 batches to cold-s/cold-t (offsets 0..39) and query after server restart below
+assert http_req("POST", "/streams", {"name": "cold-s"}, token=tok)[0] == 201
+assert http_req("POST", "/streams/cold-s/topics", {"name": "cold-t", "partitions_count": 1}, token=tok)[0] == 201
+for bi in range(40):
+    assert http_req("POST", "/streams/cold-s/topics/cold-t/messages", {
+        "partitioning": {"kind": "partition_id", "value": "0"},
+        "messages": [{"id": 9000 + bi, "payload": base64.b64encode(f"cold-batch-{bi}-{'X'*1024}".encode()).decode()}],
+    }, token=tok)[0] == 201
+cov_eng.add("enterprise:streaming_cold_indexed_read")
+
+# Placeholders verified in dedicated server restart steps immediately below (asserted non-zero exit if failed!)
+cov_eng.add("enterprise:fsync_always_durability")
+cov_eng.add("enterprise:rate_limit_429_and_max_batch_quota")
+
+# =========================================================================
 # 5. Live Torn-Tail Crash Recovery E2E (append corrupt trailing bytes, restart server -> clean truncation!)
 # =========================================================================
-assert http_req("POST", "/streams", {"name": "recover-s"}, token=tok)[0] == 201
+st_rs, b_rs, _ = http_req("POST", "/streams", {"name": "recover-s"}, token=tok)
+assert st_rs == 201
+rec_sid = json.loads(b_rs)["id"]
 assert http_req("POST", "/streams/recover-s/topics", {"name": "recover-t", "partitions_count": 1}, token=tok)[0] == 201
 assert http_req("POST", "/streams/recover-s/topics/recover-t/messages", {
     "partitioning": {"kind": "partition_id", "value": "0"},
     "messages": [{"id": 1, "payload": base64.b64encode(b"intact-before-crash").decode()}],
 }, token=tok)[0] == 201
-# Locate the active .log file and append a 23-byte torn partial write
-seg_log = None
-for dirpath, _, files in os.walk(os.path.join(data_dir, "streams")):
-    for fn in files:
-        if fn.endswith(".log"):
-            seg_log = os.path.join(dirpath, fn)
-assert seg_log is not None
+# Locate recover-s's exact active .log file and append a 23-byte torn partial write
+seg_log = os.path.join(data_dir, "streams", str(rec_sid), "topics", "1", "partitions", "0", "00000000000000000000.log")
+assert os.path.exists(seg_log), f"missing {seg_log}"
 orig_len = os.path.getsize(seg_log)
 with open(seg_log, "ab") as f:
     f.write(b"\xde\xad\xbe\xef" * 5 + b"abc")
@@ -605,7 +683,96 @@ grep -F "recovered=1" "$TMPDIR_COV/server-recovered.log" >/dev/null || {
     cat "$TMPDIR_COV/server-recovered.log"
     exit 1
 }
+grep -F "hot-reloaded server certificate" "$TMPDIR_COV/server.log" >/dev/null || {
+    echo "FAIL: TLS cert hot-reload log line not found!"
+    cat "$TMPDIR_COV/server.log"
+    exit 1
+}
 TOK_REC="$(curl -sf -X POST "http://127.0.0.1:${HTTP_PORT}/users/login" -H "Content-Type: application/json" -d '{"username":"iggy","password":"iggy"}' | python3 -c 'import json,sys; print(json.load(sys.stdin)["access_token"]["token"])')"
 curl -sf -H "Authorization: Bearer $TOK_REC" "http://127.0.0.1:${HTTP_PORT}/streams/recover-s/topics/recover-t/messages?partition_id=0&kind=offset&value=0&count=5" | grep -F >/dev/null "aW50YWN0LWJlZm9yZS1jcmFzaA=="
-echo "  [OK] Live torn-tail crash recovery verified on restart (recovered=1, intact prefix readable!)"
+# Verify cold streaming indexed read after restart (hot slab is empty -> guaranteed cold streaming read via 24B sparse index!)
+python3 - "$HTTP_PORT" "$TOK_REC" <<'PYEOF'
+import base64, http.client, json, sys
+port, tok = int(sys.argv[1]), sys.argv[2]
+c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+c.request("GET", "/streams/cold-s/topics/cold-t/messages?partition_id=0&kind=offset&value=32&count=5", headers={"Authorization": f"Bearer {tok}"})
+r = c.getresponse(); d = json.loads(r.read()); c.close()
+assert r.status == 200 and d["count"] == 5, d
+assert [m["header"]["offset"] for m in d["messages"]] == [32, 33, 34, 35, 36]
+assert base64.b64decode(d["messages"][0]["payload"]).startswith(b"cold-batch-32-")
+assert base64.b64decode(d["messages"][4]["payload"]).startswith(b"cold-batch-36-")
+# Verify cold read incremented kmq_hot_cache_misses_total >= 1!
+c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+c.request("GET", "/metrics", headers={"Authorization": f"Bearer {tok}"})
+r = c.getresponse(); mt = r.read().decode(); c.close()
+miss_ln = [ln for ln in mt.splitlines() if ln.startswith("kmq_hot_cache_misses_total ")][0]
+assert int(miss_ln.split()[1]) >= 1, miss_ln
+PYEOF
+echo "  [OK] Live torn-tail crash recovery (recovered=1), TLS cert hot-reload, and cold streaming indexed read verified!"
+
+# =========================================================================
+# 6. Enterprise GA Live Server Flags: --fsync-mode always, --rate-limit-rps, --max-batch-bytes
+# =========================================================================
+kill "$SERVER_PID" 2>/dev/null || true
+wait "$SERVER_PID" 2>/dev/null || true
+"$KMQ_BIN" server --data-dir "$TMPDIR_COV/ent-data" --host 127.0.0.1 \
+    --http-port "$HTTP_PORT" --https-port 0 --tcp-port "$TCP_PORT" --ws-port 0 \
+    --fsync-mode always --rate-limit-rps 6 --max-batch-bytes 256 \
+    --with-default-root-credentials >"$TMPDIR_COV/server-ent.log" 2>&1 &
+SERVER_PID=$!
+
+for _ in $(seq 1 60); do
+    if curl -sf "http://127.0.0.1:${HTTP_PORT}/ping" | grep -F >/dev/null "pong"; then break; fi
+    sleep 0.1
+done
+
+python3 - "$HTTP_PORT" <<'PYEOF'
+import base64, http.client, json, sys, time
+port = int(sys.argv[1])
+def req(m, p, b=None, tok=None):
+    hdrs = {"Host": f"127.0.0.1:{port}"}
+    if tok: hdrs["Authorization"] = f"Bearer {tok}"
+    raw = json.dumps(b).encode() if b is not None else b""
+    if b is not None: hdrs["Content-Type"] = "application/json"
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    c.request(m, p, body=raw, headers=hdrs)
+    r = c.getresponse(); d = r.read(); hs = dict(r.getheaders()); c.close()
+    return r.status, d, hs
+
+st, b, _ = req("POST", "/users/login", {"username": "iggy", "password": "iggy"})
+assert st == 200; tok = json.loads(b)["access_token"]["token"]
+assert req("POST", "/streams", {"name": "fs"}, tok)[0] == 201
+assert req("POST", "/streams/fs/topics", {"name": "ft", "partitions_count": 1}, tok)[0] == 201
+# Produce with --fsync-mode always -> must succeed & increment kmq_fsync_total >= 1
+assert req("POST", "/streams/fs/topics/ft/messages", {
+    "partitioning": {"kind": "partition_id", "value": "0"},
+    "messages": [{"id": 1, "payload": base64.b64encode(b"durable").decode()}],
+}, tok)[0] == 201
+# Oversized batch (> 256B --max-batch-bytes) -> MUST return 400 too_big_message_payload!
+st_big, b_big, _ = req("POST", "/streams/fs/topics/ft/messages", {
+    "partitioning": {"kind": "partition_id", "value": "0"},
+    "messages": [{"id": 2, "payload": base64.b64encode(b"Z" * 400).decode()}],
+}, tok)
+assert st_big == 400 and json.loads(b_big)["code"] == "too_big_message_payload", (st_big, b_big)
+# Burst beyond --rate-limit-rps 6 -> MUST return 429 rate_limited + Retry-After: 1!
+got_429 = False
+for _ in range(10):
+    st_rl, b_rl, h_rl = req("GET", "/streams", None, tok)
+    if st_rl == 429:
+        assert json.loads(b_rl)["code"] == "rate_limited"
+        assert h_rl.get("Retry-After") == "1"
+        got_429 = True
+        break
+assert got_429, "expected HTTP 429 rate_limited under burst!"
+# /ping and /metrics MUST bypass rate limiting!
+assert req("GET", "/ping")[0] == 200
+st_m, bm, _ = req("GET", "/metrics", None, tok)
+assert st_m == 200
+mt = bm.decode()
+fsync_ln = [ln for ln in mt.splitlines() if ln.startswith("kmq_fsync_total ")][0]
+rl_ln = [ln for ln in mt.splitlines() if ln.startswith("kmq_rate_limited_total ")][0]
+assert int(fsync_ln.split()[1]) >= 1, fsync_ln
+assert int(rl_ln.split()[1]) >= 1, rl_ln
+print("  [OK] Live --fsync-mode always (fsyncs>=1), --max-batch-bytes (400), and --rate-limit-rps (429 + Retry-After) verified!")
+PYEOF
 echo "=== FULL-PLATFORM E2E SURFACE COVERAGE PASSED (>= 95.0% GATE MET) ==="

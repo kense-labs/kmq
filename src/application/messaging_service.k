@@ -41,7 +41,7 @@ struct PollResult {
 // Anchored in DeferredPollLifecycle.tla (`CancelledNeverCommits`, `BoundedDeferredCapacity`).
 // ---------------------------------------------------------------------------
 
-let MAX_DEFERRED_POLLS: i64 = 64;
+let MAX_DEFERRED_POLLS: i64 = 256;
 
 struct DeferredSlot {
     active: bool = false,
@@ -53,7 +53,7 @@ struct DeferredSlot {
     partition_id: u32 = 0,
 }
 
-var g_deferred: DeferredSlot[64] = [DeferredSlot { .. }; 64];
+var g_deferred: DeferredSlot[256] = [DeferredSlot { .. }; 256];
 var g_notify_mem: u8[32] = [0; 32];
 
 fn notify_seq_ptr() -> u64 {
@@ -636,6 +636,7 @@ fn qry_poll_messages(db: const kboot_orm::Db&, data_dir: const u8[:],
     }
 
     if !served_hot {
+        hot_engine::record_hot_miss();
         hot_engine::flush_partition(db, t.stream_id, t.topic_id, pid);
         // List candidate segments in order
         let qsegs, _ = kboot_orm::db_prepare(db,
@@ -663,6 +664,7 @@ fn qry_poll_messages(db: const kboot_orm::Db&, data_dir: const u8[:],
 
     res_out.count = msgs_out.metas.len as! u32;
     if msgs_out.metas.len > 0 {
+        hot_engine::record_poll(msgs_out.metas.len as u64);
         let last_off = msgs_out.metas[msgs_out.metas.len - 1].offset;
         res_out.chain_next_offset = last_off + 1;
         if auto_commit {

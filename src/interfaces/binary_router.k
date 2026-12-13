@@ -320,12 +320,22 @@ fn finish_deferred_poll(ctx: const http_router::ServerCtx&, db: const kboot_orm:
 fn dispatch_mut(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
                 sess: BinarySession&, req_h: const wire_ctx::VsrRequestHeader&,
                 body_mut: u8[:], out_frame: u8[>..]&, defer_out: DeferredPollSpec&) {
+    hot_engine::inc_requests();
     let code = wire_ctx::resolve_command_code(req_h.operation, req_h.command_code);
     if (code == wire_ctx::CMD_SEND_MESSAGES || code == wire_ctx::CMD_POLL_MESSAGES) &&
        ctx.cluster.peer_count == 0 && sess.authenticated && !sess.evicted {
         out_frame.clear();
         defer_out = DeferredPollSpec { .. };
-        let now_us: u64 = (kboot_ddd::now_ms() as! u64) * 1000;
+        let now_ms: i64 = kboot_ddd::now_ms();
+        let now_us: u64 = (now_ms as! u64) * 1000;
+        if !hot_engine::check_rate_limit(now_ms) {
+            write_reply(db, req_h, identity_ctx::ERR_RATE_LIMITED, "", now_us, out_frame);
+            return;
+        }
+        if code == wire_ctx::CMD_SEND_MESSAGES && ctx.max_batch_bytes > 0 && (body_mut.len as u64) > ctx.max_batch_bytes {
+            write_reply(db, req_h, identity_ctx::ERR_TOO_BIG_MESSAGE_PAYLOAD, "", now_us, out_frame);
+            return;
+        }
         let is_rep = req_h.operation != wire_ctx::VSR_OP_NON_REPLICATED;
         if req_h.session != sess.session_id || (is_rep && req_h.request <= sess.last_request) {
             dispatch(ctx, db, sess, req_h, body_mut, out_frame, defer_out);
@@ -805,6 +815,21 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
             var pay: u8[>..] = [];
             binary::write_u32le(pay, ctx.cluster.node_id);
             binary::write_u32le(pay, new_view);
+            write_reply(db, req_h, identity_ctx::ERR_OK, pay[..], now_us, out_frame);
+            return;
+        }
+        if action == "vote_view" {
+            let c_view, v1 = binary::read_u32le(r);
+            let c_id, v2 = binary::read_u32le(r);
+            let c_log_len, v3 = binary::read_u64le(r);
+            if !(v1 && v2 && v3) {
+                write_reply(db, req_h, identity_ctx::ERR_INVALID_FORMAT, "", now_us, out_frame); return;
+            }
+            var local_v: u32 = 0;
+            let granted = system_service::cmd_vote_view(db, c_view, c_id, c_log_len, now_us, local_v);
+            var pay: u8[>..] = [];
+            pay.push(if granted { 1 } else { 0 });
+            binary::write_u32le(pay, local_v);
             write_reply(db, req_h, identity_ctx::ERR_OK, pay[..], now_us, out_frame);
             return;
         }

@@ -160,6 +160,62 @@ fn compute_catchup_offset(local_messages_count: u64, local_current_offset: u64) 
     return local_current_offset + 1;
 }
 
+// Quorum-voted VSR View-Change guard: ensures at most one vote per view per node,
+// strictly monotonic voted_view, and log-completeness so stale candidates never win election.
+// Anchored in VsrQuorumViewChangeAndFencing.tla (`QuorumIntersectionPreventsSplitBrain`, `ElectedLeaderHasCommittedLog`, `VoteMonotonicPerNode`).
+@kboot_ddd::Invariant("vsr_quorum_view_vote")
+fn can_grant_view_vote(local_view: u32, last_voted_view: u32, last_voted_for: u32,
+                       local_log_len: u64, candidate_view: u32, candidate_id: u32,
+                       candidate_log_len: u64) -> bool {
+    if candidate_id == 0 || candidate_view <= local_view { return false; }
+    if candidate_view < last_voted_view { return false; }
+    if candidate_view == last_voted_view && last_voted_for != 0 && last_voted_for != candidate_id {
+        return false;
+    }
+    if candidate_log_len < local_log_len { return false; }
+    return true;
+}
+
+// Quorum intersection check for VSR view-change leadership promotion.
+// Anchored in VsrQuorumViewChangeAndFencing.tla (`QuorumIntersectionPreventsSplitBrain`, `MinorityPartitionNeverElects`).
+@kboot_ddd::Invariant("vsr_view_change_quorum")
+fn has_view_change_quorum(votes_including_self: u32, required_quorum: u32) -> bool {
+    let req = if required_quorum == 0 { 1 } else { required_quorum };
+    return votes_including_self >= req;
+}
+
+// Detect uncommitted divergent suffix when a partitioned old primary rejoins a higher-view leader.
+// Anchored in VsrQuorumViewChangeAndFencing.tla (`ElectedLeaderHasCommittedLog`).
+@kboot_ddd::Invariant("uncommitted_log_truncation_check")
+fn needs_uncommitted_log_truncation(local_msgs: u64, leader_msgs: u64) -> bool {
+    return local_msgs > leader_msgs;
+}
+
+// Sliding 1-second fixed-window rate limiter guard for backpressure / overload protection.
+// Anchored in DurabilityFsyncAndBackpressure.tla (`RateLimitEnforcedWhenExceeded`).
+@kboot_ddd::Invariant("rate_limit_window_enforced")
+fn check_rate_limit_window(window_start_ms: i64, now_ms: i64, used_in_window: u64,
+                           max_rps: u64, new_window_out: i64&, new_used_out: u64&) -> bool {
+    if max_rps == 0 {
+        new_window_out = window_start_ms;
+        new_used_out = used_in_window;
+        return true;
+    }
+    if window_start_ms <= 0 || now_ms < window_start_ms || (now_ms - window_start_ms) >= 1000 {
+        new_window_out = now_ms;
+        new_used_out = 1;
+        return true;
+    }
+    if used_in_window >= max_rps {
+        new_window_out = window_start_ms;
+        new_used_out = used_in_window;
+        return false;
+    }
+    new_window_out = window_start_ms;
+    new_used_out = used_in_window + 1;
+    return true;
+}
+
 // Parse `--peers "2=127.0.0.1:8091,3=127.0.0.1:8092"` into ClusterRuntimeConfig.
 fn parse_peers_spec(raw: const u8[:], cfg: ClusterRuntimeConfig&) {
     cfg.peer_count = 0;

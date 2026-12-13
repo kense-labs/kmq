@@ -274,4 +274,30 @@ fn test_cluster_replication_and_view_invariants() {
     assert(!cluster_ctx::should_step_down_to_follower(2, 1, 2, 1));
     assert(cluster_ctx::compute_catchup_offset(0, 0) == 0);
     assert(cluster_ctx::compute_catchup_offset(4, 3) == 4);
+
+    // Enterprise GA: Quorum VSR view-change voting, log completeness, uncommitted truncation, fsync & rate-limit
+    assert(cluster_ctx::can_grant_view_vote(0, 0, 0, 10, 1, 2, 10));  // valid higher-view equal-log vote
+    assert(cluster_ctx::can_grant_view_vote(0, 1, 2, 10, 1, 2, 10));  // idempotent same-candidate re-vote
+    assert(!cluster_ctx::can_grant_view_vote(0, 1, 2, 10, 1, 3, 12)); // split-brain different candidate same view REJECTED
+    assert(!cluster_ctx::can_grant_view_vote(2, 0, 0, 10, 2, 3, 10)); // stale/same view <= local_view REJECTED
+    assert(!cluster_ctx::can_grant_view_vote(0, 0, 0, 10, 1, 2, 9));  // stale log candidate REJECTED
+    assert(!cluster_ctx::can_grant_view_vote(0, 3, 2, 10, 2, 3, 15)); // monotonic voted_view regression REJECTED
+    assert(cluster_ctx::has_view_change_quorum(2, 2));
+    assert(!cluster_ctx::has_view_change_quorum(1, 2));
+    assert(cluster_ctx::needs_uncommitted_log_truncation(12, 10));
+    assert(!cluster_ctx::needs_uncommitted_log_truncation(10, 10));
+
+    // Fsync modes & rate-limit window
+    assert(stream_ctx::parse_fsync_mode("always") == stream_ctx::FSYNC_ALWAYS);
+    assert(stream_ctx::parse_fsync_mode("interval") == stream_ctx::FSYNC_INTERVAL);
+    assert(stream_ctx::parse_fsync_mode("os") == stream_ctx::FSYNC_OS);
+    assert(stream_ctx::needs_immediate_fsync(stream_ctx::FSYNC_ALWAYS));
+    assert(!stream_ctx::needs_immediate_fsync(stream_ctx::FSYNC_OS));
+    assert(stream_ctx::needs_interval_fsync(stream_ctx::FSYNC_INTERVAL));
+    assert(identity_ctx::iggy_http_status(identity_ctx::ERR_RATE_LIMITED) == 429);
+
+    var nw: i64 = 0; var nu: u64 = 0;
+    assert(cluster_ctx::check_rate_limit_window(1000, 1050, 1, 2, nw, nu) && nu == 2);
+    assert(!cluster_ctx::check_rate_limit_window(1000, 1060, 2, 2, nw, nu) && nu == 2); // exceeded!
+    assert(cluster_ctx::check_rate_limit_window(1000, 2001, 2, 2, nw, nu) && nw == 2001 && nu == 1); // next window!
 }

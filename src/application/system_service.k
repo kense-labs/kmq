@@ -42,6 +42,9 @@ struct SystemStats {
     consumer_groups_count: u32 = 0,
     view: u32 = 0,
     op: u64 = 0,
+    cg_lag_total: u64 = 0,
+    cg_lag_max: u64 = 0,
+    runtime: hot_engine::RuntimeMetrics = hot_engine::RuntimeMetrics { .. },
 }
 
 fn count_table(db: const kboot_orm::Db&, sql: const u8[:]) -> u64 {
@@ -60,6 +63,18 @@ fn qry_stats(db: const kboot_orm::Db&, start_time_us: u64, now_us: u64, out: Sys
     hot_engine::flush_all(db);
     var view: u32 = 0; var op: u64 = 0; var cm: u64 = 0;
     schema::read_meta_view_op(db, view, op, cm);
+    var rt = hot_engine::RuntimeMetrics { .. };
+    hot_engine::read_runtime_metrics(rt);
+    var lag_tot: u64 = 0; var lag_max: u64 = 0;
+    let qlag, lerr = kboot_orm::db_prepare(db,
+        "SELECT COALESCE(SUM(CASE WHEN p.has_messages = 1 AND p.current_offset > c.stored_offset THEN p.current_offset - c.stored_offset ELSE 0 END), 0), COALESCE(MAX(CASE WHEN p.has_messages = 1 AND p.current_offset > c.stored_offset THEN p.current_offset - c.stored_offset ELSE 0 END), 0) FROM kmq_consumer_offsets c JOIN kmq_partitions p ON c.stream_id = p.stream_id AND c.topic_id = p.topic_id AND c.partition_id = p.partition_id");
+    if !kboot_ddd::is_err(lerr) {
+        if kboot_orm::sqlite_step(qlag) == kboot_orm::SQLITE_ROW {
+            lag_tot = kboot_orm::sqlite_col_int(qlag, 0) as! u64;
+            lag_max = kboot_orm::sqlite_col_int(qlag, 1) as! u64;
+        }
+        kboot_orm::sqlite_finalize(qlag);
+    }
     out = SystemStats {
         process_id: 1,
         start_time_us: start_time_us,
@@ -74,6 +89,9 @@ fn qry_stats(db: const kboot_orm::Db&, start_time_us: u64, now_us: u64, out: Sys
         consumer_groups_count: count_table(db, "SELECT COUNT(*) FROM kmq_consumer_groups") as! u32,
         view: view,
         op: op,
+        cg_lag_total: lag_tot,
+        cg_lag_max: lag_max,
+        runtime: rt,
     };
 }
 
@@ -88,6 +106,18 @@ fn format_prometheus_metrics(s: const SystemStats&, out: u8[>..]&) {
     format(out, "# HELP kmq_clients_active Active connected clients\n# TYPE kmq_clients_active gauge\nkmq_clients_active ", s.clients_count, "\n");
     format(out, "# HELP kmq_consumer_groups_total Number of consumer groups\n# TYPE kmq_consumer_groups_total gauge\nkmq_consumer_groups_total ", s.consumer_groups_count, "\n");
     format(out, "# HELP kmq_vsr_metadata_op Current VSR committed metadata op\n# TYPE kmq_vsr_metadata_op counter\nkmq_vsr_metadata_op ", s.op, "\n");
+    format(out, "# HELP kmq_vsr_view Current VSR cluster view\n# TYPE kmq_vsr_view gauge\nkmq_vsr_view ", s.view, "\n");
+    format(out, "# HELP kmq_consumer_group_lag_total Total unconsumed message lag across stored consumer offsets\n# TYPE kmq_consumer_group_lag_total gauge\nkmq_consumer_group_lag_total ", s.cg_lag_total, "\n");
+    format(out, "# HELP kmq_consumer_group_lag_max Maximum per-partition consumer lag\n# TYPE kmq_consumer_group_lag_max gauge\nkmq_consumer_group_lag_max ", s.cg_lag_max, "\n");
+    format(out, "# HELP kmq_requests_total Total dispatched API requests\n# TYPE kmq_requests_total counter\nkmq_requests_total ", s.runtime.requests_total, "\n");
+    format(out, "# HELP kmq_produce_messages_total Total produced messages\n# TYPE kmq_produce_messages_total counter\nkmq_produce_messages_total ", s.runtime.produce_msgs_total, "\n");
+    format(out, "# HELP kmq_produce_bytes_total Total produced canonical bytes\n# TYPE kmq_produce_bytes_total counter\nkmq_produce_bytes_total ", s.runtime.produce_bytes_total, "\n");
+    format(out, "# HELP kmq_poll_messages_total Total polled messages\n# TYPE kmq_poll_messages_total counter\nkmq_poll_messages_total ", s.runtime.poll_msgs_total, "\n");
+    format(out, "# HELP kmq_hot_cache_hits_total Hot write-through slab read hits\n# TYPE kmq_hot_cache_hits_total counter\nkmq_hot_cache_hits_total ", s.runtime.hot_hits_total, "\n");
+    format(out, "# HELP kmq_hot_cache_misses_total Cold streaming segment read fallbacks\n# TYPE kmq_hot_cache_misses_total counter\nkmq_hot_cache_misses_total ", s.runtime.hot_misses_total, "\n");
+    format(out, "# HELP kmq_fsync_total Total OS fsync durability flushes\n# TYPE kmq_fsync_total counter\nkmq_fsync_total ", s.runtime.fsyncs_total, "\n");
+    format(out, "# HELP kmq_rate_limited_total Total requests rejected by rate limiter\n# TYPE kmq_rate_limited_total counter\nkmq_rate_limited_total ", s.runtime.rate_limited_total, "\n");
+    format(out, "# HELP kmq_active_connections Current active client connections\n# TYPE kmq_active_connections gauge\nkmq_active_connections ", s.runtime.active_conns, "\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -377,6 +407,43 @@ fn cmd_promote_local_node(db: const kboot_orm::Db&, local_node_id: u32, now_us: 
     return kboot_ddd::ok_err();
 }
 
+fn qry_total_committed_messages(db: const kboot_orm::Db&) -> u64 {
+    hot_engine::flush_all(db);
+    return count_table(db, "SELECT COALESCE(SUM(messages_count), 0) FROM kmq_partitions");
+}
+
+// Persistent VSR View-Change quorum vote handler: guarantees monotonic voted_view,
+// at most one candidate per view per node, and log-completeness fencing.
+// Anchored in VsrQuorumViewChangeAndFencing.tla (`QuorumIntersectionPreventsSplitBrain`, `ElectedLeaderHasCommittedLog`, `VoteMonotonicPerNode`).
+@kboot_ddd::CommandHandler("VoteViewChange")
+fn cmd_vote_view(db: const kboot_orm::Db&, candidate_view: u32, candidate_id: u32,
+                 candidate_log_len: u64, now_us: u64, local_view_out: u32&) -> bool {
+    let local_log_len = qry_total_committed_messages(db);
+    var local_view: u32 = 0; var voted_view: u32 = 0; var voted_for: u32 = 0;
+    let st, err = kboot_orm::db_prepare(db, "SELECT view, voted_view, voted_for FROM kmq_meta_state WHERE id = 1");
+    if kboot_ddd::is_err(err) { local_view_out = 0; return false; }
+    if kboot_orm::sqlite_step(st) == kboot_orm::SQLITE_ROW {
+        local_view = kboot_orm::sqlite_col_int(st, 0) as! u32;
+        voted_view = kboot_orm::sqlite_col_int(st, 1) as! u32;
+        voted_for = kboot_orm::sqlite_col_int(st, 2) as! u32;
+    }
+    kboot_orm::sqlite_finalize(st);
+    local_view_out = local_view;
+
+    if !cluster_ctx::can_grant_view_vote(local_view, voted_view, voted_for, local_log_len,
+                                         candidate_view, candidate_id, candidate_log_len) {
+        return false;
+    }
+    let up, uerr = kboot_orm::db_prepare(db, "UPDATE kmq_meta_state SET voted_view = ?, voted_for = ? WHERE id = 1");
+    if kboot_ddd::is_err(uerr) { return false; }
+    let _ = kboot_orm::sqlite_bind_int(up, 1, candidate_view);
+    let _ = kboot_orm::sqlite_bind_int(up, 2, candidate_id);
+    let _ = kboot_orm::sqlite_step(up);
+    kboot_orm::sqlite_finalize(up);
+    let _ = now_us;
+    return true;
+}
+
 @kboot_ddd::QueryHandler("ListClusterOperations")
 fn qry_list_cluster_ops(db: const kboot_orm::Db&, out: cluster_ctx::ClusterOperationEntity[>..]&) {
     let st, err = kboot_orm::db_prepare(db,
@@ -643,6 +710,53 @@ fn cmd_catchup_from_leader(db: const kboot_orm::Db&, data_dir: const u8[:],
                         l_msgs = local_parts[li].messages_count;
                         l_cur = local_parts[li].current_offset;
                     }
+                }
+                if cluster_ctx::needs_uncommitted_log_truncation(l_msgs, r_msgs) {
+                    // Truncate local uncommitted divergent suffix so returning partitioned node matches new leader prefix
+                    hot_engine::flush_partition(db, remote_sids[si], rtid, pid);
+                    let qseg, _ = kboot_orm::db_prepare(db,
+                        "SELECT start_offset FROM kmq_segments WHERE stream_id = ? AND topic_id = ? AND partition_id = ? ORDER BY start_offset ASC");
+                    let _ = kboot_orm::sqlite_bind_int(qseg, 1, remote_sids[si]);
+                    let _ = kboot_orm::sqlite_bind_int(qseg, 2, rtid);
+                    let _ = kboot_orm::sqlite_bind_int(qseg, 3, pid);
+                    var s_offs: u64[>..] = [];
+                    while kboot_orm::sqlite_step(qseg) == kboot_orm::SQLITE_ROW {
+                        s_offs.push(kboot_orm::sqlite_col_int(qseg, 0) as! u64);
+                    }
+                    kboot_orm::sqlite_finalize(qseg);
+                    var tot_b: u64 = 0; var tot_m: u64 = 0; var max_eo: u64 = 0;
+                    for s_i in s_offs.len {
+                        var vb: u64 = 0; var vm: u64 = 0; var lo: u64 = 0;
+                        let _ = segment_store::truncate_segment_to_max_msgs(data_dir, remote_sids[si], rtid, pid,
+                            s_offs[s_i], r_msgs, enc, vb, vm, lo);
+                        let u1, _ = kboot_orm::db_prepare(db,
+                            "UPDATE kmq_segments SET size_bytes = ?, messages_count = ?, end_offset = ? WHERE stream_id = ? AND topic_id = ? AND partition_id = ? AND start_offset = ?");
+                        let _ = kboot_orm::sqlite_bind_int(u1, 1, vb as! i64);
+                        let _ = kboot_orm::sqlite_bind_int(u1, 2, vm as! i64);
+                        let _ = kboot_orm::sqlite_bind_int(u1, 3, lo as! i64);
+                        let _ = kboot_orm::sqlite_bind_int(u1, 4, remote_sids[si]);
+                        let _ = kboot_orm::sqlite_bind_int(u1, 5, rtid);
+                        let _ = kboot_orm::sqlite_bind_int(u1, 6, pid);
+                        let _ = kboot_orm::sqlite_bind_int(u1, 7, s_offs[s_i] as! i64);
+                        let _ = kboot_orm::sqlite_step(u1);
+                        kboot_orm::sqlite_finalize(u1);
+                        tot_b += vb; tot_m += vm;
+                        if vm > 0 && lo >= max_eo { max_eo = lo; }
+                    }
+                    let u2, _ = kboot_orm::db_prepare(db,
+                        "UPDATE kmq_partitions SET size_bytes = ?, messages_count = ?, current_offset = ?, has_messages = ? WHERE stream_id = ? AND topic_id = ? AND partition_id = ?");
+                    let _ = kboot_orm::sqlite_bind_int(u2, 1, tot_b as! i64);
+                    let _ = kboot_orm::sqlite_bind_int(u2, 2, tot_m as! i64);
+                    let _ = kboot_orm::sqlite_bind_int(u2, 3, max_eo as! i64);
+                    let _ = kboot_orm::sqlite_bind_int(u2, 4, if tot_m > 0 { 1 } else { 0 });
+                    let _ = kboot_orm::sqlite_bind_int(u2, 5, remote_sids[si]);
+                    let _ = kboot_orm::sqlite_bind_int(u2, 6, rtid);
+                    let _ = kboot_orm::sqlite_bind_int(u2, 7, pid);
+                    let _ = kboot_orm::sqlite_step(u2);
+                    kboot_orm::sqlite_finalize(u2);
+                    hot_engine::invalidate_partition(remote_sids[si], rtid, pid);
+                    l_msgs = tot_m;
+                    l_cur = max_eo;
                 }
                 if r_msgs <= l_msgs { continue; }
                 let start_off = cluster_ctx::compute_catchup_offset(l_msgs, l_cur);

@@ -487,6 +487,30 @@ fn is_segment_expired(seg: const SegmentMeta&, expiry_us: u64, now_us: u64) -> b
     return now_us >= seg.last_timestamp_us + expiry_us;
 }
 
+// Configurable durability fsync policies:
+// 0 = os (OS page-cache + 512 KiB / 50 ms coalescing, matches Apache Iggy default),
+// 1 = interval (fsync on every 50 ms flush tick / batch flush),
+// 2 = always (immediate write + OS fsync before acking every SEND for zero-RPO durability).
+let FSYNC_OS: u8       = 0;
+let FSYNC_INTERVAL: u8 = 1;
+let FSYNC_ALWAYS: u8   = 2;
+
+fn parse_fsync_mode(raw: const u8[:]) -> u8 {
+    if raw == "always" || raw == "sync" { return FSYNC_ALWAYS; }
+    if raw == "interval" || raw == "periodic" { return FSYNC_INTERVAL; }
+    return FSYNC_OS;
+}
+
+// Anchored in DurabilityFsyncAndBackpressure.tla (`AlwaysFsyncDurableBeforeAck`).
+@kboot_ddd::Invariant("always_fsync_durable_before_ack")
+fn needs_immediate_fsync(mode: u8) -> bool {
+    return mode == FSYNC_ALWAYS;
+}
+
+fn needs_interval_fsync(mode: u8) -> bool {
+    return mode == FSYNC_INTERVAL || mode == FSYNC_ALWAYS;
+}
+
 fn stream_create(stream_id: u32, name: const u8[:], now_us: u64,
                  events: kboot_ddd::EventCollector&,
                  corr: const kboot_ddd::CorrelationContext&) -> StreamAggregate, kboot_ddd::DomainError {

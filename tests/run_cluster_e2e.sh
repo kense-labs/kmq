@@ -368,6 +368,32 @@ st_w, d_w = req(h1, "POST", "/streams", {"name": "stale-leader-write"}, tok1)
 assert st_w == 503 and json.loads(d_w)["code"] == "not_leader", f"restarted old primary did not step down: {st_w} {d_w}"
 print("  [OK] Restarted old Primary automatically stepped down (503 not_leader) and caught up missed offsets 0..3!")
 PYEOF
+
+    # Verify quorum-voted election log on node2 (votes=2 proves real peer VSR view-change vote!)
+    grep -F "quorum-elected node=2" "$tmpdir/n2.log" >/dev/null || {
+        echo "FAIL: node2 did not log quorum-elected view-change vote!"
+        cat "$tmpdir/n2.log"
+        exit 1
+    }
+    echo "  [OK] Quorum-voted VSR View-Change verified in cluster log (votes=2)"
+
+    # 4. Minority-Partition Refusal: kill both n2 and n3 so n1 is isolated alone with quorum=2 -> n1 MUST NEVER self-elect!
+    kill -9 "$pid2" "$pid3" 2>/dev/null || true
+    wait "$pid2" "$pid3" 2>/dev/null || true
+    pid2=""; pid3=""
+    sleep 1.0
+    python3 - "$h1" <<'PYEOF'
+import http.client, json, sys
+h1 = int(sys.argv[1])
+c = http.client.HTTPConnection("127.0.0.1", h1, timeout=10)
+c.request("POST", "/users/login", body=json.dumps({"username": "iggy", "password": "iggy"}).encode(), headers={"Content-Type": "application/json"})
+r = c.getresponse(); tok = json.loads(r.read())["access_token"]["token"]; c.close()
+c = http.client.HTTPConnection("127.0.0.1", h1, timeout=10)
+c.request("POST", "/streams", body=json.dumps({"name": "minority-split"}).encode(), headers={"Content-Type": "application/json", "Authorization": f"Bearer {tok}"})
+r = c.getresponse(); d = json.loads(r.read()); c.close()
+assert r.status == 503 and d["code"] == "not_leader", f"isolated minority node promoted illegally: {r.status} {d}"
+print("  [OK] Minority partition refusal verified (isolated node with quorum=2 never self-elects!)")
+PYEOF
 }
 
 for r in $(seq 1 "$RUNS"); do

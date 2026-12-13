@@ -40,6 +40,7 @@ struct ServerCtx {
     cluster: cluster_ctx::ClusterRuntimeConfig = cluster_ctx::ClusterRuntimeConfig { .. },
     root_user: u8[..63] = "iggy",
     root_pass: u8[..63] = "iggy",
+    max_batch_bytes: u64 = 0,
 }
 
 fn local_node_role(db: const kboot_orm::Db&, cfg: const cluster_ctx::ClusterRuntimeConfig&) -> u8 {
@@ -549,6 +550,10 @@ fn try_dispatch_http_messages_fast(ctx: const ServerCtx&, db: const kboot_orm::D
         resp_code_err(resp, identity_ctx::ERR_INVALID_MESSAGES_COUNT, "messages list cannot be empty");
         return true;
     }
+    if ctx.max_batch_bytes > 0 && (req.body.len as u64) > ctx.max_batch_bytes {
+        resp_code_err(resp, identity_ctx::ERR_TOO_BIG_MESSAGE_PAYLOAD, "batch exceeds configured max_batch_bytes");
+        return true;
+    }
     var rr_val: u64 = 0;
     if part.kind == stream_ctx::PART_KIND_BALANCED {
         rr_val = messaging_service::resolve_rr_counter(db, s_num, t_num);
@@ -589,8 +594,10 @@ fn dispatch(ctx: const ServerCtx&, db: const kboot_orm::Db&,
     let method = req.method[..];
     let path = req.path[..];
     let query = req.query[..];
-    let now_us: u64 = (kboot_ddd::now_ms() as! u64) * 1000;
+    let now_ms: i64 = kboot_ddd::now_ms();
+    let now_us: u64 = (now_ms as! u64) * 1000;
     let now_sec: i64 = kboot_ddd::now_sec();
+    hot_engine::inc_requests();
 
     if method == "OPTIONS" {
         kboot_http::resp_empty(resp, 204);
@@ -600,6 +607,13 @@ fn dispatch(ctx: const ServerCtx&, db: const kboot_orm::Db&,
     // Unauthenticated /ping
     if method == "GET" && (path == "/ping" || path == "/") {
         kboot_http::resp_bytes(resp, 200, "text/plain", "pong");
+        return;
+    }
+
+    // Backpressure / rate-limit enforcement (never blocks /ping or /metrics probes)
+    if path != "/metrics" && !hot_engine::check_rate_limit(now_ms) {
+        kboot_http::resp_set_header(resp, "Retry-After", "1");
+        resp_code_err(resp, identity_ctx::ERR_RATE_LIMITED, "rate limit exceeded");
         return;
     }
 

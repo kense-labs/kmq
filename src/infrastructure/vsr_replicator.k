@@ -213,3 +213,25 @@ fn probe_peer_status(peer: const cluster_ctx::ClusterPeerSpec&,
     }
     return true;
 }
+
+// Request a quorum VSR view-change vote from a peer over TCP VSR (CMD_MANAGE_CLUSTER "vote_view").
+// Anchored in VsrQuorumViewChangeAndFencing.tla (`QuorumIntersectionPreventsSplitBrain`, `ElectedLeaderHasCommittedLog`).
+fn request_view_vote(peer: const cluster_ctx::ClusterPeerSpec&,
+                     root_user: const u8[:], root_pass: const u8[:],
+                     candidate_view: u32, candidate_id: u32, candidate_log_len: u64,
+                     peer_view_out: u32&) -> bool {
+    peer_view_out = 0;
+    var body: u8[>..] = [];
+    wire_ctx::write_wire_name(body, "vote_view");
+    binary::write_u32le(body, candidate_view);
+    binary::write_u32le(body, candidate_id);
+    binary::write_u64le(body, candidate_log_len);
+    var st: u32 = 0; var pay: u8[>..] = [];
+    if !fetch_remote_vsr(peer, root_user, root_pass, wire_ctx::CMD_MANAGE_CLUSTER, body[..], st, pay) {
+        return false;
+    }
+    if st != identity_ctx::ERR_OK || pay.len < 5 { return false; }
+    let granted = pay[0] != 0;
+    peer_view_out = binary::u32le(pay[..], 1);
+    return granted;
+}

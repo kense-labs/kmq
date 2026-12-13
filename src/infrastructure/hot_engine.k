@@ -17,17 +17,84 @@ import kboot_orm;
 import src.domain.identity_ctx;
 import src.domain.stream_ctx;
 import src.domain.message_ctx;
+import src.domain.cluster_ctx;
 import src.infrastructure.crypto_kmq;
 import src.infrastructure.segment_store;
 
-let MAX_JWT_CACHE: i64       = 32;
-let MAX_USER_CACHE: i64      = 32;
-let MAX_TOPIC_CACHE: i64     = 64;
-let MAX_HOT_PARTITIONS: i64  = 64;
-let MAX_PART_BATCHES: i64    = 4096;
+let MAX_JWT_CACHE: i64       = 128;
+let MAX_USER_CACHE: i64      = 128;
+let MAX_TOPIC_CACHE: i64     = 128;
+let MAX_HOT_PARTITIONS: i64  = 256;
+let HOT_PART_BUCKETS: i64    = 512;
+let MAX_PART_BATCHES: i64    = 1024;
 let MAX_TOTAL_BATCHES: i64   = 32768;
 let HOT_SLAB_HALF_BYTES: i64 = 33554432; // 2 x 32 MiB double-buffered slab (no sudden eviction cliff, bounded RSS)
 let WRITE_COALESCE_BYTES: i64 = 524288;  // 512 KiB coalescing log buffer (matches Iggy group-commit, 50ms max window)
+
+// Configurable durability mode, backpressure rate-limiter & lightweight runtime telemetry
+var g_fsync_mode: u8         = stream_ctx::FSYNC_OS;
+var g_rl_max_rps: u64        = 0;
+var g_rl_window_ms: i64      = 0;
+var g_rl_used: u64           = 0;
+var g_metric_requests: u64      = 0;
+var g_metric_produce_msgs: u64  = 0;
+var g_metric_produce_bytes: u64 = 0;
+var g_metric_poll_msgs: u64     = 0;
+var g_metric_hot_hits: u64      = 0;
+var g_metric_hot_misses: u64    = 0;
+var g_metric_rate_limited: u64  = 0;
+var g_metric_fsyncs: u64        = 0;
+var g_metric_active_conns: i64  = 0;
+
+struct RuntimeMetrics {
+    requests_total: u64 = 0,
+    produce_msgs_total: u64 = 0,
+    produce_bytes_total: u64 = 0,
+    poll_msgs_total: u64 = 0,
+    hot_hits_total: u64 = 0,
+    hot_misses_total: u64 = 0,
+    rate_limited_total: u64 = 0,
+    fsyncs_total: u64 = 0,
+    active_conns: i64 = 0,
+}
+
+fn set_fsync_mode(mode: u8) { g_fsync_mode = mode; }
+fn get_fsync_mode() -> u8 { return g_fsync_mode; }
+fn set_rate_limit_rps(rps: u64) { g_rl_max_rps = rps; g_rl_window_ms = 0; g_rl_used = 0; }
+
+// Anchored in DurabilityFsyncAndBackpressure.tla (`RateLimitEnforcedWhenExceeded`).
+fn check_rate_limit(now_ms: i64) -> bool {
+    if g_rl_max_rps == 0 { return true; }
+    var nw: i64 = 0; var nu: u64 = 0;
+    let ok = cluster_ctx::check_rate_limit_window(g_rl_window_ms, now_ms, g_rl_used, g_rl_max_rps, nw, nu);
+    g_rl_window_ms = nw;
+    g_rl_used = nu;
+    if !ok { g_metric_rate_limited += 1; }
+    return ok;
+}
+
+fn conn_opened() { g_metric_active_conns += 1; }
+fn conn_closed() { if g_metric_active_conns > 0 { g_metric_active_conns -= 1; } }
+fn active_conns() -> i64 { return g_metric_active_conns; }
+fn inc_requests() { g_metric_requests += 1; }
+fn record_produce(msgs: u64, bytes: u64) { g_metric_produce_msgs += msgs; g_metric_produce_bytes += bytes; }
+fn record_poll(msgs: u64) { g_metric_poll_msgs += msgs; }
+fn record_hot_hit() { g_metric_hot_hits += 1; }
+fn record_hot_miss() { g_metric_hot_misses += 1; }
+
+fn read_runtime_metrics(out: RuntimeMetrics&) {
+    out = RuntimeMetrics {
+        requests_total: g_metric_requests,
+        produce_msgs_total: g_metric_produce_msgs,
+        produce_bytes_total: g_metric_produce_bytes,
+        poll_msgs_total: g_metric_poll_msgs,
+        hot_hits_total: g_metric_hot_hits,
+        hot_misses_total: g_metric_hot_misses,
+        rate_limited_total: g_metric_rate_limited,
+        fsyncs_total: g_metric_fsyncs,
+        active_conns: g_metric_active_conns,
+    };
+}
 
 // ---------------------------------------------------------------------------
 // Global DB-Scoped State (auto-cleared whenever SQLite Db handle changes)
@@ -55,9 +122,9 @@ struct UserCacheEntry {
     user: identity_ctx::UserAggregate = identity_ctx::UserAggregate { .. },
 }
 
-var g_jwt_cache: JwtCacheEntry[32] = [JwtCacheEntry { .. }; 32];
+var g_jwt_cache: JwtCacheEntry[128] = [JwtCacheEntry { .. }; 128];
 var g_jwt_next: i64 = 0;
-var g_user_cache: UserCacheEntry[32] = [UserCacheEntry { .. }; 32];
+var g_user_cache: UserCacheEntry[128] = [UserCacheEntry { .. }; 128];
 var g_user_next: i64 = 0;
 
 // 3. Topic Topology Cache
@@ -71,7 +138,7 @@ struct TopicCacheEntry {
     topic: stream_ctx::TopicAggregate = stream_ctx::TopicAggregate { .. },
 }
 
-var g_topic_cache: TopicCacheEntry[64] = [TopicCacheEntry { .. }; 64];
+var g_topic_cache: TopicCacheEntry[128] = [TopicCacheEntry { .. }; 128];
 var g_topic_next: i64 = 0;
 
 // 4. Hot Write-Through Partition Engine + Double-Buffered Bounded Canonical Batch Slab
@@ -108,12 +175,15 @@ struct HotPartition {
     log_path: u8[..511] = "",
     idx_path: u8[..511] = "",
     last_disk_size: i64 = -1,
+    last_used_seq: u64 = 0,
     pending_idx: u8[..1023] = "",
     batch_cnt: i32 = 0,
-    batch_refs: i32[4096] = [0; 4096],
+    batch_refs: i32[1024] = [0; 1024],
 }
 
-var g_hot_parts: HotPartition[64] = [HotPartition { .. }; 64];
+var g_hot_parts: HotPartition[256] = [HotPartition { .. }; 256];
+var g_part_buckets: i16[512] = [0; 512]; // open-addressing hash index (slot + 1, 0 = empty)
+var g_lru_clock: u64 = 1;
 var g_slab_ptr: u64[2] = [0, 0];
 var g_slab_len: i64[2] = [0, 0];
 var g_slab_half_gen: u64[2] = [1, 2];
@@ -149,6 +219,13 @@ fn flush_log_buf() -> bool {
     let _ = ffi::bytes(g_wbuf_ptr, n, tmp);
     if !append_file(g_hot_parts[slot].log_path[..], tmp[..]) {
         return false;
+    }
+    if stream_ctx::needs_interval_fsync(g_fsync_mode) {
+        if !segment_store::fsync_segment_barrier(g_hot_parts[slot].log_path[..],
+                g_hot_parts[slot].current_offset, (g_hot_parts[slot].last_disk_size + n) as! u64) {
+            return false;
+        }
+        g_metric_fsyncs += 1;
     }
     g_hot_parts[slot].last_disk_size += n;
     return true;
@@ -205,6 +282,7 @@ fn clear_all_caches() {
         g_hot_parts[i].pending_idx = "";
         g_hot_parts[i].batch_cnt = 0;
     }
+    for i in HOT_PART_BUCKETS { g_part_buckets[i] = 0; }
     clear_slab();
     g_any_dirty = false;
 }
@@ -479,17 +557,45 @@ fn invalidate_topology_cache() {
 }
 
 // ---------------------------------------------------------------------------
-// 4. Hot Write-Through Partition Engine & Bounded Slab
+// 4. Hot Write-Through Partition Engine & Bounded Slab (O(1) Hash Lookup + LRU)
 // ---------------------------------------------------------------------------
 
-fn find_hot_part(stream_id: u32, topic_id: u32, partition_id: u32) -> i64 {
-    for i in MAX_HOT_PARTITIONS {
-        if g_hot_parts[i].active &&
-           g_hot_parts[i].stream_id == stream_id &&
-           g_hot_parts[i].topic_id == topic_id &&
-           g_hot_parts[i].partition_id == partition_id {
-            return i;
+fn part_hash_bucket(stream_id: u32, topic_id: u32, partition_id: u32) -> i64 {
+    var h: u64 = (stream_id as u64) * 2654435761 ^ ((topic_id as u64) * 2246822519) ^ ((partition_id as u64) * 3266489917);
+    h = (h ^ (h >> 16)) & 511;
+    return h as i64;
+}
+
+fn rebuild_part_index() {
+    for i in HOT_PART_BUCKETS { g_part_buckets[i] = 0; }
+    for slot in MAX_HOT_PARTITIONS {
+        if !g_hot_parts[slot].active { continue; }
+        var b = part_hash_bucket(g_hot_parts[slot].stream_id, g_hot_parts[slot].topic_id, g_hot_parts[slot].partition_id);
+        for _ in HOT_PART_BUCKETS {
+            if g_part_buckets[b] == 0 {
+                g_part_buckets[b] = (slot + 1) as! i16;
+                break;
+            }
+            b = (b + 1) & 511;
         }
+    }
+}
+
+fn find_hot_part(stream_id: u32, topic_id: u32, partition_id: u32) -> i64 {
+    var b = part_hash_bucket(stream_id, topic_id, partition_id);
+    for _ in HOT_PART_BUCKETS {
+        let ent = g_part_buckets[b];
+        if ent == 0 { return -1; }
+        let slot: i64 = (ent as i64) - 1;
+        if g_hot_parts[slot].active &&
+           g_hot_parts[slot].stream_id == stream_id &&
+           g_hot_parts[slot].topic_id == topic_id &&
+           g_hot_parts[slot].partition_id == partition_id {
+            g_lru_clock += 1;
+            g_hot_parts[slot].last_used_seq = g_lru_clock;
+            return slot;
+        }
+        b = (b + 1) & 511;
     }
     return -1;
 }
@@ -590,10 +696,12 @@ fn invalidate_partition(stream_id: u32, topic_id: u32, partition_id: u32) {
         g_hot_parts[slot].dirty_idx = false;
         g_hot_parts[slot].pending_idx = "";
         g_hot_parts[slot].batch_cnt = 0;
+        rebuild_part_index();
     }
 }
 
 fn invalidate_topic(stream_id: u32, topic_id: u32) {
+    var changed = false;
     for i in MAX_HOT_PARTITIONS {
         if g_hot_parts[i].active &&
            g_hot_parts[i].stream_id == stream_id &&
@@ -604,11 +712,14 @@ fn invalidate_topic(stream_id: u32, topic_id: u32) {
             g_hot_parts[i].dirty_idx = false;
             g_hot_parts[i].pending_idx = "";
             g_hot_parts[i].batch_cnt = 0;
+            changed = true;
         }
     }
+    if changed { rebuild_part_index(); }
 }
 
 fn invalidate_stream(stream_id: u32) {
+    var changed = false;
     for i in MAX_HOT_PARTITIONS {
         if g_hot_parts[i].active && g_hot_parts[i].stream_id == stream_id {
             if g_wbuf_slot == i { g_wbuf_len = 0; g_wbuf_slot = -1; }
@@ -617,8 +728,10 @@ fn invalidate_stream(stream_id: u32) {
             g_hot_parts[i].dirty_idx = false;
             g_hot_parts[i].pending_idx = "";
             g_hot_parts[i].batch_cnt = 0;
+            changed = true;
         }
     }
+    if changed { rebuild_part_index(); }
 }
 
 // Get live partition head (RAM-first, SQLite fallback) for offset validation / polling.
@@ -716,14 +829,26 @@ fn load_or_get_partition(db: const kboot_orm::Db&, data_dir: const u8[:],
         if !g_hot_parts[i].active { slot = i; break; }
     }
     if slot < 0 {
-        flush_all(db);
-        slot = 0;
+        // LRU eviction: flush least-recently-used hot partition cleanly before reusing its slot
+        var lru_slot: i64 = 0;
+        var lru_seq: u64 = g_hot_parts[0].last_used_seq;
+        for i in 1..MAX_HOT_PARTITIONS {
+            if g_hot_parts[i].last_used_seq < lru_seq {
+                lru_seq = g_hot_parts[i].last_used_seq;
+                lru_slot = i;
+            }
+        }
+        flush_partition(db, g_hot_parts[lru_slot].stream_id, g_hot_parts[lru_slot].topic_id, g_hot_parts[lru_slot].partition_id);
+        g_hot_parts[lru_slot].active = false;
+        rebuild_part_index();
+        slot = lru_slot;
     }
 
     var lp: u8[>..] = []; var ip: u8[>..] = [];
     segment_store::segment_paths(data_dir, t.stream_id, t.topic_id, pid, seg_start, lp, ip);
     let disk_sz = stat_size(lp[..], false);
 
+    g_lru_clock += 1;
     g_hot_parts[slot].active = true;
     g_hot_parts[slot].stream_id = t.stream_id;
     g_hot_parts[slot].topic_id = t.topic_id;
@@ -746,8 +871,19 @@ fn load_or_get_partition(db: const kboot_orm::Db&, data_dir: const u8[:],
     g_hot_parts[slot].log_path = kboot_ddd::clip(lp[..], 511);
     g_hot_parts[slot].idx_path = kboot_ddd::clip(ip[..], 511);
     g_hot_parts[slot].last_disk_size = if disk_sz >= 0 { disk_sz } else { 0 };
+    g_hot_parts[slot].last_used_seq = g_lru_clock;
     g_hot_parts[slot].pending_idx = "";
     g_hot_parts[slot].batch_cnt = 0;
+
+    // Insert into open-addressing O(1) lookup bucket
+    var b = part_hash_bucket(t.stream_id, t.topic_id, pid);
+    for _ in HOT_PART_BUCKETS {
+        if g_part_buckets[b] == 0 {
+            g_part_buckets[b] = (slot + 1) as! i16;
+            break;
+        }
+        b = (b + 1) & 511;
+    }
     return slot;
 }
 
@@ -850,9 +986,14 @@ fn append_placed_batch(db: const kboot_orm::Db&, data_dir: const u8[:], slot: i6
     }
 
     let log_pos = g_hot_parts[slot].active_seg_size;
+    let imm_fsync = stream_ctx::needs_immediate_fsync(g_fsync_mode);
     var written: u64 = 0;
     if enc.enabled {
-        if g_wbuf_slot == slot { let _ = flush_log_buf(); }
+        if g_wbuf_slot == slot {
+            if !flush_log_buf() {
+                return identity_ctx::err_iggy(identity_ctx::ERR_CANNOT_APPEND_MESSAGE, "failed flushing segment .log before encrypted write");
+            }
+        }
         var env: u8[>..] = [];
         let eerr = crypto_kmq::encrypt_envelope(enc.key[..], enc.key_id[..], batch_bytes, env);
         if kboot_ddd::is_err(eerr) { return eerr; }
@@ -863,11 +1004,18 @@ fn append_placed_batch(db: const kboot_orm::Db&, data_dir: const u8[:], slot: i6
         if !append_file(g_hot_parts[slot].log_path[..], to_write[..]) {
             return identity_ctx::err_iggy(identity_ctx::ERR_CANNOT_APPEND_MESSAGE, "failed appending encrypted segment .log");
         }
+        if imm_fsync {
+            if !segment_store::fsync_segment_barrier(g_hot_parts[slot].log_path[..],
+                    base_offset + msg_cnt - 1, log_pos + (to_write.len as u64)) {
+                return identity_ctx::err_iggy(identity_ctx::ERR_CANNOT_APPEND_MESSAGE, "failed fsync on encrypted segment .log");
+            }
+            g_metric_fsyncs += 1;
+        }
         written = to_write.len as u64;
         g_hot_parts[slot].last_disk_size += to_write.len;
-    } else if log_pos == 0 || batch_bytes.len >= WRITE_COALESCE_BYTES || !ensure_wbuf_alloc() {
-        // Always flush first batch of a segment immediately (fresh-segment durability & torn-tail visibility)
-        // and write large >= 512 KiB batches directly in one syscall.
+    } else if imm_fsync || log_pos == 0 || batch_bytes.len >= WRITE_COALESCE_BYTES || !ensure_wbuf_alloc() {
+        // Anchored in DurabilityFsyncAndBackpressure.tla (`AlwaysFsyncDurableBeforeAck`, `WriteErrorNeverAdvancesOffset`):
+        // Always flush immediately when --fsync-mode=always, first batch of a segment, or >= 512 KiB batch.
         if g_wbuf_slot == slot && g_wbuf_len > 0 {
             if !flush_log_buf() {
                 return identity_ctx::err_iggy(identity_ctx::ERR_CANNOT_APPEND_MESSAGE, "failed flushing coalesced segment .log");
@@ -875,6 +1023,13 @@ fn append_placed_batch(db: const kboot_orm::Db&, data_dir: const u8[:], slot: i6
         }
         if !append_file(g_hot_parts[slot].log_path[..], batch_bytes) {
             return identity_ctx::err_iggy(identity_ctx::ERR_CANNOT_APPEND_MESSAGE, "failed appending segment .log");
+        }
+        if imm_fsync {
+            if !segment_store::fsync_segment_barrier(g_hot_parts[slot].log_path[..],
+                    base_offset + msg_cnt - 1, log_pos + (batch_bytes.len as u64)) {
+                return identity_ctx::err_iggy(identity_ctx::ERR_CANNOT_APPEND_MESSAGE, "failed fsync on segment .log");
+            }
+            g_metric_fsyncs += 1;
         }
         written = batch_bytes.len as u64;
         g_hot_parts[slot].last_disk_size += batch_bytes.len;
@@ -957,6 +1112,8 @@ fn append_placed_batch(db: const kboot_orm::Db&, data_dir: const u8[:], slot: i6
     }
 
     written_out = written;
+    g_metric_produce_msgs += msg_cnt;
+    g_metric_produce_bytes += written;
     return kboot_ddd::ok_err();
 }
 
@@ -1026,6 +1183,8 @@ fn try_poll_hot_raw_batch(db: const kboot_orm::Db&, stream_id: u32, topic_id: u3
     matched_count_out = b.count;
     chain_next_out = b.base_offset + b.count;
     let _ = ffi::bytes(g_slab_ptr[b.slab_half] + (b.slab_off as u64), b.slab_len, raw_batch_out);
+    g_metric_hot_hits += 1;
+    g_metric_poll_msgs += b.count;
     return 1;
 }
 
@@ -1103,6 +1262,8 @@ fn try_poll_hot_http_json(db: const kboot_orm::Db&, stream_id: u32, topic_id: u3
         bi += 1;
     }
     out_json.append("]}");
+    g_metric_hot_hits += 1;
+    g_metric_poll_msgs += emitted;
     return 1;
 }
 
@@ -1148,5 +1309,6 @@ fn try_poll_hot_messages(db: const kboot_orm::Db&, stream_id: u32, topic_id: u32
         }
         bi += 1;
     }
+    g_metric_hot_hits += 1;
     return 1;
 }

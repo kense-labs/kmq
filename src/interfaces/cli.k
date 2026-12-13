@@ -34,7 +34,7 @@ import src.interfaces.http_router;
 import src.interfaces.binary_router;
 import src.interfaces.client_sdk;
 
-let VERSION: const u8[:] = "v0.12.5-kmq (100% Pure-K Equivalent of Apache Iggy · 4-Layer KBoot DDD · Hot Zero-Copy Engine · Multi-Node VSR + TCP/WS + HTTP REST + Pure-K TLS 1.3 · 11 TLA+ Specs)";
+let VERSION: const u8[:] = "v0.13.0-kmq (100% Pure-K Enterprise GA Equivalent of Apache Iggy · 4-Layer KBoot DDD · Hot Zero-Copy Engine · Quorum VSR + TCP/WS + HTTP REST + Hot-Reload TLS 1.3 · 13 TLA+ Specs)";
 
 // Command indices
 let CMD_ROOT: i64           = 0;
@@ -94,8 +94,11 @@ let F_QUORUM: i64         = 23;
 let F_NEW_PASSWORD: i64   = 24;
 let F_AUTO_FAILOVER: i64  = 25;
 let F_HEARTBEAT_MS: i64   = 26;
+let F_FSYNC_MODE: i64     = 27;
+let F_RATE_LIMIT_RPS: i64 = 28;
+let F_MAX_BATCH_BYTES: i64 = 29;
 
-let CLI_FLAGS: const cordis_cli::Flag[27] = [
+let CLI_FLAGS: const cordis_cli::Flag[30] = [
     cordis_cli::Flag { name: "data-dir", short: 'd', kind: cordis_cli::TEXT, value_name: "DIR", default_value: "./local_data", has_default: true, inherit: true, summary: "Data root directory (streams/, meta.db, tls/)" },
     cordis_cli::Flag { name: "host", kind: cordis_cli::TEXT, value_name: "ADDR", default_value: "127.0.0.1", has_default: true, inherit: true, summary: "Bind or target host address" },
     cordis_cli::Flag { command: CMD_SERVER, name: "http-port", kind: cordis_cli::INTEGER, value_name: "PORT", default_value: "3000", has_default: true, summary: "HTTP REST API listen port (0 to disable)" },
@@ -121,24 +124,34 @@ let CLI_FLAGS: const cordis_cli::Flag[27] = [
     cordis_cli::Flag { command: CMD_SERVER, name: "peers", kind: cordis_cli::TEXT, value_name: "LIST", default_value: "", has_default: true, summary: "Peer TCP endpoints: id=host:port,..." },
     cordis_cli::Flag { command: CMD_SERVER, name: "quorum", kind: cordis_cli::INTEGER, value_name: "N", default_value: "1", has_default: true, summary: "Required write quorum including primary" },
     cordis_cli::Flag { command: CMD_USER_CREATE, name: "new-password", kind: cordis_cli::TEXT, value_name: "PASS", default_value: "secret123", has_default: true, summary: "Password for newly created user" },
-    cordis_cli::Flag { command: CMD_SERVER, name: "auto-failover", summary: "Enable automatic heartbeat leader election & returning-node catch-up" },
+    cordis_cli::Flag { command: CMD_SERVER, name: "auto-failover", summary: "Enable automatic quorum-voted VSR failover & returning-node catch-up" },
     cordis_cli::Flag { command: CMD_SERVER, name: "heartbeat-ms", kind: cordis_cli::INTEGER, value_name: "MS", default_value: "250", has_default: true, summary: "Cluster heartbeat & catch-up interval in milliseconds" },
+    cordis_cli::Flag { command: CMD_SERVER, name: "fsync-mode", kind: cordis_cli::TEXT, value_name: "MODE", default_value: "os", has_default: true, summary: "Durability fsync mode: os (default), interval, or always" },
+    cordis_cli::Flag { command: CMD_SERVER, name: "rate-limit-rps", kind: cordis_cli::INTEGER, value_name: "RPS", default_value: "0", has_default: true, summary: "Optional server-wide request rate limit per second (0 = unlimited)" },
+    cordis_cli::Flag { command: CMD_SERVER, name: "max-batch-bytes", kind: cordis_cli::INTEGER, value_name: "BYTES", default_value: "0", has_default: true, summary: "Optional max produce batch payload bytes (0 = default 64 MiB)" },
 ];
 
-// Global immutable server context & deferred poll slot state (keeps async coroutine frames tiny!)
+// Global immutable server context, deferred poll slot state, and hot-reloadable TLS PKI buffers
 var g_srv_ctx: http_router::ServerCtx = http_router::ServerCtx { .. };
-var g_defer_specs: binary_router::DeferredPollSpec[64] = [binary_router::DeferredPollSpec { .. }; 64];
-var g_defer_sess: binary_router::BinarySession[64] = [binary_router::BinarySession { .. }; 64];
+var g_defer_specs: binary_router::DeferredPollSpec[256] = [binary_router::DeferredPollSpec { .. }; 256];
+var g_defer_sess: binary_router::BinarySession[256] = [binary_router::BinarySession { .. }; 256];
+var g_tls_dir: u8[..255] = "";
+var g_tls_cert_mtime: i64 = 0;
+var g_tls_ca_der: u8[..4095] = "";
+var g_tls_srv_der: u8[..4095] = "";
+var g_tls_srv_key: u8[..4095] = "";
 
 // ---------------------------------------------------------------------------
 // Async Multi-Protocol Workers (HTTP/1.1, TLS 1.3 HTTPS, TCP VSR, WebSocket VSR)
 // ---------------------------------------------------------------------------
 
-// Synchronous non-blocking read + 2ms kernel raw_poll fast-wait (0 coroutine alloc, 0 scheduler yield on hot bursts).
-// Returns >0 bytes read, 0 on EOF, -1 on error, -2 on idle (>2ms, caller should park in net::read_async).
+// Concurrency-adaptive synchronous read fast-path:
+// Uses 2ms kernel raw_poll fast-wait when <= 2 active conns (ultra-low p50 latency),
+// and yields immediately (0ms block) to the async reactor under high concurrency (> 2 conns)!
 fn try_read_hot(fd: i64, out: u8[>..]&, max: i64) -> i64 {
     let n0 = net::read_some(fd, out, max);
     if n0 != -2 { return n0; }
+    if hot_engine::active_conns() > 2 { return -2; }
     var eintr: i32 = 0;
     let r = net::raw_poll((fd - 1) as! u64, 1, 2, eintr);
     if r > 0 {
@@ -207,6 +220,8 @@ fn process_http_frame(db: const kboot_orm::Db&, rbuf: u8[>..]&, wbuf: u8[>..]&,
 }
 
 async fn handle_http_conn(fd: i64, db: kboot_orm::Db) {
+    hot_engine::conn_opened();
+    defer hot_engine::conn_closed();
     defer net::close(fd);
     let _ = net::raw_set_nodelay((fd - 1) as! u64, true);
     let _ = net::raw_set_nonblock((fd - 1) as! u64, true);
@@ -238,14 +253,43 @@ async fn handle_http_conn(fd: i64, db: kboot_orm::Db) {
     }
 }
 
-async fn handle_tls_conn(fd: i64, db: kboot_orm::Db,
-                         srv_der: const u8[:], srv_key: const u8[:], ca_der: const u8[:]) {
+fn copy_current_tls_pki(ca_out: u8[>..]&, srv_out: u8[>..]&, key_out: u8[>..]&) -> bool {
+    ca_out.clear(); srv_out.clear(); key_out.clear();
+    if g_tls_srv_der.len == 0 || g_tls_srv_key.len == 0 { return false; }
+    ca_out.append(g_tls_ca_der[..]);
+    srv_out.append(g_tls_srv_der[..]);
+    key_out.append(g_tls_srv_key[..]);
+    return true;
+}
+
+fn try_hot_reload_tls_pki() {
+    if g_tls_dir.len == 0 { return; }
+    var crt_p: u8[>..] = [];
+    format(crt_p, g_tls_dir[..], "/server.crt");
+    let mt = stat_mtime(crt_p[..], false);
+    if mt <= 0 || mt == g_tls_cert_mtime { return; }
+    var nca: u8[>..] = []; var nsrv: u8[>..] = []; var nkey: u8[>..] = [];
+    if net_transport::load_pki_der(g_tls_dir[..], nca, nsrv, nkey) &&
+       nca.len <= 4095 && nsrv.len > 0 && nsrv.len <= 4095 && nkey.len > 0 && nkey.len <= 4095 {
+        g_tls_ca_der = kboot_ddd::clip(nca[..], 4095);
+        g_tls_srv_der = kboot_ddd::clip(nsrv[..], 4095);
+        g_tls_srv_key = kboot_ddd::clip(nkey[..], 4095);
+        g_tls_cert_mtime = mt;
+        write_stderr("kmq tls: hot-reloaded server certificate without restart\n");
+    }
+}
+
+async fn handle_tls_conn(fd: i64, db: kboot_orm::Db) {
+    hot_engine::conn_opened();
+    defer hot_engine::conn_closed();
     defer net::close(fd);
     let _ = net::raw_set_nodelay((fd - 1) as! u64, true);
     let _ = net::raw_set_nonblock((fd - 1) as! u64, true);
+    var l_ca: u8[>..] = []; var l_srv: u8[>..] = []; var l_key: u8[>..] = [];
+    if !copy_current_tls_pki(l_ca, l_srv, l_key) { return; }
     var ch = crypto_tls::Channel { .. };
     var cli_cn: u8[>..] = []; var cli_org: u8[>..] = [];
-    if !(await crypto_tls::tls13_server_handshake_async(fd, srv_der, srv_key, ca_der, ch, cli_cn, cli_org, 10000)) {
+    if !(await crypto_tls::tls13_server_handshake_async(fd, l_srv[..], l_key[..], l_ca[..], ch, cli_cn, cli_org, 10000)) {
         return;
     }
     var rbuf: u8[>..] = []; var wbuf: u8[>..] = [];
@@ -267,7 +311,7 @@ async fn handle_tls_conn(fd: i64, db: kboot_orm::Db,
 
 // Sync helper called from async deferred wait loop
 fn probe_deferred_slot(db: const kboot_orm::Db&, slot: i64) -> bool {
-    if slot < 0 || slot >= 64 { return true; }
+    if slot < 0 || slot >= 256 { return true; }
     var pr = messaging_service::PollResult { .. };
     var probe = message_ctx::MessageList { .. };
     let now_us: u64 = (kboot_ddd::now_ms() as! u64) * 1000;
@@ -309,7 +353,7 @@ async fn wait_deferred_slot_async(db: kboot_orm::Db, slot: i64, wait_ms: i64) ->
 }
 
 fn finish_deferred_slot(db: const kboot_orm::Db&, slot: i64, cancelled: bool, out_frame: u8[>..]&) {
-    if slot < 0 || slot >= 64 { return; }
+    if slot < 0 || slot >= 256 { return; }
     binary_router::finish_deferred_poll(g_srv_ctx, db, g_defer_sess[slot], g_defer_specs[slot], cancelled, out_frame);
     g_defer_specs[slot] = binary_router::DeferredPollSpec { .. };
 }
@@ -325,7 +369,7 @@ fn dispatch_vsr_step(db: const kboot_orm::Db&, sess: binary_router::BinarySessio
     var dspec = binary_router::DeferredPollSpec { .. };
     binary_router::dispatch_mut(g_srv_ctx, db, sess, hdr, rbuf[bstart..bend], wbuf, dspec);
     net_transport::consume_buf_cursor(rbuf, rpos, bend);
-    if dspec.active && dspec.slot >= 0 && dspec.slot < 64 {
+    if dspec.active && dspec.slot >= 0 && dspec.slot < 256 {
         g_defer_specs[dspec.slot] = dspec;
         g_defer_sess[dspec.slot] = sess;
         defer_slot = dspec.slot;
@@ -335,6 +379,8 @@ fn dispatch_vsr_step(db: const kboot_orm::Db&, sess: binary_router::BinarySessio
 }
 
 async fn handle_tcp_vsr_conn(fd: i64, db: kboot_orm::Db) {
+    hot_engine::conn_opened();
+    defer hot_engine::conn_closed();
     defer net::close(fd);
     let _ = net::raw_set_nodelay((fd - 1) as! u64, true);
     let _ = net::raw_set_nonblock((fd - 1) as! u64, true);
@@ -373,6 +419,8 @@ async fn handle_tcp_vsr_conn(fd: i64, db: kboot_orm::Db) {
 }
 
 async fn handle_ws_vsr_conn(fd: i64, db: kboot_orm::Db) {
+    hot_engine::conn_opened();
+    defer hot_engine::conn_closed();
     defer net::close(fd);
     let _ = net::raw_set_nodelay((fd - 1) as! u64, true);
     let _ = net::raw_set_nonblock((fd - 1) as! u64, true);
@@ -454,12 +502,11 @@ async fn http_worker(ch: channel::Channel<i64>, db: kboot_orm::Db) {
     }
 }
 
-async fn tls_worker(ch: channel::Channel<i64>, db: kboot_orm::Db,
-                    srv_der: const u8[:], srv_key: const u8[:], ca_der: const u8[:]) {
+async fn tls_worker(ch: channel::Channel<i64>, db: kboot_orm::Db) {
     while true {
         let fd, ok = await channel::recv_async<i64>(ch);
         if !ok { break; }
-        await handle_tls_conn(fd, db, srv_der, srv_key, ca_der);
+        await handle_tls_conn(fd, db);
     }
 }
 
@@ -486,6 +533,9 @@ async fn bg_cleaner_task(db: kboot_orm::Db) {
         if is_cancelled() { break; }
         let _ = hot_engine::flush_log_buf();
         tick += 1;
+        if tick % 20 == 0 {
+            try_hot_reload_tls_pki();
+        }
         if tick % 40 == 0 {
             hot_engine::flush_all(db);
         }
@@ -563,11 +613,29 @@ fn cluster_tick_step(db: const kboot_orm::Db&, auto_failover: bool,
             missed_ticks += 1;
             if cluster_ctx::should_trigger_auto_election(cur_role, local_id, lowest_live_id,
                     missed_ticks, 3, live_nodes, g_srv_ctx.cluster.quorum) {
-                var new_v: u32 = 0;
-                if !kboot_ddd::is_err(system_service::cmd_promote_local_node(db, local_id, now_us, new_v)) {
-                    missed_ticks = 0;
-                    needs_catchup = false;
-                    write_stderr(str("kmq cluster: auto-elected node=", local_id, " as primary at view=", new_v, "\n"));
+                // Quorum-voted VSR View-Change handshake (prevents asymmetric partition split-brain!)
+                // Anchored in VsrQuorumViewChangeAndFencing.tla (`QuorumIntersectionPreventsSplitBrain`, `MinorityPartitionNeverElects`).
+                let cand_view: u32 = local_vsr.view + 1;
+                let cand_log_len: u64 = system_service::qry_total_committed_messages(db);
+                var self_v: u32 = 0;
+                if system_service::cmd_vote_view(db, cand_view, local_id, cand_log_len, now_us, self_v) {
+                    var votes: u32 = 1;
+                    for pi in g_srv_ctx.cluster.peer_count {
+                        var pv_ret: u32 = 0;
+                        if vsr_replicator::request_view_vote(g_srv_ctx.cluster.peers[pi],
+                                g_srv_ctx.root_user[..], g_srv_ctx.root_pass[..],
+                                cand_view, local_id, cand_log_len, pv_ret) {
+                            votes += 1;
+                        }
+                    }
+                    if cluster_ctx::has_view_change_quorum(votes, g_srv_ctx.cluster.quorum) {
+                        var new_v: u32 = 0;
+                        if !kboot_ddd::is_err(system_service::cmd_promote_local_node(db, local_id, now_us, new_v)) {
+                            missed_ticks = 0;
+                            needs_catchup = false;
+                            write_stderr(str("kmq cluster: quorum-elected node=", local_id, " as primary at view=", new_v, " (votes=", votes, ")\n"));
+                        }
+                    }
                 }
             }
         }
@@ -659,6 +727,13 @@ fn cmd_server(app: cordis_cli::App&, inv: cordis_cli::Invocation&) -> i64 {
     let quorum_i, _ = cordis_cli::get_int(app, inv, F_QUORUM);
     let auto_failover = cordis_cli::get_bool(app, inv, F_AUTO_FAILOVER);
     let hb_ms_i, _ = cordis_cli::get_int(app, inv, F_HEARTBEAT_MS);
+    let fsync_s = cordis_cli::get(app, inv, F_FSYNC_MODE);
+    let rl_rps_i, _ = cordis_cli::get_int(app, inv, F_RATE_LIMIT_RPS);
+    let max_batch_i, _ = cordis_cli::get_int(app, inv, F_MAX_BATCH_BYTES);
+
+    let fsync_mode = stream_ctx::parse_fsync_mode(fsync_s);
+    hot_engine::set_fsync_mode(fsync_mode);
+    hot_engine::set_rate_limit_rps(if rl_rps_i > 0 { rl_rps_i as! u64 } else { 0 });
 
     let http_port = http_i as! i32;
     let https_port = if https_i > 0 { https_i as! i32 } else if enable_tls { 3443 } else { 0 };
@@ -735,7 +810,9 @@ fn cmd_server(app: cordis_cli::App&, inv: cordis_cli::Invocation&) -> i64 {
     }
     system_service::ensure_cluster_topology(db, cluster_cfg, host, tcp_port as! u16, http_port as! u16, ws_port as! u16);
 
-    var ca_der: u8[>..] = []; var srv_der: u8[>..] = []; var srv_key: u8[>..] = [];
+    g_tls_dir = "";
+    g_tls_cert_mtime = 0;
+    g_tls_ca_der = ""; g_tls_srv_der = ""; g_tls_srv_key = "";
     if https_port > 0 {
         let tls_dir = str(data_dir, "/tls");
         let perr = net_transport::ensure_pki(tls_dir[..]);
@@ -743,10 +820,17 @@ fn cmd_server(app: cordis_cli::App&, inv: cordis_cli::Invocation&) -> i64 {
             write_stderr(str("fatal: TLS PKI setup failed: ", perr.message[..], "\n"));
             return 1;
         }
-        if !net_transport::load_pki_der(tls_dir[..], ca_der, srv_der, srv_key) {
+        var t_ca: u8[>..] = []; var t_srv: u8[>..] = []; var t_key: u8[>..] = [];
+        if !net_transport::load_pki_der(tls_dir[..], t_ca, t_srv, t_key) ||
+           t_ca.len > 4095 || t_srv.len > 4095 || t_key.len > 4095 {
             write_stderr("fatal: failed loading Pure-K TLS PKI\n");
             return 1;
         }
+        g_tls_ca_der = kboot_ddd::clip(t_ca[..], 4095);
+        g_tls_srv_der = kboot_ddd::clip(t_srv[..], 4095);
+        g_tls_srv_key = kboot_ddd::clip(t_key[..], 4095);
+        g_tls_dir = kboot_ddd::clip(tls_dir[..], 255);
+        g_tls_cert_mtime = stat_mtime(str(tls_dir[..], "/server.crt")[..], false);
     }
 
     var http_fd: i64 = 0;
@@ -788,11 +872,13 @@ fn cmd_server(app: cordis_cli::App&, inv: cordis_cli::Invocation&) -> i64 {
         cluster: cluster_cfg,
         root_user: kboot_ddd::clip(eff_root_u, 63),
         root_pass: kboot_ddd::clip(eff_root_p, 63),
+        max_batch_bytes: if max_batch_i > 0 { max_batch_i as! u64 } else { 0 },
     };
 
     write_stderr(str("kmq server (", VERSION, ") ready: node=", cluster_cfg.node_id,
         " role=", if init_role == cluster_ctx::NODE_ROLE_LEADER { "leader" } else { "follower" },
         " peers=", cluster_cfg.peer_count, " quorum=", cluster_cfg.quorum,
+        " fsync=", fsync_s, " rps=", rl_rps_i,
         " recovered=", recovered,
         " enc=", if enc_cfg.enabled { "on" } else { "off" },
         " http=http://", host, ":", http_port,
@@ -800,24 +886,31 @@ fn cmd_server(app: cordis_cli::App&, inv: cordis_cli::Invocation&) -> i64 {
         " tcp=", host, ":", tcp_port,
         " ws=ws://", host, ":", ws_port, "\n"));
 
-    let http_ch = channel::open<i64>(128); defer channel::release(http_ch);
-    let tls_ch  = channel::open<i64>(64);  defer channel::release(tls_ch);
-    let tcp_ch  = channel::open<i64>(128); defer channel::release(tcp_ch);
-    let ws_ch   = channel::open<i64>(64);  defer channel::release(ws_ch);
+    let http_ch = channel::open<i64>(256); defer channel::release(http_ch);
+    let tls_ch  = channel::open<i64>(128); defer channel::release(tls_ch);
+    let tcp_ch  = channel::open<i64>(256); defer channel::release(tcp_ch);
+    let ws_ch   = channel::open<i64>(128); defer channel::release(ws_ch);
 
     task_scope(
         accept_loop(http_fd, http_ch),
         http_worker(http_ch, db), http_worker(http_ch, db), http_worker(http_ch, db), http_worker(http_ch, db),
         http_worker(http_ch, db), http_worker(http_ch, db), http_worker(http_ch, db), http_worker(http_ch, db),
+        http_worker(http_ch, db), http_worker(http_ch, db), http_worker(http_ch, db), http_worker(http_ch, db),
+        http_worker(http_ch, db), http_worker(http_ch, db), http_worker(http_ch, db), http_worker(http_ch, db),
+        http_worker(http_ch, db), http_worker(http_ch, db), http_worker(http_ch, db), http_worker(http_ch, db),
+        http_worker(http_ch, db), http_worker(http_ch, db), http_worker(http_ch, db), http_worker(http_ch, db),
         accept_loop(https_fd, tls_ch),
-        tls_worker(tls_ch, db, srv_der[..], srv_key[..], ca_der[..]),
-        tls_worker(tls_ch, db, srv_der[..], srv_key[..], ca_der[..]),
-        tls_worker(tls_ch, db, srv_der[..], srv_key[..], ca_der[..]),
-        tls_worker(tls_ch, db, srv_der[..], srv_key[..], ca_der[..]),
+        tls_worker(tls_ch, db), tls_worker(tls_ch, db), tls_worker(tls_ch, db), tls_worker(tls_ch, db),
+        tls_worker(tls_ch, db), tls_worker(tls_ch, db), tls_worker(tls_ch, db), tls_worker(tls_ch, db),
         accept_loop(tcp_fd, tcp_ch),
         tcp_vsr_worker(tcp_ch, db), tcp_vsr_worker(tcp_ch, db), tcp_vsr_worker(tcp_ch, db), tcp_vsr_worker(tcp_ch, db),
         tcp_vsr_worker(tcp_ch, db), tcp_vsr_worker(tcp_ch, db), tcp_vsr_worker(tcp_ch, db), tcp_vsr_worker(tcp_ch, db),
+        tcp_vsr_worker(tcp_ch, db), tcp_vsr_worker(tcp_ch, db), tcp_vsr_worker(tcp_ch, db), tcp_vsr_worker(tcp_ch, db),
+        tcp_vsr_worker(tcp_ch, db), tcp_vsr_worker(tcp_ch, db), tcp_vsr_worker(tcp_ch, db), tcp_vsr_worker(tcp_ch, db),
+        tcp_vsr_worker(tcp_ch, db), tcp_vsr_worker(tcp_ch, db), tcp_vsr_worker(tcp_ch, db), tcp_vsr_worker(tcp_ch, db),
+        tcp_vsr_worker(tcp_ch, db), tcp_vsr_worker(tcp_ch, db), tcp_vsr_worker(tcp_ch, db), tcp_vsr_worker(tcp_ch, db),
         accept_loop(ws_fd, ws_ch),
+        ws_vsr_worker(ws_ch, db), ws_vsr_worker(ws_ch, db), ws_vsr_worker(ws_ch, db), ws_vsr_worker(ws_ch, db),
         ws_vsr_worker(ws_ch, db), ws_vsr_worker(ws_ch, db), ws_vsr_worker(ws_ch, db), ws_vsr_worker(ws_ch, db),
         bg_cleaner_task(db),
         bg_cluster_task(db, auto_failover, hb_ms_i),

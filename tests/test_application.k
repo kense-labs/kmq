@@ -200,3 +200,51 @@ fn test_consumer_group_cooperative_rebalance_and_fencing_service() {
     assert(!kboot_ddd::is_err(consumer_group_service::cmd_sync_cg(db, sid, tid, gid, 10, g2, st2, a1, r1)));
     assert(g2 == 4 && a1.len == 4);
 }
+
+fn test_vsr_quorum_vote_persistence_and_cg_lag_metrics() {
+    var uid: u8[>..] = [];
+    kboot_ddd::uuid_v4(uid);
+    var tmp: u8[>..] = [];
+    format(tmp, "/tmp/kmq-ent-app-", uid[..]);
+    assert(os::make_dir_all(tmp[..]));
+    defer os::remove_dir_all(tmp[..]);
+
+    var db, oerr = kboot_orm::db_open_sqlite(":memory:");
+    assert(!kboot_ddd::is_err(oerr));
+    defer kboot_orm::db_close(db);
+    assert(!kboot_ddd::is_err(schema::migrate_all(db)));
+
+    let corr = kboot_ddd::correlation_new("test", "root", "ent-app");
+    var s = stream_ctx::StreamAggregate { .. };
+    assert(!kboot_ddd::is_err(topology_service::cmd_create_stream(db, "ent-stream", "{}", 1000, corr, s)));
+    let sid = stream_ctx::id_numeric(s.stream_id);
+    var t = stream_ctx::TopicAggregate { .. };
+    assert(!kboot_ddd::is_err(topology_service::cmd_create_topic(db, tmp[..], sid, "ent-topic", 1, stream_ctx::COMP_NONE, 1, 0, 0, 1048576, "{}", 1000, corr, t)));
+    let tid = stream_ctx::id_numeric(t.topic_id);
+
+    // Produce 5 messages (offsets 0..4) and commit consumer offset at 1 -> lag MUST equal 3!
+    let no_enc = crypto_kmq::EncryptionConfig { enabled: false, .. };
+    var ml = message_ctx::MessageList { .. };
+    for i in 5 { message_ctx::msg_list_push(ml, 0, 2000 + (i as u64), 2000, 0, (i + 1) as u64, 0, "lag-msg", ""); }
+    let part = stream_ctx::Partitioning { kind: stream_ctx::PART_KIND_PARTITION_ID, partition_id: 0, .. };
+    var sr = messaging_service::SendResult { .. };
+    assert(!kboot_ddd::is_err(messaging_service::cmd_send_messages(db, tmp[..], no_enc, sid, tid, part, 0, 0, 0, 0, ml, true, 2000, corr, sr)));
+    let cref = message_ctx::ConsumerRef { kind: message_ctx::CONSUMER_INDIVIDUAL, id: stream_ctx::id_numeric(1) };
+    assert(!kboot_ddd::is_err(messaging_service::cmd_store_consumer_offset(db, cref, 0, 0, sid, tid, true, 0, 1, 2100)));
+
+    var stats = system_service::SystemStats { .. };
+    system_service::qry_stats(db, 1000, 3000, stats);
+    assert(stats.cg_lag_total == 3 && stats.cg_lag_max == 3);
+    var prom: u8[>..] = [];
+    system_service::format_prometheus_metrics(stats, prom);
+    assert(find(prom[..], "kmq_consumer_group_lag_total 3\n") >= 0);
+    assert(find(prom[..], "kmq_hot_cache_hits_total ") >= 0);
+    assert(find(prom[..], "kmq_fsync_total ") >= 0);
+
+    // VSR quorum view-change voting persistence: local_log_len == 5
+    var lv: u32 = 0;
+    assert(!system_service::cmd_vote_view(db, 1, 2, 4, 3000, lv)); // stale log (4 < 5) REJECTED!
+    assert(system_service::cmd_vote_view(db, 1, 2, 5, 3000, lv));  // up-to-date candidate 2 GRANTED!
+    assert(!system_service::cmd_vote_view(db, 1, 3, 6, 3000, lv)); // conflicting candidate 3 in same view 1 REJECTED!
+    assert(system_service::cmd_vote_view(db, 2, 3, 6, 3000, lv));  // higher view 2 GRANTED!
+}

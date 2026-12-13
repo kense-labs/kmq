@@ -230,3 +230,70 @@ fn test_hot_engine_coherency_bitrot_invalidation_and_auth_cache() {
     hot_engine::invalidate_auth_cache();
     assert(hot_engine::check_jwt_cache_msg_perm(db, "tok-def", 1500, true, 1, 1) == 0); // invalidated!
 }
+
+fn test_streaming_cold_read_fsync_always_and_uncommitted_truncation() {
+    var uid: u8[>..] = [];
+    kboot_ddd::uuid_v4(uid);
+    var tmp: u8[>..] = [];
+    format(tmp, "/tmp/kmq-ent-infra-", uid[..]);
+    assert(os::make_dir_all(tmp[..]));
+    defer os::remove_dir_all(tmp[..]);
+
+    var db_p: u8[>..] = [];
+    format(db_p, tmp[..], "/meta.db");
+    var db, oerr = kboot_orm::db_open_sqlite(db_p[..]);
+    assert(!kboot_ddd::is_err(oerr));
+    defer kboot_orm::db_close(db);
+    assert(!kboot_ddd::is_err(schema::migrate_all(db)));
+
+    assert(!kboot_ddd::is_err(kboot_orm::db_exec(db,
+        "INSERT INTO kmq_partitions (stream_id, topic_id, partition_id, created_at_us, segments_count, current_offset, has_messages, size_bytes, messages_count, incarnation, owner_generation) VALUES (1, 1, 0, 1000, 1, 0, 0, 0, 0, 1, 1)")));
+    assert(!kboot_ddd::is_err(kboot_orm::db_exec(db,
+        "INSERT INTO kmq_segments (stream_id, topic_id, partition_id, start_offset, end_offset, size_bytes, messages_count, sealed, last_timestamp_us) VALUES (1, 1, 0, 0, 0, 0, 0, 0, 0)")));
+    assert(segment_store::init_segment_files(tmp[..], 1, 1, 0, 0));
+
+    // Exercise --fsync-mode=always durability barrier + multi-batch cold streaming indexed read
+    hot_engine::set_fsync_mode(stream_ctx::FSYNC_ALWAYS);
+    defer hot_engine::set_fsync_mode(stream_ctx::FSYNC_OS);
+
+    let t = stream_ctx::TopicAggregate { stream_id: 1, topic_id: 1, partitions_count: 1, segment_max_bytes: 10485760, .. };
+    let no_enc = crypto_kmq::EncryptionConfig { enabled: false, .. };
+    let slot = hot_engine::load_or_get_partition(db, tmp[..], t, 0);
+    assert(slot >= 0);
+
+    var rt_before = hot_engine::RuntimeMetrics { .. };
+    hot_engine::read_runtime_metrics(rt_before);
+
+    // Append 5 batches of 2 messages each (offsets 0..9)
+    for bi in 5 {
+        var ml = message_ctx::MessageList { .. };
+        var p0: u8[>..] = []; format(p0, "cold-msg-", bi * 2);
+        var p1: u8[>..] = []; format(p1, "cold-msg-", bi * 2 + 1);
+        message_ctx::msg_list_push(ml, 0, 1000 + (bi as u64) * 10, 1000, 0, (bi * 2 + 1) as u64, 0, p0[..], "");
+        message_ctx::msg_list_push(ml, 0, 1001 + (bi as u64) * 10, 1000, 0, (bi * 2 + 2) as u64, 0, p1[..], "");
+        var bb: u8[>..] = [];
+        assert(!kboot_ddd::is_err(message_ctx::build_canonical_batch(0, (bi * 2) as u64, 1000 + (bi as u64) * 10, 0, 0, 0, 0, ml, bb)));
+        var w: u64 = 0;
+        assert(!kboot_ddd::is_err(hot_engine::append_placed_batch(db, tmp[..], slot, (bi * 2) as u64, 2, 1000 + (bi as u64) * 10, bb[..], no_enc, w)));
+        assert(w == (bb.len as u64));
+    }
+    var rt_after = hot_engine::RuntimeMetrics { .. };
+    hot_engine::read_runtime_metrics(rt_after);
+    assert(rt_after.fsyncs_total >= rt_before.fsyncs_total + 5);
+    hot_engine::flush_all(db);
+
+    // Streaming indexed cold read starting at offset 6 (must skip batches 0..2 via 24B sparse index!)
+    var cold = message_ctx::MessageList { .. };
+    assert(!kboot_ddd::is_err(segment_store::read_segment_messages(tmp[..], 1, 1, 0, 0, 6, false, 0, 3, no_enc, cold)));
+    assert(cold.metas.len == 3);
+    assert(cold.metas[0].offset == 6 && message_ctx::msg_payload(cold, 0) == "cold-msg-6");
+    assert(cold.metas[2].offset == 8 && message_ctx::msg_payload(cold, 2) == "cold-msg-8");
+
+    // Truncate uncommitted suffix past 4 messages (offsets 0..3 remain, offsets 4..9 truncated cleanly!)
+    var vb: u64 = 0; var vm: u64 = 0; var lo: u64 = 0;
+    assert(!kboot_ddd::is_err(segment_store::truncate_segment_to_max_msgs(tmp[..], 1, 1, 0, 0, 4, no_enc, vb, vm, lo)));
+    assert(vm == 4 && lo == 3 && vb > 0);
+    var after_trunc = message_ctx::MessageList { .. };
+    assert(!kboot_ddd::is_err(segment_store::read_segment_messages(tmp[..], 1, 1, 0, 0, 0, false, 0, 20, no_enc, after_trunc)));
+    assert(after_trunc.metas.len == 4 && after_trunc.metas[3].offset == 3);
+}

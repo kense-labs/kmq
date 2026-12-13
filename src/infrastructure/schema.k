@@ -22,6 +22,8 @@ CREATE TABLE IF NOT EXISTS kmq_meta_state (
     op INTEGER NOT NULL DEFAULT 0,
     commit_op INTEGER NOT NULL DEFAULT 0,
     primary_node_id INTEGER NOT NULL DEFAULT 1,
+    voted_view INTEGER NOT NULL DEFAULT 0,
+    voted_for INTEGER NOT NULL DEFAULT 0,
     next_user_id INTEGER NOT NULL DEFAULT 1,
     next_stream_id INTEGER NOT NULL DEFAULT 1,
     next_client_id INTEGER NOT NULL DEFAULT 1,
@@ -204,7 +206,12 @@ CREATE TABLE IF NOT EXISTS kmq_cluster_ops (
     created_at_us INTEGER NOT NULL
 );
 """;
-    return kboot_orm::db_exec(db, ddl);
+    let err = kboot_orm::db_exec(db, ddl);
+    if kboot_ddd::is_err(err) { return err; }
+    // Backward-compatible schema evolution for pre-existing meta.db files
+    let _ = kboot_orm::db_exec(db, "ALTER TABLE kmq_meta_state ADD COLUMN voted_view INTEGER NOT NULL DEFAULT 0");
+    let _ = kboot_orm::db_exec(db, "ALTER TABLE kmq_meta_state ADD COLUMN voted_for INTEGER NOT NULL DEFAULT 0");
+    return kboot_ddd::ok_err();
 }
 
 // Allocate next monotonic VSR metadata op and advance commit_op inside active transaction.

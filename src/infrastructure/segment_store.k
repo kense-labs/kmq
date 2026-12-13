@@ -75,6 +75,18 @@ fn init_segment_files(data_dir: const u8[:], stream_id: u32, topic_id: u32,
     return true;
 }
 
+// Durable OS fsync + directory-sync barrier via write_file_atomic (.commit marker)
+// Works identically in both AOT native binaries and JIT unit-test runtime.
+// Anchored in DurabilityFsyncAndBackpressure.tla (`AlwaysFsyncDurableBeforeAck`).
+fn fsync_segment_barrier(log_path: const u8[:], committed_offset: u64, committed_size: u64) -> bool {
+    var sync_p: u8[>..] = [];
+    format(sync_p, log_path, ".commit");
+    var meta_b: u8[>..] = [];
+    binary::write_u64le(meta_b, committed_offset);
+    binary::write_u64le(meta_b, committed_size);
+    return write_file_atomic(sync_p[..], meta_b[..]);
+}
+
 // Append a canonical batch to segment .log + 24-byte sparse index entry to .index.
 // Anchored in SegmentBitrotAndCrashRecovery.tla (`NoPlaintextWhenEncryptionEnabled`, `CommittedBatchDurable`).
 fn append_batch(data_dir: const u8[:], stream_id: u32, topic_id: u32, partition_id: u32,
@@ -114,20 +126,51 @@ fn append_batch(data_dir: const u8[:], stream_id: u32, topic_id: u32, partition_
         return identity_ctx::err_iggy(identity_ctx::ERR_CANNOT_APPEND_MESSAGE, "failed appending to segment .index");
     }
     if fsync_durable {
-        var sync_p: u8[>..] = [];
-        format(sync_p, lp[..], ".commit");
-        var meta_b: u8[>..] = [];
-        binary::write_u64le(meta_b, base_offset);
-        binary::write_u64le(meta_b, current_log_pos + (to_write.len as u64));
-        let _ = write_file_atomic(sync_p[..], meta_b[..]);
+        if !fsync_segment_barrier(lp[..], base_offset, current_log_pos + (to_write.len as u64)) {
+            return identity_ctx::err_iggy(identity_ctx::ERR_CANNOT_APPEND_MESSAGE, "failed fsync commit barrier on segment .log");
+        }
     }
     written_bytes_out = to_write.len as u64;
     return kboot_ddd::ok_err();
 }
 
-// Read & checksum-verify batches from one segment matching offset/timestamp bounds.
+// Stream-read exactly `need` bytes appended into `out`.
+// Returns: 1 = read `need` bytes, 0 = clean EOF before reading any byte, -1 = truncated/IO error.
+fn stream_read_exact(rid: u64, out: u8[>..]&, need: i64) -> i32 {
+    if need <= 0 { return 1; }
+    let start_len = out.len;
+    let target_len = start_len + need;
+    while out.len < target_len {
+        let rem = target_len - out.len;
+        let chunk = if rem > 65536 { 65536 } else { rem };
+        let n = os_reader::read(rid, out, chunk);
+        if n < 0 { return -1; }
+        if n == 0 {
+            return if out.len == start_len { 0 } else { -1 };
+        }
+    }
+    return 1;
+}
+
+// Skip `skip` bytes in bounded 64 KiB chunks (zero full-file RAM allocation on cold segments!).
+fn stream_skip_bytes(rid: u64, skip: i64) -> bool {
+    var rem = skip;
+    var scratch: u8[>..] = [];
+    while rem > 0 {
+        scratch.clear();
+        let take = if rem > 65536 { 65536 } else { rem };
+        let n = os_reader::read(rid, scratch, take);
+        if n <= 0 { return false; }
+        rem -= n;
+    }
+    return true;
+}
+
+// Read & checksum-verify batches from one segment matching offset/timestamp bounds using
+// bounded streaming chunk I/O + 24-byte sparse index seek (never loads entire `.log` into RAM!).
 // Rejects ANY corrupted batch or tampered encrypted envelope (zero silent bitrot).
-// Anchored in SegmentBitrotAndCrashRecovery.tla (`BitrotNeverReturnedToConsumer`).
+// Anchored in SegmentBitrotAndCrashRecovery.tla (`BitrotNeverReturnedToConsumer`)
+// and DurabilityFsyncAndBackpressure.tla (`ColdIndexedReadMatchesCommittedLog`).
 fn read_segment_messages(data_dir: const u8[:], stream_id: u32, topic_id: u32, partition_id: u32,
                          start_offset: u64, min_offset: u64, use_ts_filter: bool, min_ts: u64,
                          max_count: u32, enc: const crypto_kmq::EncryptionConfig&,
@@ -137,11 +180,8 @@ fn read_segment_messages(data_dir: const u8[:], stream_id: u32, topic_id: u32, p
     if !file_exists(lp[..]) {
         return kboot_ddd::ok_err();
     }
-    var raw: u8[>..] = [];
-    if !read_file(lp[..], raw) {
-        return identity_ctx::err_iggy(identity_ctx::ERR_SEGMENT_NOT_FOUND, "failed reading segment .log");
-    }
-    if raw.len == 0 { return kboot_ddd::ok_err(); }
+    let file_sz = stat_size(lp[..], false);
+    if file_sz <= 0 { return kboot_ddd::ok_err(); }
 
     // Use 24-byte sparse index to fast-seek start position when reading by offset
     var pos: i64 = 0;
@@ -149,7 +189,6 @@ fn read_segment_messages(data_dir: const u8[:], stream_id: u32, topic_id: u32, p
         var idx_raw: u8[>..] = [];
         if read_file(ip[..], idx_raw) && idx_raw.len >= stream_ctx::INDEX_ENTRY_SIZE {
             let n_entries = idx_raw.len / stream_ctx::INDEX_ENTRY_SIZE;
-            // Binary search for largest index entry with entry.offset <= min_offset
             var lo: i64 = 0;
             var hi: i64 = n_entries - 1;
             var best_pos: i64 = 0;
@@ -164,38 +203,66 @@ fn read_segment_messages(data_dir: const u8[:], stream_id: u32, topic_id: u32, p
                     hi = mid - 1;
                 }
             }
-            if best_pos >= 0 && best_pos < raw.len {
+            if best_pos >= 0 && best_pos < file_sz {
                 pos = best_pos;
             }
         }
     }
 
+    let rid = os_reader::open(lp[..]);
+    if rid == 0 {
+        return identity_ctx::err_iggy(identity_ctx::ERR_SEGMENT_NOT_FOUND, "failed opening segment .log");
+    }
+    defer os_reader::close(rid);
+
+    if pos > 0 && !stream_skip_bytes(rid, pos) {
+        return identity_ctx::err_iggy(identity_ctx::ERR_INVALID_MESSAGE_CHECKSUM, "failed seeking indexed segment position");
+    }
+
     let start_cnt = msgs_out.metas.len;
     let limit: i64 = if max_count == 0 { 1000000 } else { max_count };
-    while pos < raw.len && (msgs_out.metas.len - start_cnt) < limit {
-        var batch_plain: u8[>..] = [];
+    var pfx: u8[>..] = [];
+    var batch_plain: u8[>..] = [];
+    var enc_buf: u8[>..] = [];
+
+    while pos < file_sz && (msgs_out.metas.len - start_cnt) < limit {
+        pfx.clear();
+        let rc0 = stream_read_exact(rid, pfx, 16);
+        if rc0 == 0 { break; }
+        if rc0 < 0 {
+            return identity_ctx::err_iggy(identity_ctx::ERR_INVALID_MESSAGE_CHECKSUM, "corrupt truncated batch header in segment");
+        }
+        batch_plain.clear();
         var frame_len: i64 = 0;
-        if pos + 16 <= raw.len && raw[pos..pos + 8] == ENC_SEG_MAGIC {
-            let elen = binary::u64le(raw[..], pos + 8) as i64;
-            if elen < 54 || pos + 16 + elen > raw.len {
+        if pfx[0..8] == ENC_SEG_MAGIC {
+            let elen = binary::u64le(pfx[..], 8) as i64;
+            if elen < 54 || pos + 16 + elen > file_sz {
                 return identity_ctx::err_iggy(identity_ctx::ERR_INVALID_MESSAGE_CHECKSUM, "corrupt encrypted segment frame");
             }
             if !enc.enabled {
                 return identity_ctx::err_iggy(identity_ctx::ERR_CANNOT_DECRYPT_DATA, "segment is encrypted but encryption key not configured");
             }
-            let derr = crypto_kmq::decrypt_envelope(enc.key[..], raw[pos + 16..pos + 16 + elen], batch_plain);
+            enc_buf.clear();
+            if stream_read_exact(rid, enc_buf, elen) != 1 {
+                return identity_ctx::err_iggy(identity_ctx::ERR_INVALID_MESSAGE_CHECKSUM, "corrupt truncated encrypted segment frame");
+            }
+            let derr = crypto_kmq::decrypt_envelope(enc.key[..], enc_buf[..], batch_plain);
             if kboot_ddd::is_err(derr) { return derr; }
             frame_len = 16 + elen;
         } else {
-            if pos + message_ctx::BATCH_HEADER_SIZE > raw.len {
+            batch_plain.append(pfx[..]);
+            if stream_read_exact(rid, batch_plain, message_ctx::BATCH_HEADER_SIZE - 16) != 1 {
                 return identity_ctx::err_iggy(identity_ctx::ERR_INVALID_MESSAGE_CHECKSUM, "corrupt truncated batch header in segment");
             }
-            let bh, bok = message_ctx::decode_batch_header(raw[..], pos);
+            let bh, bok = message_ctx::decode_batch_header(batch_plain[..], 0);
             let blen = bh.batch_length as i64;
-            if !bok || blen < message_ctx::BATCH_HEADER_SIZE || pos + blen > raw.len {
+            if !bok || blen < message_ctx::BATCH_HEADER_SIZE || pos + blen > file_sz {
                 return identity_ctx::err_iggy(identity_ctx::ERR_INVALID_MESSAGE_CHECKSUM, "corrupt batch_length in segment");
             }
-            batch_plain.append(raw[pos..pos + blen]);
+            let body_rem = blen - message_ctx::BATCH_HEADER_SIZE;
+            if body_rem > 0 && stream_read_exact(rid, batch_plain, body_rem) != 1 {
+                return identity_ctx::err_iggy(identity_ctx::ERR_INVALID_MESSAGE_CHECKSUM, "corrupt truncated batch body in segment");
+            }
             frame_len = blen;
         }
         var bhdr = message_ctx::BatchHeader { .. };
@@ -278,6 +345,67 @@ fn recover_segment_tail(data_dir: const u8[:], stream_id: u32, topic_id: u32, pa
         }
         let _ = write_file_atomic(ip[..], rebuilt_idx[..]);
     } else if rebuilt_idx.len > 0 && stat_size(ip[..], false) != rebuilt_idx.len {
+        let _ = write_file_atomic(ip[..], rebuilt_idx[..]);
+    }
+    return kboot_ddd::ok_err();
+}
+
+// Truncate uncommitted divergent tail batches in a segment so returning partitioned old primaries
+// strictly match the new quorum leader's committed prefix (`keep_max_offset` exclusive).
+// Anchored in VsrQuorumViewChangeAndFencing.tla (`ElectedLeaderHasCommittedLog`).
+fn truncate_segment_to_max_msgs(data_dir: const u8[:], stream_id: u32, topic_id: u32, partition_id: u32,
+                                start_offset: u64, keep_max_offset_excl: u64,
+                                enc: const crypto_kmq::EncryptionConfig&,
+                                valid_bytes_out: u64&, valid_msgs_out: u64&,
+                                last_offset_out: u64&) -> kboot_ddd::DomainError {
+    valid_bytes_out = 0; valid_msgs_out = 0; last_offset_out = start_offset;
+    var lp: u8[>..] = []; var ip: u8[>..] = [];
+    segment_paths(data_dir, stream_id, topic_id, partition_id, start_offset, lp, ip);
+    if !file_exists(lp[..]) { return kboot_ddd::ok_err(); }
+
+    var raw: u8[>..] = [];
+    if !read_file(lp[..], raw) {
+        return identity_ctx::err_iggy(identity_ctx::ERR_SEGMENT_NOT_FOUND, "failed reading segment during log truncation");
+    }
+    var pos: i64 = 0;
+    var rebuilt_idx: u8[>..] = [];
+    while pos < raw.len {
+        var batch_plain: u8[>..] = [];
+        var frame_len: i64 = 0;
+        if pos + 16 <= raw.len && raw[pos..pos + 8] == ENC_SEG_MAGIC {
+            let elen = binary::u64le(raw[..], pos + 8) as i64;
+            if elen < 54 || pos + 16 + elen > raw.len || !enc.enabled { break; }
+            if kboot_ddd::is_err(crypto_kmq::decrypt_envelope(enc.key[..], raw[pos + 16..pos + 16 + elen], batch_plain)) { break; }
+            frame_len = 16 + elen;
+        } else {
+            if pos + message_ctx::BATCH_HEADER_SIZE > raw.len { break; }
+            let bh, bok = message_ctx::decode_batch_header(raw[..], pos);
+            let blen = bh.batch_length as i64;
+            if !bok || blen < message_ctx::BATCH_HEADER_SIZE || pos + blen > raw.len { break; }
+            batch_plain.append(raw[pos..pos + blen]);
+            frame_len = blen;
+        }
+        var bhdr = message_ctx::BatchHeader { .. };
+        var tmp = message_ctx::MessageList { .. };
+        if kboot_ddd::is_err(message_ctx::verify_and_decode_batch(batch_plain[..], bhdr, tmp)) { break; }
+        if bhdr.base_offset + bhdr.message_count > keep_max_offset_excl { break; }
+        let ie = stream_ctx::IndexEntry {
+            offset: bhdr.base_offset,
+            timestamp: bhdr.base_timestamp,
+            position: pos as u64,
+        };
+        stream_ctx::encode_index_entry(ie, rebuilt_idx);
+        valid_msgs_out += bhdr.message_count;
+        if bhdr.message_count > 0 {
+            last_offset_out = bhdr.base_offset + bhdr.message_count - 1;
+        }
+        pos += frame_len;
+    }
+    valid_bytes_out = pos as u64;
+    if pos < raw.len {
+        if !write_file_atomic(lp[..], raw[..pos]) {
+            return identity_ctx::err_iggy(identity_ctx::ERR_ERROR, "failed truncating uncommitted segment suffix");
+        }
         let _ = write_file_atomic(ip[..], rebuilt_idx[..]);
     }
     return kboot_ddd::ok_err();
