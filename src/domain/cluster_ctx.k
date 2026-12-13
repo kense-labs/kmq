@@ -1,0 +1,221 @@
+// Bounded Context: Cluster, VSR Consensus State & Client Sessions
+// Strict DDD Domain Layer: ZERO I/O, ZERO SQL, ZERO HTTP, ZERO OS/FFI.
+
+namespace cluster_ctx;
+
+import std;
+import binary;
+import base64;
+import kboot_ddd;
+import src.domain.identity_ctx;
+
+@kboot_ddd::BoundedContext("cluster", "1.0")
+struct ClusterContext {}
+
+// ---------------------------------------------------------------------------
+// Constants: Cluster Roles/Status, Transport Kinds, Eviction Reasons, Pagination
+// ---------------------------------------------------------------------------
+
+let NODE_ROLE_LEADER: u8   = 0;
+let NODE_ROLE_FOLLOWER: u8 = 1;
+
+let NODE_STATUS_HEALTHY: u8     = 0;
+let NODE_STATUS_STARTING: u8    = 1;
+let NODE_STATUS_STOPPING: u8    = 2;
+let NODE_STATUS_UNREACHABLE: u8 = 3;
+
+let TRANSPORT_TCP: u8  = 1;
+let TRANSPORT_QUIC: u8 = 2;
+let TRANSPORT_HTTP: u8 = 3;
+let TRANSPORT_WS: u8   = 4;
+
+// EvictionReason (exact parity with core/binary_protocol/src/consensus/header.rs)
+let EVICT_NO_SESSION: u8                = 1;
+let EVICT_CLIENT_RELEASE_TOO_LOW: u8    = 2;
+let EVICT_CLIENT_RELEASE_TOO_HIGH: u8   = 3;
+let EVICT_INVALID_REQUEST_OP: u8        = 4;
+let EVICT_INVALID_REQUEST_BODY: u8      = 5;
+let EVICT_INVALID_REQUEST_BODY_SIZE: u8 = 6;
+let EVICT_SESSION_TOO_LOW: u8           = 7;
+let EVICT_SESSION_RELEASE_MISMATCH: u8  = 8;
+let EVICT_INVALID_CREDENTIALS: u8       = 9;
+let EVICT_INVALID_TOKEN: u8             = 10;
+let EVICT_USER_INACTIVE: u8             = 11;
+let EVICT_SESSION_ERROR: u8             = 12;
+let EVICT_STALE_CLIENT: u8              = 13;
+let EVICT_INCOMPATIBLE_PROTOCOL: u8     = 14;
+let EVICT_MALFORMED_LOGIN: u8           = 15;
+
+let PAGE_ORDER_ID: u8      = 0;
+let PAGE_ORDER_CREATED: u8 = 1;
+let PAGE_DEFAULT_LIMIT: u32 = 100;
+let PAGE_MAX_LIMIT: u32     = 1000;
+
+let CURSOR_KIND_ID: u8      = 1;
+let CURSOR_KIND_CREATED: u8 = 2;
+
+// ---------------------------------------------------------------------------
+// Value Objects & Entities
+// ---------------------------------------------------------------------------
+
+@kboot_ddd::ValueObject("ClusterIdentity")
+struct ClusterIdentity {
+    cluster_uid: u8[16] = [0; 16],
+    cluster_name: u8[..127] = "kmq-cluster",
+}
+
+@kboot_ddd::Entity("ClusterNode")
+struct ClusterNodeEntity {
+    node_id: u32 = 1,
+    name: u8[..127] = "kmq-node-1",
+    ip: u8[..63] = "127.0.0.1",
+    tcp_port: u16 = 8090,
+    quic_port: u16 = 8080,
+    http_port: u16 = 3000,
+    ws_port: u16 = 8092,
+    role: u8 = NODE_ROLE_LEADER,
+    status: u8 = NODE_STATUS_HEALTHY,
+}
+
+@kboot_ddd::Aggregate("VsrMetadataState", "cluster")
+struct VsrMetadataState {
+    view: u32 = 0,
+    op: u64 = 0,
+    commit: u64 = 0,
+    primary_node_id: u32 = 1,
+}
+
+// Anchored in VsrMetadataConsensusAndSession.tla (`CommitNeverExceedsOp`, `ViewMonotonic`).
+@kboot_ddd::Invariant("vsr_prepare_commit_order")
+fn vsr_advance_commit(st: VsrMetadataState&, new_op: u64) -> kboot_ddd::DomainError {
+    if new_op != st.op + 1 {
+        return identity_ctx::err_iggy(identity_ctx::ERR_METADATA_HISTORY_CHANGED, "non-contiguous VSR op");
+    }
+    st.op = new_op;
+    st.commit = new_op;
+    return kboot_ddd::ok_err();
+}
+
+@kboot_ddd::Invariant("vsr_view_monotonic")
+fn vsr_advance_view(st: VsrMetadataState&, new_view: u32, new_primary: u32) -> kboot_ddd::DomainError {
+    if new_view < st.view {
+        return identity_ctx::err_iggy(identity_ctx::ERR_METADATA_HISTORY_CHANGED, "VSR view cannot regress");
+    }
+    st.view = new_view;
+    st.primary_node_id = new_primary;
+    return kboot_ddd::ok_err();
+}
+
+@kboot_ddd::Entity("ClientSession")
+struct ClientSessionEntity {
+    client_id: u32 = 0,
+    client_u128_lo: u64 = 0,
+    client_u128_hi: u64 = 0,
+    session_id: u64 = 0,
+    user_id: u32 = 0,
+    authenticated: bool = false,
+    evicted: bool = false,
+    last_request: u64 = 0,
+    transport: u8 = TRANSPORT_TCP,
+    address: u8[..63] = "127.0.0.1:0",
+    created_at_us: u64 = 0,
+}
+
+// Validate monotonic VSR client request numbering & eviction fencing.
+// Anchored in VsrMetadataConsensusAndSession.tla (`EvictedSessionNeverMutates`, `ClientRequestMonotonic`).
+@kboot_ddd::Invariant("client_session_request_order")
+fn validate_session_request(sess: const ClientSessionEntity&, req_session: u64,
+                            req_num: u64, is_replicated: bool) -> u8 {
+    if sess.evicted || !sess.authenticated || sess.session_id == 0 {
+        return EVICT_NO_SESSION;
+    }
+    if req_session != 0 && req_session < sess.session_id {
+        return EVICT_SESSION_TOO_LOW;
+    }
+    if is_replicated && req_num > 0 && req_num < sess.last_request {
+        return EVICT_STALE_CLIENT;
+    }
+    return 0;
+}
+
+@kboot_ddd::ValueObject("MetadataChange")
+struct MetadataChangeRecord {
+    op: u64 = 0,
+    timestamp_us: u64 = 0,
+    kind: u8[..31] = "",
+    resource_id: u32 = 0,
+    summary: u8[..255] = "",
+}
+
+@kboot_ddd::ValueObject("ClusterOperation")
+struct ClusterOperationEntity {
+    op_id: u64 = 0,
+    request_id: u8[..63] = "",
+    action: u8[..31] = "",
+    state: u8[..31] = "completed",
+    detail: u8[..255] = "",
+    created_at_us: u64 = 0,
+}
+
+// ---------------------------------------------------------------------------
+// WirePageQuery & `pg1_` Cursor Codec (exact Apache Iggy pagination)
+// ---------------------------------------------------------------------------
+
+@kboot_ddd::ValueObject("PageQuery")
+struct PageQuery {
+    order: u8 = PAGE_ORDER_ID,
+    descending: bool = false,
+    limit: u32 = PAGE_DEFAULT_LIMIT,
+    has_limit: bool = false,
+    has_cursor: bool = false,
+    cursor_kind: u8 = 0,
+    cursor_id: u64 = 0,
+    cursor_created_at: u64 = 0,
+    name_filter: u8[..255] = "",
+}
+
+fn page_limit_clamped(q: const PageQuery&) -> u32 {
+    if q.limit == 0 { return PAGE_DEFAULT_LIMIT; }
+    if q.limit > PAGE_MAX_LIMIT { return PAGE_MAX_LIMIT; }
+    return q.limit;
+}
+
+fn encode_cursor_bin(kind: u8, created_at: u64, id: u64, out: u8[>..]&) {
+    out.clear();
+    out.push(kind);
+    if kind == CURSOR_KIND_CREATED {
+        binary::write_u64le(out, created_at);
+    }
+    binary::write_u64le(out, id);
+}
+
+fn decode_cursor_bin(raw: const u8[:], kind_out: u8&, created_out: u64&, id_out: u64&) -> bool {
+    if raw.len == 9 && raw[0] == CURSOR_KIND_ID {
+        kind_out = CURSOR_KIND_ID;
+        created_out = 0;
+        id_out = binary::u64le(raw, 1);
+        return true;
+    }
+    if raw.len == 17 && raw[0] == CURSOR_KIND_CREATED {
+        kind_out = CURSOR_KIND_CREATED;
+        created_out = binary::u64le(raw, 1);
+        id_out = binary::u64le(raw, 9);
+        return true;
+    }
+    return false;
+}
+
+fn encode_cursor_str(kind: u8, created_at: u64, id: u64, out: u8[>..]&) {
+    out.clear();
+    var bin: u8[>..] = [];
+    encode_cursor_bin(kind, created_at, id, bin);
+    out.append("pg1_");
+    base64::encode(out, bin[..]);
+}
+
+fn decode_cursor_str(s: const u8[:], kind_out: u8&, created_out: u64&, id_out: u64&) -> bool {
+    if !starts_with(s, "pg1_") { return false; }
+    var bin: u8[>..] = [];
+    if !base64::decode(bin, s[4..]) { return false; }
+    return decode_cursor_bin(bin[..], kind_out, created_out, id_out);
+}

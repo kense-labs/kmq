@@ -1,0 +1,347 @@
+// Infrastructure Layer: Apache Iggy On-Disk Append-Only Segment & 24-Byte Sparse Index Store
+// Layout: {data_dir}/streams/{stream_id}/topics/{topic_id}/partitions/{partition_id}/
+//         {start_offset:020}.log   (canonical 256B BatchHeader + 48B BatchMessageHeader frames,
+//                                   or KMQE1SEG + KMQE1 authenticated envelope when encrypted)
+//         {start_offset:020}.index (24B entries: [offset: u64 LE][timestamp: u64 LE][position: u64 LE])
+// Includes crash-recovery torn-tail truncation, bitrot checksum verification on every read,
+// and SQLite online VACUUM INTO snapshot export.
+
+namespace segment_store;
+
+import std;
+import os;
+import binary;
+import kboot_ddd;
+import kboot_orm;
+import src.domain.identity_ctx;
+import src.domain.stream_ctx;
+import src.domain.message_ctx;
+import src.infrastructure.crypto_kmq;
+
+let ENC_SEG_MAGIC: const u8[:] = "KMQE1SEG";
+
+// Format a u64 as 20-digit zero-padded string (matching Apache Iggy `{start_offset:020}`)
+fn format_offset_20(v: u64, out: u8[>..]&) {
+    var tmp: u8[20] = ['0'; 20];
+    var x = v;
+    var i: i64 = 19;
+    while x > 0 && i >= 0 {
+        tmp[i] = ('0' as u8) + ((x % 10) as! u8);
+        x = x / 10;
+        i -= 1;
+    }
+    out.append(tmp[..]);
+}
+
+fn partition_dir_path(data_dir: const u8[:], stream_id: u32, topic_id: u32,
+                      partition_id: u32, out: u8[>..]&) {
+    out.clear();
+    format(out, data_dir, "/streams/", stream_id, "/topics/", topic_id, "/partitions/", partition_id);
+}
+
+fn segment_paths(data_dir: const u8[:], stream_id: u32, topic_id: u32,
+                 partition_id: u32, start_offset: u64,
+                 log_out: u8[>..]&, idx_out: u8[>..]&) {
+    var dir: u8[>..] = [];
+    partition_dir_path(data_dir, stream_id, topic_id, partition_id, dir);
+    log_out.clear();
+    idx_out.clear();
+    log_out.append(dir[..]); log_out.push('/');
+    format_offset_20(start_offset, log_out);
+    log_out.append(".log");
+
+    idx_out.append(dir[..]); idx_out.push('/');
+    format_offset_20(start_offset, idx_out);
+    idx_out.append(".index");
+}
+
+fn ensure_partition_dir(data_dir: const u8[:], stream_id: u32, topic_id: u32, partition_id: u32) -> bool {
+    var dir: u8[>..] = [];
+    partition_dir_path(data_dir, stream_id, topic_id, partition_id, dir);
+    return os::make_dir_all(dir[..]);
+}
+
+fn init_segment_files(data_dir: const u8[:], stream_id: u32, topic_id: u32,
+                      partition_id: u32, start_offset: u64) -> bool {
+    if !ensure_partition_dir(data_dir, stream_id, topic_id, partition_id) { return false; }
+    var lp: u8[>..] = []; var ip: u8[>..] = [];
+    segment_paths(data_dir, stream_id, topic_id, partition_id, start_offset, lp, ip);
+    if !file_exists(lp[..]) {
+        if !write_file(lp[..], "") { return false; }
+    }
+    if !file_exists(ip[..]) {
+        if !write_file(ip[..], "") { return false; }
+    }
+    return true;
+}
+
+// Append a canonical batch to segment .log + 24-byte sparse index entry to .index.
+// Anchored in SegmentBitrotAndCrashRecovery.tla (`NoPlaintextWhenEncryptionEnabled`, `CommittedBatchDurable`).
+fn append_batch(data_dir: const u8[:], stream_id: u32, topic_id: u32, partition_id: u32,
+                start_offset: u64, current_log_pos: u64, base_offset: u64, base_ts: u64,
+                batch_bytes: const u8[:], enc: const crypto_kmq::EncryptionConfig&,
+                fsync_durable: bool, written_bytes_out: u64&) -> kboot_ddd::DomainError {
+    written_bytes_out = 0;
+    if !ensure_partition_dir(data_dir, stream_id, topic_id, partition_id) {
+        return identity_ctx::err_iggy(identity_ctx::ERR_CANNOT_APPEND_MESSAGE, "failed creating partition dir");
+    }
+    var lp: u8[>..] = []; var ip: u8[>..] = [];
+    segment_paths(data_dir, stream_id, topic_id, partition_id, start_offset, lp, ip);
+
+    var to_write: u8[>..] = [];
+    if enc.enabled {
+        var env: u8[>..] = [];
+        let eerr = crypto_kmq::encrypt_envelope(enc.key[..], enc.key_id[..], batch_bytes, env);
+        if kboot_ddd::is_err(eerr) { return eerr; }
+        to_write.append(ENC_SEG_MAGIC);
+        binary::write_u64le(to_write, env.len as u64);
+        to_write.append(env[..]);
+    } else {
+        to_write.append(batch_bytes);
+    }
+
+    if !append_file(lp[..], to_write[..]) {
+        return identity_ctx::err_iggy(identity_ctx::ERR_CANNOT_APPEND_MESSAGE, "failed appending to segment .log");
+    }
+    var idx_bytes: u8[>..] = [];
+    let ie = stream_ctx::IndexEntry {
+        offset: base_offset,
+        timestamp: base_ts,
+        position: current_log_pos,
+    };
+    stream_ctx::encode_index_entry(ie, idx_bytes);
+    if !append_file(ip[..], idx_bytes[..]) {
+        return identity_ctx::err_iggy(identity_ctx::ERR_CANNOT_APPEND_MESSAGE, "failed appending to segment .index");
+    }
+    if fsync_durable {
+        var sync_p: u8[>..] = [];
+        format(sync_p, lp[..], ".commit");
+        var meta_b: u8[>..] = [];
+        binary::write_u64le(meta_b, base_offset);
+        binary::write_u64le(meta_b, current_log_pos + (to_write.len as u64));
+        let _ = write_file_atomic(sync_p[..], meta_b[..]);
+    }
+    written_bytes_out = to_write.len as u64;
+    return kboot_ddd::ok_err();
+}
+
+// Read & checksum-verify batches from one segment matching offset/timestamp bounds.
+// Rejects ANY corrupted batch or tampered encrypted envelope (zero silent bitrot).
+// Anchored in SegmentBitrotAndCrashRecovery.tla (`BitrotNeverReturnedToConsumer`).
+fn read_segment_messages(data_dir: const u8[:], stream_id: u32, topic_id: u32, partition_id: u32,
+                         start_offset: u64, min_offset: u64, use_ts_filter: bool, min_ts: u64,
+                         max_count: u32, enc: const crypto_kmq::EncryptionConfig&,
+                         msgs_out: message_ctx::MessageList&) -> kboot_ddd::DomainError {
+    var lp: u8[>..] = []; var ip: u8[>..] = [];
+    segment_paths(data_dir, stream_id, topic_id, partition_id, start_offset, lp, ip);
+    if !file_exists(lp[..]) {
+        return kboot_ddd::ok_err();
+    }
+    var raw: u8[>..] = [];
+    if !read_file(lp[..], raw) {
+        return identity_ctx::err_iggy(identity_ctx::ERR_SEGMENT_NOT_FOUND, "failed reading segment .log");
+    }
+    if raw.len == 0 { return kboot_ddd::ok_err(); }
+
+    // Use 24-byte sparse index to fast-seek start position when reading by offset
+    var pos: i64 = 0;
+    if !use_ts_filter && min_offset > start_offset && file_exists(ip[..]) {
+        var idx_raw: u8[>..] = [];
+        if read_file(ip[..], idx_raw) && idx_raw.len >= stream_ctx::INDEX_ENTRY_SIZE {
+            let n_entries = idx_raw.len / stream_ctx::INDEX_ENTRY_SIZE;
+            // Binary search for largest index entry with entry.offset <= min_offset
+            var lo: i64 = 0;
+            var hi: i64 = n_entries - 1;
+            var best_pos: i64 = 0;
+            while lo <= hi {
+                let mid = lo + (hi - lo) / 2;
+                let e, ok = stream_ctx::decode_index_entry(idx_raw[..], mid * stream_ctx::INDEX_ENTRY_SIZE);
+                if !ok { break; }
+                if e.offset <= min_offset {
+                    best_pos = e.position as i64;
+                    lo = mid + 1;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            if best_pos >= 0 && best_pos < raw.len {
+                pos = best_pos;
+            }
+        }
+    }
+
+    let start_cnt = msgs_out.metas.len;
+    let limit: i64 = if max_count == 0 { 1000000 } else { max_count };
+    while pos < raw.len && (msgs_out.metas.len - start_cnt) < limit {
+        var batch_plain: u8[>..] = [];
+        var frame_len: i64 = 0;
+        if pos + 16 <= raw.len && raw[pos..pos + 8] == ENC_SEG_MAGIC {
+            let elen = binary::u64le(raw[..], pos + 8) as i64;
+            if elen < 54 || pos + 16 + elen > raw.len {
+                return identity_ctx::err_iggy(identity_ctx::ERR_INVALID_MESSAGE_CHECKSUM, "corrupt encrypted segment frame");
+            }
+            if !enc.enabled {
+                return identity_ctx::err_iggy(identity_ctx::ERR_CANNOT_DECRYPT_DATA, "segment is encrypted but encryption key not configured");
+            }
+            let derr = crypto_kmq::decrypt_envelope(enc.key[..], raw[pos + 16..pos + 16 + elen], batch_plain);
+            if kboot_ddd::is_err(derr) { return derr; }
+            frame_len = 16 + elen;
+        } else {
+            if pos + message_ctx::BATCH_HEADER_SIZE > raw.len {
+                return identity_ctx::err_iggy(identity_ctx::ERR_INVALID_MESSAGE_CHECKSUM, "corrupt truncated batch header in segment");
+            }
+            let bh, bok = message_ctx::decode_batch_header(raw[..], pos);
+            let blen = bh.batch_length as i64;
+            if !bok || blen < message_ctx::BATCH_HEADER_SIZE || pos + blen > raw.len {
+                return identity_ctx::err_iggy(identity_ctx::ERR_INVALID_MESSAGE_CHECKSUM, "corrupt batch_length in segment");
+            }
+            batch_plain.append(raw[pos..pos + blen]);
+            frame_len = blen;
+        }
+        var bhdr = message_ctx::BatchHeader { .. };
+        var tmp_msgs = message_ctx::MessageList { .. };
+        let verr = message_ctx::verify_and_decode_batch(batch_plain[..], bhdr, tmp_msgs);
+        if kboot_ddd::is_err(verr) { return verr; }
+        for i in tmp_msgs.metas.len {
+            if (msgs_out.metas.len - start_cnt) >= limit { break; }
+            let m = tmp_msgs.metas[i];
+            let match_ok = if use_ts_filter { m.timestamp >= min_ts } else { m.offset >= min_offset };
+            if match_ok {
+                let pl = message_ctx::msg_payload(tmp_msgs, i);
+                let uh = message_ctx::msg_headers(tmp_msgs, i);
+                message_ctx::msg_list_push(msgs_out, m.offset, m.timestamp, m.origin_timestamp,
+                    m.checksum, m.id_lo, m.id_hi, pl, uh);
+            }
+        }
+        pos += frame_len;
+    }
+    return kboot_ddd::ok_err();
+}
+
+// Crash recovery: scan a segment .log from byte 0, keep every intact verified batch,
+// atomically truncate any torn partial tail write, and rebuild the 24-byte .index cleanly.
+// Anchored in SegmentBitrotAndCrashRecovery.tla (`TornTailTruncatedCleanly`).
+fn recover_segment_tail(data_dir: const u8[:], stream_id: u32, topic_id: u32, partition_id: u32,
+                        start_offset: u64, enc: const crypto_kmq::EncryptionConfig&,
+                        valid_bytes_out: u64&, valid_msgs_out: u64&,
+                        last_offset_out: u64&, truncated_out: bool&) -> kboot_ddd::DomainError {
+    valid_bytes_out = 0; valid_msgs_out = 0; last_offset_out = start_offset; truncated_out = false;
+    var lp: u8[>..] = []; var ip: u8[>..] = [];
+    segment_paths(data_dir, stream_id, topic_id, partition_id, start_offset, lp, ip);
+    if !file_exists(lp[..]) { return kboot_ddd::ok_err(); }
+
+    var raw: u8[>..] = [];
+    if !read_file(lp[..], raw) {
+        return identity_ctx::err_iggy(identity_ctx::ERR_SEGMENT_NOT_FOUND, "failed reading segment during recovery");
+    }
+    var pos: i64 = 0;
+    var rebuilt_idx: u8[>..] = [];
+    while pos < raw.len {
+        var batch_plain: u8[>..] = [];
+        var frame_len: i64 = 0;
+        if pos + 16 <= raw.len && raw[pos..pos + 8] == ENC_SEG_MAGIC {
+            let elen = binary::u64le(raw[..], pos + 8) as i64;
+            if elen < 54 || pos + 16 + elen > raw.len { truncated_out = true; break; }
+            if !enc.enabled { truncated_out = true; break; }
+            let derr = crypto_kmq::decrypt_envelope(enc.key[..], raw[pos + 16..pos + 16 + elen], batch_plain);
+            if kboot_ddd::is_err(derr) { truncated_out = true; break; }
+            frame_len = 16 + elen;
+        } else {
+            if pos + message_ctx::BATCH_HEADER_SIZE > raw.len { truncated_out = true; break; }
+            let bh, bok = message_ctx::decode_batch_header(raw[..], pos);
+            let blen = bh.batch_length as i64;
+            if !bok || blen < message_ctx::BATCH_HEADER_SIZE || pos + blen > raw.len { truncated_out = true; break; }
+            batch_plain.append(raw[pos..pos + blen]);
+            frame_len = blen;
+        }
+        var bhdr = message_ctx::BatchHeader { .. };
+        var tmp = message_ctx::MessageList { .. };
+        let verr = message_ctx::verify_and_decode_batch(batch_plain[..], bhdr, tmp);
+        if kboot_ddd::is_err(verr) { truncated_out = true; break; }
+
+        let ie = stream_ctx::IndexEntry {
+            offset: bhdr.base_offset,
+            timestamp: bhdr.base_timestamp,
+            position: pos as u64,
+        };
+        stream_ctx::encode_index_entry(ie, rebuilt_idx);
+        valid_msgs_out += bhdr.message_count as u64;
+        if bhdr.message_count > 0 {
+            last_offset_out = bhdr.base_offset + (bhdr.message_count as u64) - 1;
+        }
+        pos += frame_len;
+    }
+    valid_bytes_out = pos as u64;
+    if truncated_out {
+        if !write_file_atomic(lp[..], raw[..pos]) {
+            return identity_ctx::err_iggy(identity_ctx::ERR_ERROR, "failed truncating torn segment tail");
+        }
+        let _ = write_file_atomic(ip[..], rebuilt_idx[..]);
+    }
+    return kboot_ddd::ok_err();
+}
+
+fn delete_segment_files(data_dir: const u8[:], stream_id: u32, topic_id: u32,
+                        partition_id: u32, start_offset: u64) {
+    var lp: u8[>..] = []; var ip: u8[>..] = [];
+    segment_paths(data_dir, stream_id, topic_id, partition_id, start_offset, lp, ip);
+    let _ = delete_file(lp[..]);
+    let _ = delete_file(ip[..]);
+}
+
+fn delete_partition_dir(data_dir: const u8[:], stream_id: u32, topic_id: u32, partition_id: u32) {
+    var dir: u8[>..] = [];
+    partition_dir_path(data_dir, stream_id, topic_id, partition_id, dir);
+    let _ = os::remove_dir_all(dir[..]);
+}
+
+fn delete_topic_dir(data_dir: const u8[:], stream_id: u32, topic_id: u32) {
+    var dir: u8[>..] = [];
+    format(dir, data_dir, "/streams/", stream_id, "/topics/", topic_id);
+    let _ = os::remove_dir_all(dir[..]);
+}
+
+fn delete_stream_dir(data_dir: const u8[:], stream_id: u32) {
+    var dir: u8[>..] = [];
+    format(dir, data_dir, "/streams/", stream_id);
+    let _ = os::remove_dir_all(dir[..]);
+}
+
+// Crash-consistent online SQLite snapshot via VACUUM INTO (returned as raw snapshot bytes)
+fn create_snapshot_bytes(db_path: const u8[:], out: u8[>..]&) -> kboot_ddd::DomainError {
+    out.clear();
+    if !file_exists(db_path) {
+        return identity_ctx::err_iggy(identity_ctx::ERR_SNAPSHOT_FILE_ERROR, "metadata database missing");
+    }
+    var uid: u8[>..] = [];
+    kboot_ddd::uuid_v4(uid);
+    var tmp_dir: u8[>..] = [];
+    format(tmp_dir, "/tmp/kmq-snap-", uid[..]);
+    if !os::make_dir_all(tmp_dir[..]) {
+        return identity_ctx::err_iggy(identity_ctx::ERR_SNAPSHOT_FILE_ERROR, "failed creating temp dir for snapshot");
+    }
+    defer os::remove_dir_all(tmp_dir[..]);
+    var dst: u8[>..] = [];
+    format(dst, tmp_dir[..], "/kmq-snapshot.db");
+
+    var db, oerr = kboot_orm::db_open_sqlite(db_path);
+    if kboot_ddd::is_err(oerr) {
+        return identity_ctx::err_iggy(identity_ctx::ERR_SNAPSHOT_FILE_ERROR, "failed opening db for snapshot");
+    }
+    defer kboot_orm::db_close(db);
+
+    var sql: u8[>..] = [];
+    sql.append("VACUUM INTO '");
+    for c in dst[..] {
+        if c == '\'' { sql.push('\''); }
+        sql.push(c);
+    }
+    sql.push('\'');
+    if kboot_ddd::is_err(kboot_orm::db_exec(db, sql[..])) {
+        return identity_ctx::err_iggy(identity_ctx::ERR_SNAPSHOT_FILE_ERROR, "VACUUM INTO failed");
+    }
+    if !read_file(dst[..], out) || out.len == 0 {
+        return identity_ctx::err_iggy(identity_ctx::ERR_SNAPSHOT_FILE_ERROR, "failed reading snapshot archive");
+    }
+    return kboot_ddd::ok_err();
+}

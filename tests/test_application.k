@@ -1,0 +1,202 @@
+// Unit Tests: KMQ Application Layer (CQRS Services + SQLite WAL + On-Disk Segments)
+// Covers: Root bootstrap, User/RBAC/JWT/PAT lifecycle, Stream/Topic/Partition/Segment CRUD,
+// Segment Rolling + Sealed-Only Deletion, Idempotent Producer Dedup, Cooperative CG Rebalance & Fencing,
+// Polling Strategies (Offset/Timestamp/First/Last/Next + Auto-Commit), Consumer Offsets, Retention & Stats.
+
+import std;
+import os;
+import kboot_ddd;
+import kboot_orm;
+import kmq from "..";
+import kmq.src.domain.identity_ctx;
+import kmq.src.domain.stream_ctx;
+import kmq.src.domain.message_ctx;
+import kmq.src.domain.consumer_group_ctx;
+import kmq.src.domain.cluster_ctx;
+import kmq.src.infrastructure.crypto_kmq;
+import kmq.src.infrastructure.schema;
+import kmq.src.application.identity_service;
+import kmq.src.application.topology_service;
+import kmq.src.application.consumer_group_service;
+import kmq.src.application.messaging_service;
+import kmq.src.application.system_service;
+
+fn test_identity_jwt_revocation_and_pat_service() {
+    var db, oerr = kboot_orm::db_open_sqlite(":memory:");
+    assert(!kboot_ddd::is_err(oerr));
+    defer kboot_orm::db_close(db);
+    assert(!kboot_ddd::is_err(schema::migrate_all(db)));
+
+    // Empty credentials without allow_defaults MUST fail closed!
+    assert(kboot_ddd::is_err(identity_service::cmd_bootstrap_root(db, "", "", false, 1000000)));
+    // With allow_defaults -> creates root user id=0 (iggy/iggy)
+    assert(!kboot_ddd::is_err(identity_service::cmd_bootstrap_root(db, "", "", true, 1000000)));
+
+    let secret = "kmq-app-test-jwt-secret-1234";
+    var u = identity_ctx::UserAggregate { .. };
+    var tok: u8[>..] = []; var exp: u64 = 0;
+    assert(!kboot_ddd::is_err(identity_service::cmd_login_user(db, "iggy", "iggy", secret, 1700000000, u, tok, exp)));
+    assert(u.user_id == 0 && tok.len > 20);
+
+    // Authenticate valid JWT -> ok; Logout revokes jti -> MUST reject immediately!
+    var au = identity_ctx::UserAggregate { .. };
+    assert(!kboot_ddd::is_err(identity_service::qry_authenticate_jwt(db, tok[..], secret, 1700000010, au)));
+    assert(au.user_id == 0);
+    assert(!kboot_ddd::is_err(identity_service::cmd_logout_jwt(db, tok[..], secret, 1700000020)));
+    assert(kboot_ddd::is_err(identity_service::qry_authenticate_jwt(db, tok[..], secret, 1700000030, au)));
+
+    // Create user, change password -> old JWT invalidated via access_revision bump!
+    let corr = kboot_ddd::correlation_new("test", "root", "user");
+    let perms = identity_ctx::Permissions {
+        has_permissions: true,
+        global: identity_ctx::GlobalPermissions { read_streams: true, poll_messages: true, .. },
+        ..
+    };
+    var alice = identity_ctx::UserAggregate { .. };
+    assert(!kboot_ddd::is_err(identity_service::cmd_create_user(db, "alice", "secret123",
+        identity_ctx::USER_STATUS_ACTIVE, perms, "{}", 2000000, corr, alice)));
+    assert(alice.user_id == 1);
+    var atok: u8[>..] = []; var aexp: u64 = 0;
+    assert(!kboot_ddd::is_err(identity_service::cmd_login_user(db, "alice", "secret123", secret, 1700000000, u, atok, aexp)));
+    let aid = stream_ctx::id_numeric(1);
+    assert(!kboot_ddd::is_err(identity_service::cmd_change_password(db, aid, "secret123", "newpass999", false, 3000000, corr)));
+    assert(kboot_ddd::is_err(identity_service::qry_authenticate_jwt(db, atok[..], secret, 1700000010, au)));
+
+    // PAT create, login, expiry, delete
+    var pat_raw: u8[>..] = [];
+    assert(!kboot_ddd::is_err(identity_service::cmd_create_pat(db, 1, "ci-bot", 5000000, 1000000, corr, pat_raw)));
+    var ptok: u8[>..] = []; var pexp: u64 = 0;
+    assert(!kboot_ddd::is_err(identity_service::cmd_login_with_pat(db, pat_raw[..], secret, 2000000, u, ptok, pexp)));
+    assert(u.user_id == 1);
+    // After expiry -> rejected!
+    assert(kboot_ddd::is_err(identity_service::cmd_login_with_pat(db, pat_raw[..], secret, 7000000, u, ptok, pexp)));
+    assert(!kboot_ddd::is_err(identity_service::cmd_delete_pat(db, 1, "ci-bot", 8000000, corr)));
+    assert(kboot_ddd::is_err(identity_service::cmd_login_with_pat(db, pat_raw[..], secret, 2000000, u, ptok, pexp)));
+}
+
+fn test_topology_messaging_segment_roll_and_idempotent_dedup() {
+    var uid: u8[>..] = []; kboot_ddd::uuid_v4(uid);
+    var tmp: u8[>..] = []; format(tmp, "/tmp/kmq-app-test-", uid[..]);
+    assert(os::make_dir_all(tmp[..]));
+    defer os::remove_dir_all(tmp[..]);
+
+    var db, oerr = kboot_orm::db_open_sqlite(":memory:");
+    assert(!kboot_ddd::is_err(oerr));
+    defer kboot_orm::db_close(db);
+    assert(!kboot_ddd::is_err(schema::migrate_all(db)));
+
+    let corr = kboot_ddd::correlation_new("test", "root", "msg");
+    let no_enc = crypto_kmq::EncryptionConfig { enabled: false, .. };
+
+    // Create stream + topic with 2 partitions and tiny 500-byte segment_max_bytes to test segment roll!
+    var st = stream_ctx::StreamAggregate { .. };
+    assert(!kboot_ddd::is_err(topology_service::cmd_create_stream(db, "orders", "{}", 1000, corr, st)));
+    let sid = stream_ctx::id_named("orders");
+    var top = stream_ctx::TopicAggregate { .. };
+    assert(!kboot_ddd::is_err(topology_service::cmd_create_topic(db, tmp[..], sid, "events", 2,
+        stream_ctx::COMP_NONE, 1, 0, 0, 500, "{}", 1000, corr, top)));
+    let tid = stream_ctx::id_named("events");
+
+    // Send 3 batches to partition 0 with idempotent producer (pid=42, epoch=1, seq=0,1,2)
+    let part0 = stream_ctx::Partitioning { kind: stream_ctx::PART_KIND_PARTITION_ID, partition_id: 0, .. };
+    for seq in 3 {
+        var ml = message_ctx::MessageList { .. };
+        var pl: u8[>..] = []; format(pl, "event-payload-seq-", seq);
+        message_ctx::msg_list_push(ml, 0, 2000 + (seq as u64) * 100, 2000, 0, (seq + 1) as u64, 0, pl[..], "");
+        var sr = messaging_service::SendResult { .. };
+        assert(!kboot_ddd::is_err(messaging_service::cmd_send_messages(db, tmp[..], no_enc, sid, tid, part0,
+            42, 1, seq as! u32, message_ctx::BATCH_FLAG_PRODUCER, ml, true, 2000 + (seq as u64) * 100, corr, sr)));
+        assert(sr.partition_id == 0 && sr.base_offset == (seq as u64) && sr.count == 1 && !sr.deduplicated);
+    }
+
+    // Retry seq=2 -> idempotently deduplicated without creating offset 3!
+    var dup_ml = message_ctx::MessageList { .. };
+    message_ctx::msg_list_push(dup_ml, 0, 2200, 2200, 0, 3, 0, "event-payload-seq-2", "");
+    var dup_sr = messaging_service::SendResult { .. };
+    assert(!kboot_ddd::is_err(messaging_service::cmd_send_messages(db, tmp[..], no_enc, sid, tid, part0,
+        42, 1, 2, message_ctx::BATCH_FLAG_PRODUCER, dup_ml, true, 2300, corr, dup_sr)));
+    assert(dup_sr.deduplicated && dup_sr.base_offset == 2);
+
+    // Zombie epoch=0 -> MUST reject!
+    assert(kboot_ddd::is_err(messaging_service::cmd_send_messages(db, tmp[..], no_enc, sid, tid, part0,
+        42, 0, 0, message_ctx::BATCH_FLAG_PRODUCER, dup_ml, true, 2400, corr, dup_sr)));
+
+    // Verify segment rolled (3 batches > 500B each -> 3 segments: 2 sealed + 1 active)!
+    var parts: stream_ctx::PartitionEntity[>..] = [];
+    assert(!kboot_ddd::is_err(topology_service::qry_list_partitions(db, st.stream_id, top.topic_id, parts)));
+    assert(parts.len == 2 && parts[0].segments_count == 3 && parts[0].current_offset == 2 && parts[0].messages_count == 3);
+
+    // Poll with Next + auto_commit -> reads 0..1 then reads 2 then reads 0
+    let c1 = message_ctx::ConsumerRef { kind: message_ctx::CONSUMER_INDIVIDUAL, id: stream_ctx::id_numeric(99) };
+    let strat_next = message_ctx::PollingStrategy { kind: message_ctx::POLL_NEXT, value: 0 };
+    var pr = messaging_service::PollResult { .. };
+    var out = message_ctx::MessageList { .. };
+    assert(!kboot_ddd::is_err(messaging_service::qry_poll_messages(db, tmp[..], no_enc, c1, 0, 0, sid, tid, true, 0, strat_next, 2, true, 3000, pr, out)));
+    assert(out.metas.len == 2 && out.metas[0].offset == 0 && out.metas[1].offset == 1);
+
+    assert(!kboot_ddd::is_err(messaging_service::qry_poll_messages(db, tmp[..], no_enc, c1, 0, 0, sid, tid, true, 0, strat_next, 2, true, 3100, pr, out)));
+    assert(out.metas.len == 1 && out.metas[0].offset == 2 && message_ctx::msg_payload(out, 0) == "event-payload-seq-2");
+
+    // Delete 10 segments -> MUST delete ONLY the 2 sealed segments and keep active segment intact!
+    assert(!kboot_ddd::is_err(topology_service::cmd_delete_segments(db, tmp[..], sid, tid, 0, 10, 4000, corr)));
+    parts.clear();
+    assert(!kboot_ddd::is_err(topology_service::qry_list_partitions(db, st.stream_id, top.topic_id, parts)));
+    assert(parts[0].segments_count == 1);
+
+    // Stats check
+    var stats = system_service::SystemStats { .. };
+    system_service::qry_stats(db, 1000, 5000, stats);
+    assert(stats.streams_count == 1 && stats.topics_count == 1 && stats.partitions_count == 2);
+}
+
+fn test_consumer_group_cooperative_rebalance_and_fencing_service() {
+    var uid: u8[>..] = []; kboot_ddd::uuid_v4(uid);
+    var tmp: u8[>..] = []; format(tmp, "/tmp/kmq-cg-test-", uid[..]);
+    assert(os::make_dir_all(tmp[..]));
+    defer os::remove_dir_all(tmp[..]);
+
+    var db, oerr = kboot_orm::db_open_sqlite(":memory:");
+    assert(!kboot_ddd::is_err(oerr));
+    defer kboot_orm::db_close(db);
+    assert(!kboot_ddd::is_err(schema::migrate_all(db)));
+
+    let corr = kboot_ddd::correlation_new("test", "root", "cg");
+    let no_enc = crypto_kmq::EncryptionConfig { enabled: false, .. };
+    var st = stream_ctx::StreamAggregate { .. };
+    assert(!kboot_ddd::is_err(topology_service::cmd_create_stream(db, "s1", "{}", 1000, corr, st)));
+    let sid = stream_ctx::id_numeric(1);
+    var top = stream_ctx::TopicAggregate { .. };
+    assert(!kboot_ddd::is_err(topology_service::cmd_create_topic(db, tmp[..], sid, "t1", 4, 1, 1, 0, 0, 0, "{}", 1000, corr, top)));
+    let tid = stream_ctx::id_numeric(1);
+
+    var cg = consumer_group_ctx::ConsumerGroupAggregate { .. };
+    assert(!kboot_ddd::is_err(consumer_group_service::cmd_create_cg(db, sid, tid, "grp1", 1000, corr, cg)));
+    let gid = stream_ctx::id_named("grp1");
+
+    // Client 10 joins -> owns all 4 partitions at gen=2
+    assert(!kboot_ddd::is_err(consumer_group_service::cmd_join_cg(db, sid, tid, gid, 10, 100, 1100, corr)));
+    var g1: u32 = 0; var st1: u8 = 0; var a1: u32[>..] = []; var r1: u32[>..] = [];
+    assert(!kboot_ddd::is_err(consumer_group_service::cmd_sync_cg(db, sid, tid, gid, 10, g1, st1, a1, r1)));
+    assert(g1 == 2 && a1.len == 4 && r1.len == 0);
+
+    // Client 20 joins -> gen=3; client 10 has partitions 1 & 3 revoked!
+    assert(!kboot_ddd::is_err(consumer_group_service::cmd_join_cg(db, sid, tid, gid, 20, 200, 1200, corr)));
+    // Client 10 polling with stale gen=2 -> FENCED!
+    let cg_ref = message_ctx::ConsumerRef { kind: message_ctx::CONSUMER_GROUP, id: gid };
+    let strat = message_ctx::PollingStrategy { kind: message_ctx::POLL_FIRST, value: 0 };
+    var pr = messaging_service::PollResult { .. };
+    var out = message_ctx::MessageList { .. };
+    let ferr = messaging_service::qry_poll_messages(db, tmp[..], no_enc, cg_ref, 10, g1, sid, tid, true, 0, strat, 5, false, 1300, pr, out);
+    assert(kboot_ddd::is_err(ferr) && identity_ctx::domain_err_code(ferr) == identity_ctx::ERR_STALE_CG_GENERATION);
+
+    // Client 10 syncs -> receives gen=3, assigned=[0,2], revoked=[1,3], then polls partition 0 cleanly!
+    var g2: u32 = 0; var st2: u8 = 0;
+    assert(!kboot_ddd::is_err(consumer_group_service::cmd_sync_cg(db, sid, tid, gid, 10, g2, st2, a1, r1)));
+    assert(g2 == 3 && a1.len == 2 && r1.len == 2);
+    assert(!kboot_ddd::is_err(messaging_service::qry_poll_messages(db, tmp[..], no_enc, cg_ref, 10, g2, sid, tid, true, 0, strat, 5, false, 1400, pr, out)));
+
+    // Client 20 disconnects -> client 10 automatically regains all 4 partitions!
+    system_service::cmd_disconnect_client(db, 20, 1500);
+    assert(!kboot_ddd::is_err(consumer_group_service::cmd_sync_cg(db, sid, tid, gid, 10, g2, st2, a1, r1)));
+    assert(g2 == 4 && a1.len == 4);
+}

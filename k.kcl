@@ -1,0 +1,20 @@
+package {
+    name = "kmq"
+    version = "0.12.5"
+    license = "Apache-2.0"
+}
+
+dependencies {
+    kboot = { path = "../kboot/packages/kboot" }
+    kboot_ddd = { path = "../kboot/packages/kboot-ddd" }
+    kboot_config = { path = "../kboot/packages/kboot-config" }
+    kboot_auth = { path = "../kboot/packages/kboot-auth" }
+    kboot_http = { path = "../kboot/packages/kboot-http" }
+    kboot_orm = { path = "../kboot/packages/kboot-orm" }
+    cordis_cli = { path = "vendor/cordis" }
+    crypto_tls = { path = "vendor/k-crypto-tls" }
+}
+
+test {
+    directory = "tests"
+}

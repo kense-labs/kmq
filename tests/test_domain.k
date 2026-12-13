@@ -1,0 +1,219 @@
+// Unit Tests: KMQ Pure DDD Domain Layer (Zero I/O)
+// Covers: Identity/RBAC, XxHash32 & XxHash3_64, Stream/Topic/Partitioning,
+// Canonical 256B BatchHeader + 48B BatchMessageHeader, Idempotent Producer Dedup,
+// Cooperative Consumer Group Rebalancing & Fencing, VSR State & 256B Wire Framing.
+
+import std;
+import binary;
+import kboot_ddd;
+import kmq from "..";
+import kmq.src.domain.identity_ctx;
+import kmq.src.domain.stream_ctx;
+import kmq.src.domain.message_ctx;
+import kmq.src.domain.consumer_group_ctx;
+import kmq.src.domain.cluster_ctx;
+import kmq.src.domain.wire_ctx;
+
+fn test_identity_rbac_and_invariants() {
+    assert(identity_ctx::username_valid("iggy"));
+    assert(identity_ctx::username_valid("alice_01-prod.ok"));
+    assert(!identity_ctx::username_valid("ab"));
+    assert(!identity_ctx::username_valid("bad user"));
+    assert(identity_ctx::password_valid("iggy"));
+    assert(!identity_ctx::password_valid("ab"));
+    assert(identity_ctx::pat_name_valid("ci-token_1"));
+    assert(!identity_ctx::pat_name_valid("x"));
+
+    // Root immutability
+    assert(kboot_ddd::is_err(identity_ctx::validate_delete_user(0)));
+    assert(!kboot_ddd::is_err(identity_ctx::validate_delete_user(1)));
+    assert(kboot_ddd::is_err(identity_ctx::validate_change_permissions(0)));
+
+    // Root bypasses all permission checks even with empty permissions struct
+    let empty_p = identity_ctx::Permissions { .. };
+    assert(identity_ctx::can_manage_servers(0, empty_p));
+    assert(identity_ctx::can_send_messages(0, empty_p, 7, 9));
+    assert(!identity_ctx::can_read_streams(2, empty_p));
+
+    // Implication hierarchy: global manage_streams -> read_streams, manage_topics, read_topics, poll, send
+    let mgr_p = identity_ctx::Permissions {
+        has_permissions: true,
+        global: identity_ctx::GlobalPermissions { manage_streams: true, .. },
+        ..
+    };
+    assert(identity_ctx::can_read_streams(5, mgr_p));
+    assert(identity_ctx::can_manage_topic(5, mgr_p, 1, 2));
+    assert(identity_ctx::can_poll_messages(5, mgr_p, 1, 2));
+    assert(identity_ctx::can_send_messages(5, mgr_p, 1, 2));
+    assert(!identity_ctx::can_manage_users(5, mgr_p));
+
+    // Per-stream / per-topic granular RBAC
+    var scoped = identity_ctx::Permissions { has_permissions: true, stream_count: 1, .. };
+    scoped.streams[0] = identity_ctx::StreamPermissions {
+        stream_id: 10,
+        read_stream: true,
+        topic_count: 1,
+        ..
+    };
+    scoped.streams[0].topics[0] = identity_ctx::TopicPermissions {
+        topic_id: 3,
+        send_messages: true,
+        ..
+    };
+    assert(identity_ctx::can_read_stream(5, scoped, 10));
+    assert(!identity_ctx::can_read_stream(5, scoped, 11));
+    assert(identity_ctx::can_poll_messages(5, scoped, 10, 99)); // read_stream implies poll
+    assert(identity_ctx::can_send_messages(5, scoped, 10, 3));  // topic override
+    assert(!identity_ctx::can_send_messages(5, scoped, 10, 4)); // denied on other topic
+
+    // PAT expiry invariant
+    let pat = identity_ctx::PersonalAccessTokenEntity { user_id: 1, name: "tok", token_hash: "h", expiry_at_us: 1000 };
+    assert(!kboot_ddd::is_err(identity_ctx::pat_is_valid_at(pat, 999)));
+    assert(kboot_ddd::is_err(identity_ctx::pat_is_valid_at(pat, 1000)));
+}
+
+fn test_xxhash_and_partitioning_and_segments() {
+    // Official XXH32 reference vectors
+    assert(stream_ctx::xxhash32("", 0) == 0x02CC5D05);
+    assert(stream_ctx::xxhash32("abc", 0) == 0x32D153FF);
+    // Official XXH3_64 reference vector for empty input
+    assert(stream_ctx::xxhash3_64("") == 0x2D06800538D394C2);
+    // Test all XXH3_64 length paths (1..3, 4..8, 9..16, 17..128, 129..240, >240)
+    var buf: u8[>..] = [];
+    for i in 1200 { buf.push(((i * 31 + 7) & 0xFF) as! u8); }
+    let h1 = stream_ctx::xxhash3_64(buf[..2]);
+    let h2 = stream_ctx::xxhash3_64(buf[..6]);
+    let h3 = stream_ctx::xxhash3_64(buf[..14]);
+    let h4 = stream_ctx::xxhash3_64(buf[..80]);
+    let h5 = stream_ctx::xxhash3_64(buf[..200]);
+    let h6 = stream_ctx::xxhash3_64(buf[..1200]);
+    assert(h1 != 0 && h2 != 0 && h3 != 0 && h4 != 0 && h5 != 0 && h6 != 0);
+    assert(h4 != h5 && h5 != h6);
+
+    // Partitioning: Balanced, PartitionId, MessagesKey
+    let p_bal = stream_ctx::Partitioning { kind: stream_ctx::PART_KIND_BALANCED, .. };
+    let pid0, e0 = stream_ctx::select_partition(p_bal, 4, 5);
+    assert(!kboot_ddd::is_err(e0) && pid0 == 1);
+
+    let p_id = stream_ctx::Partitioning { kind: stream_ctx::PART_KIND_PARTITION_ID, partition_id: 2, .. };
+    let pid2, e2 = stream_ctx::select_partition(p_id, 4, 0);
+    assert(!kboot_ddd::is_err(e2) && pid2 == 2);
+    let p_oob = stream_ctx::Partitioning { kind: stream_ctx::PART_KIND_PARTITION_ID, partition_id: 4, .. };
+    let pid_oob, e_oob = stream_ctx::select_partition(p_oob, 4, 0);
+    assert(pid_oob == 0 && kboot_ddd::is_err(e_oob));
+
+    let p_key = stream_ctx::Partitioning { kind: stream_ctx::PART_KIND_MESSAGES_KEY, key: "order-42", .. };
+    let pk1, ek1 = stream_ctx::select_partition(p_key, 8, 0);
+    let pk2, ek2 = stream_ctx::select_partition(p_key, 8, 99);
+    assert(!kboot_ddd::is_err(ek1) && !kboot_ddd::is_err(ek2) && pk1 == pk2 && pk1 < 8);
+
+    // 24-byte sparse index codec
+    let ie = stream_ctx::IndexEntry { offset: 123, timestamp: 9876543210, position: 4096 };
+    var ibuf: u8[>..] = [];
+    stream_ctx::encode_index_entry(ie, ibuf);
+    assert(ibuf.len == 24);
+    let ie2, ok = stream_ctx::decode_index_entry(ibuf[..], 0);
+    assert(ok && ie2.offset == 123 && ie2.timestamp == 9876543210 && ie2.position == 4096);
+
+    // Active open segment NEVER deleted; sealed segment CAN be deleted
+    let active_seg = stream_ctx::SegmentMeta { start_offset: 0, sealed: false, .. };
+    let sealed_seg = stream_ctx::SegmentMeta { start_offset: 0, sealed: true, last_timestamp_us: 100, .. };
+    assert(!stream_ctx::can_delete_segment(active_seg));
+    assert(stream_ctx::can_delete_segment(sealed_seg));
+    assert(stream_ctx::is_segment_expired(sealed_seg, 50, 150));
+    assert(!stream_ctx::is_segment_expired(active_seg, 50, 150));
+}
+
+fn test_canonical_batch_checksums_and_idempotent_producer() {
+    var recs = message_ctx::MessageList { .. };
+    message_ctx::msg_list_push(recs, 0, 1000, 1000, 0, 11, 0, "hello kmq", "");
+    message_ctx::msg_list_push(recs, 0, 1050, 1000, 0, 22, 0, "second message", "hdr-bytes");
+
+    var batch: u8[>..] = [];
+    let berr = message_ctx::build_canonical_batch(3, 100, 1000, 77, 1, 0, message_ctx::BATCH_FLAG_PRODUCER, recs, batch);
+    assert(!kboot_ddd::is_err(berr));
+    assert(batch.len > 256 + 96);
+
+    var hdr = message_ctx::BatchHeader { .. };
+    var dec = message_ctx::MessageList { .. };
+    assert(!kboot_ddd::is_err(message_ctx::verify_and_decode_batch(batch[..], hdr, dec)));
+    assert(hdr.partition_id == 3 && hdr.base_offset == 100 && hdr.message_count == 2);
+    assert(dec.metas.len == 2 && dec.metas[0].offset == 100 && message_ctx::msg_payload(dec, 0) == "hello kmq");
+    assert(dec.metas[1].offset == 101 && message_ctx::msg_payload(dec, 1) == "second message" && message_ctx::msg_headers(dec, 1) == "hdr-bytes");
+
+    // Flip 1 bit in payload -> MUST detect bitrot!
+    batch[batch.len - 1] ^= 0x01;
+    var dec2 = message_ctx::MessageList { .. };
+    let corrupt_err = message_ctx::verify_and_decode_batch(batch[..], hdr, dec2);
+    assert(kboot_ddd::is_err(corrupt_err));
+    assert(identity_ctx::domain_err_code(corrupt_err) == identity_ctx::ERR_INVALID_MESSAGE_CHECKSUM);
+
+    // Idempotent producer epoch fencing & sequence dedup
+    let st = message_ctx::ProducerEpochState { producer_id: 77, epoch: 2, last_sequence: 5, .. };
+    assert(message_ctx::check_producer_sequence(st, true, 1, 0) == message_ctx::DEDUP_ZOMBIE_EPOCH);
+    assert(message_ctx::check_producer_sequence(st, true, 2, 5) == message_ctx::DEDUP_DUPLICATE);
+    assert(message_ctx::check_producer_sequence(st, true, 2, 6) == message_ctx::DEDUP_ACCEPT);
+    assert(message_ctx::check_producer_sequence(st, true, 2, 7) == message_ctx::DEDUP_OUT_OF_ORDER);
+    assert(message_ctx::check_producer_sequence(st, true, 3, 0) == message_ctx::DEDUP_ACCEPT);
+}
+
+fn test_consumer_group_rebalance_and_fencing() {
+    let corr = kboot_ddd::correlation_new("test", "user", "cg");
+    var evs = kboot_ddd::EventCollector { .. };
+    var cg, err = consumer_group_ctx::cg_create(1, 1, 1, "workers", 4, evs, corr);
+    assert(!kboot_ddd::is_err(err));
+
+    assert(!kboot_ddd::is_err(consumer_group_ctx::cg_join(cg, 10, 100)));
+    let gen1 = cg.generation;
+    assert(cg.member_count == 1 && cg.members[0].assigned_count == 4);
+
+    // Second member joins -> cooperative rebalance splits 4 partitions (0,2) and (1,3) disjointly!
+    assert(!kboot_ddd::is_err(consumer_group_ctx::cg_join(cg, 20, 200)));
+    assert(cg.generation > gen1 && cg.rebalancing);
+    assert(cg.members[0].assigned_count == 2 && cg.members[1].assigned_count == 2);
+    assert(cg.members[0].revoked_count == 2); // partitions 1 and 3 revoked from client 10
+
+    // Stale generation is fenced!
+    let ferr = consumer_group_ctx::cg_verify_member_ownership(cg, 10, gen1, 0);
+    assert(kboot_ddd::is_err(ferr) && identity_ctx::domain_err_code(ferr) == identity_ctx::ERR_STALE_CG_GENERATION);
+    // Current generation succeeds for owned partition 0, fails for non-owned partition 1
+    assert(!kboot_ddd::is_err(consumer_group_ctx::cg_verify_member_ownership(cg, 10, cg.generation, 0)));
+    let oerr = consumer_group_ctx::cg_verify_member_ownership(cg, 10, cg.generation, 1);
+    assert(kboot_ddd::is_err(oerr) && identity_ctx::domain_err_code(oerr) == identity_ctx::ERR_PARTITION_NOT_OWNED);
+}
+
+fn test_vsr_wire_framing_and_primitives() {
+    let req_h = wire_ctx::VsrRequestHeader {
+        view: 3, client_lo: 99, request: 7,
+        operation: wire_ctx::VSR_OP_CREATE_STREAM, session: 42,
+        command_code: wire_ctx::CMD_CREATE_STREAM,
+        ..
+    };
+    var frame: u8[>..] = [];
+    wire_ctx::encode_vsr_request_frame(req_h, "payload", frame);
+    assert(frame.len == 256 + 7);
+    let dec_h, ok = wire_ctx::decode_vsr_request_header(frame[..]);
+    assert(ok && dec_h.size == 263 && dec_h.view == 3 && dec_h.client_lo == 99 && dec_h.request == 7);
+    assert(wire_ctx::resolve_command_code(dec_h.operation, dec_h.command_code) == wire_ctx::CMD_CREATE_STREAM);
+    assert(wire_ctx::operation_is_result_framed(dec_h.operation));
+    assert(wire_ctx::is_retired_command_code(205));
+    assert(!wire_ctx::is_retired_command_code(202));
+
+    // Permissions wire round-trip
+    var p = identity_ctx::root_permissions();
+    p.stream_count = 1;
+    p.streams[0] = identity_ctx::StreamPermissions { stream_id: 5, read_stream: true, topic_count: 1, .. };
+    p.streams[0].topics[0] = identity_ctx::TopicPermissions { topic_id: 2, poll_messages: true, .. };
+    var pb: u8[>..] = [];
+    wire_ctx::write_wire_permissions(pb, p);
+    let p2, pok = wire_ctx::read_wire_permissions(pb[..]);
+    assert(pok && p2.global.manage_servers && p2.stream_count == 1 && p2.streams[0].stream_id == 5);
+    assert(p2.streams[0].topic_count == 1 && p2.streams[0].topics[0].topic_id == 2 && p2.streams[0].topics[0].poll_messages);
+
+    // Cursor round-trip
+    var cs: u8[>..] = [];
+    cluster_ctx::encode_cursor_str(cluster_ctx::CURSOR_KIND_ID, 0, 42, cs);
+    assert(starts_with(cs[..], "pg1_"));
+    var ck: u8 = 0; var ccr: u64 = 0; var cid: u64 = 0;
+    assert(cluster_ctx::decode_cursor_str(cs[..], ck, ccr, cid) && ck == 1 && cid == 42);
+}

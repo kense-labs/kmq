@@ -1,0 +1,819 @@
+// Application Layer: Stream, Topic, Partition & Segment Topology Services
+// Enforces sealed-segment-only deletion, monotonic IDs, and retention sweeps.
+
+namespace topology_service;
+
+import std;
+import kboot_ddd;
+import kboot_orm;
+import src.domain.identity_ctx;
+import src.domain.stream_ctx;
+import src.domain.cluster_ctx;
+import src.infrastructure.schema;
+import src.infrastructure.segment_store;
+
+fn col_str(stmt: u64, col: i32, out: u8[>..]&) {
+    out.clear();
+    kboot_orm::stmt_text(stmt, col, out);
+}
+
+fn fill_stream_totals(db: const kboot_orm::Db&, s: stream_ctx::StreamAggregate&) {
+    let st1, e1 = kboot_orm::db_prepare(db, "SELECT COUNT(*) FROM kmq_topics WHERE stream_id = ?");
+    if !kboot_ddd::is_err(e1) {
+        let _ = kboot_orm::sqlite_bind_int(st1, 1, s.stream_id);
+        if kboot_orm::sqlite_step(st1) == kboot_orm::SQLITE_ROW {
+            s.topics_count = kboot_orm::sqlite_col_int(st1, 0) as! u32;
+        }
+        kboot_orm::sqlite_finalize(st1);
+    }
+    let st2, e2 = kboot_orm::db_prepare(db,
+        "SELECT COALESCE(SUM(size_bytes), 0), COALESCE(SUM(messages_count), 0) FROM kmq_partitions WHERE stream_id = ?");
+    if !kboot_ddd::is_err(e2) {
+        let _ = kboot_orm::sqlite_bind_int(st2, 1, s.stream_id);
+        if kboot_orm::sqlite_step(st2) == kboot_orm::SQLITE_ROW {
+            s.size_bytes = kboot_orm::sqlite_col_int(st2, 0) as! u64;
+            s.messages_count = kboot_orm::sqlite_col_int(st2, 1) as! u64;
+        }
+        kboot_orm::sqlite_finalize(st2);
+    }
+}
+
+fn fill_topic_totals(db: const kboot_orm::Db&, t: stream_ctx::TopicAggregate&) {
+    let st, err = kboot_orm::db_prepare(db,
+        "SELECT COALESCE(SUM(size_bytes), 0), COALESCE(SUM(messages_count), 0), COUNT(*) FROM kmq_partitions WHERE stream_id = ? AND topic_id = ?");
+    if !kboot_ddd::is_err(err) {
+        let _ = kboot_orm::sqlite_bind_int(st, 1, t.stream_id);
+        let _ = kboot_orm::sqlite_bind_int(st, 2, t.topic_id);
+        if kboot_orm::sqlite_step(st) == kboot_orm::SQLITE_ROW {
+            t.size_bytes = kboot_orm::sqlite_col_int(st, 0) as! u64;
+            t.messages_count = kboot_orm::sqlite_col_int(st, 1) as! u64;
+            t.partitions_count = kboot_orm::sqlite_col_int(st, 2) as! u32;
+        }
+        kboot_orm::sqlite_finalize(st);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stream Queries & Commands
+// ---------------------------------------------------------------------------
+
+@kboot_ddd::QueryHandler("GetStream")
+fn qry_get_stream(db: const kboot_orm::Db&, id: const stream_ctx::Identifier&,
+                  out: stream_ctx::StreamAggregate&) -> kboot_ddd::DomainError {
+    let sql: const u8[:] = if id.kind == stream_ctx::ID_KIND_NUMERIC {
+        "SELECT stream_id, agg_id, name, created_at_us, options_json FROM kmq_streams WHERE stream_id = ?"
+    } else {
+        "SELECT stream_id, agg_id, name, created_at_us, options_json FROM kmq_streams WHERE name = ?"
+    };
+    let st, err = kboot_orm::db_prepare(db, sql);
+    if kboot_ddd::is_err(err) { return err; }
+    if id.kind == stream_ctx::ID_KIND_NUMERIC {
+        let _ = kboot_orm::sqlite_bind_int(st, 1, id.num_id);
+    } else {
+        let _ = kboot_orm::sqlite_bind_text(st, 1, id.str_id[..]);
+    }
+    if kboot_orm::sqlite_step(st) != kboot_orm::SQLITE_ROW {
+        kboot_orm::sqlite_finalize(st);
+        let code = if id.kind == stream_ctx::ID_KIND_NUMERIC {
+            identity_ctx::ERR_STREAM_ID_NOT_FOUND
+        } else {
+            identity_ctx::ERR_STREAM_NAME_NOT_FOUND
+        };
+        return identity_ctx::err_iggy(code, "stream not found");
+    }
+    let sid = kboot_orm::sqlite_col_int(st, 0) as! u32;
+    var aid: u8[>..] = []; col_str(st, 1, aid);
+    var nm: u8[>..] = []; col_str(st, 2, nm);
+    let cr = kboot_orm::sqlite_col_int(st, 3) as! u64;
+    var opts: u8[>..] = []; col_str(st, 4, opts);
+    kboot_orm::sqlite_finalize(st);
+
+    var s = stream_ctx::StreamAggregate {
+        meta: kboot_ddd::aggregate_reconstitute(aid[..], 1, (cr / 1000) as! i64, (cr / 1000) as! i64, 0),
+        stream_id: sid,
+        name: kboot_ddd::clip(nm[..], 255),
+        created_at_us: cr,
+        options_json: kboot_ddd::clip(opts[..], 1023),
+        ..
+    };
+    fill_stream_totals(db, s);
+    out = s;
+    return kboot_ddd::ok_err();
+}
+
+@kboot_ddd::QueryHandler("ListStreams")
+fn qry_list_streams(db: const kboot_orm::Db&, page: const cluster_ctx::PageQuery&,
+                    out: stream_ctx::StreamAggregate[>..]&, next_cursor: u8[>..]&) -> kboot_ddd::DomainError {
+    next_cursor.clear();
+    let lim = cluster_ctx::page_limit_clamped(page);
+    var sql: u8[>..] = [];
+    format(sql, "SELECT stream_id, agg_id, name, created_at_us, options_json FROM kmq_streams ORDER BY ",
+           if page.order == cluster_ctx::PAGE_ORDER_CREATED { "created_at_us " } else { "stream_id " },
+           if page.descending { "DESC" } else { "ASC" });
+    let st, err = kboot_orm::db_prepare(db, sql[..]);
+    if kboot_ddd::is_err(err) { return err; }
+    var raw_list: stream_ctx::StreamAggregate[>..] = [];
+    var count: u32 = 0;
+    var has_more = false;
+    while kboot_orm::sqlite_step(st) == kboot_orm::SQLITE_ROW {
+        let sid = kboot_orm::sqlite_col_int(st, 0) as! u32;
+        var aid: u8[>..] = []; col_str(st, 1, aid);
+        var nm: u8[>..] = []; col_str(st, 2, nm);
+        let cr = kboot_orm::sqlite_col_int(st, 3) as! u64;
+        var opts: u8[>..] = []; col_str(st, 4, opts);
+        if page.name_filter.len > 0 && find(nm[..], page.name_filter[..]) < 0 { continue; }
+        if page.has_cursor {
+            let skip = if page.descending { (sid as u64) >= page.cursor_id } else { (sid as u64) <= page.cursor_id };
+            if skip { continue; }
+        }
+        if count >= lim { has_more = true; break; }
+        raw_list.push(stream_ctx::StreamAggregate {
+            meta: kboot_ddd::aggregate_reconstitute(aid[..], 1, (cr / 1000) as! i64, (cr / 1000) as! i64, 0),
+            stream_id: sid, name: kboot_ddd::clip(nm[..], 255), created_at_us: cr,
+            options_json: kboot_ddd::clip(opts[..], 1023), ..
+        });
+        count += 1;
+    }
+    kboot_orm::sqlite_finalize(st);
+    for i in raw_list.len {
+        var s = raw_list[i];
+        fill_stream_totals(db, s);
+        out.push(s);
+    }
+    if has_more && out.len > 0 {
+        let last = out[out.len - 1];
+        cluster_ctx::encode_cursor_str(cluster_ctx::CURSOR_KIND_ID, last.created_at_us, last.stream_id, next_cursor);
+    }
+    return kboot_ddd::ok_err();
+}
+
+@kboot_ddd::CommandHandler("CreateStream")
+fn cmd_create_stream(db: const kboot_orm::Db&, name: const u8[:], options_json: const u8[:],
+                     now_us: u64, corr: const kboot_ddd::CorrelationContext&,
+                     out: stream_ctx::StreamAggregate&) -> kboot_ddd::DomainError {
+    if !stream_ctx::resource_name_valid(name) {
+        return identity_ctx::err_iggy(identity_ctx::ERR_INVALID_STREAM_NAME, "invalid stream name");
+    }
+    var uow = kboot_ddd::UnitOfWork { .. };
+    let _ = kboot_ddd::uow_begin(uow);
+    let eb = kboot_orm::db_begin(db);
+    if kboot_ddd::is_err(eb) { return eb; }
+
+    let id_st, e1 = kboot_orm::db_prepare(db, "SELECT next_stream_id FROM kmq_meta_state WHERE id = 1");
+    if kboot_ddd::is_err(e1) { let _ = kboot_orm::db_rollback(db); return e1; }
+    var sid: u32 = 1;
+    if kboot_orm::sqlite_step(id_st) == kboot_orm::SQLITE_ROW {
+        sid = kboot_orm::sqlite_col_int(id_st, 0) as! u32;
+    }
+    kboot_orm::sqlite_finalize(id_st);
+    let _ = kboot_orm::db_exec(db, "UPDATE kmq_meta_state SET next_stream_id = next_stream_id + 1 WHERE id = 1");
+
+    var evs = kboot_ddd::EventCollector { .. };
+    var s, derr = stream_ctx::stream_create(sid, name, now_us, evs, corr);
+    if kboot_ddd::is_err(derr) { let _ = kboot_orm::db_rollback(db); return derr; }
+    let opts: const u8[:] = if options_json.len > 0 { options_json } else { "{}" };
+    s.options_json = kboot_ddd::clip(opts, 1023);
+
+    let st, perr = kboot_orm::db_prepare(db,
+        "INSERT INTO kmq_streams (stream_id, agg_id, name, created_at_us, next_topic_id, options_json) VALUES (?, ?, ?, ?, 1, ?)");
+    if kboot_ddd::is_err(perr) { let _ = kboot_orm::db_rollback(db); return perr; }
+    let _ = kboot_orm::sqlite_bind_int(st, 1, sid);
+    let _ = kboot_orm::sqlite_bind_text(st, 2, s.meta.id[..]);
+    let _ = kboot_orm::sqlite_bind_text(st, 3, s.name[..]);
+    let _ = kboot_orm::sqlite_bind_int(st, 4, now_us as! i64);
+    let _ = kboot_orm::sqlite_bind_text(st, 5, s.options_json[..]);
+    let rc = kboot_orm::sqlite_step(st);
+    kboot_orm::sqlite_finalize(st);
+    if rc != kboot_orm::SQLITE_DONE {
+        let _ = kboot_orm::db_rollback(db);
+        return identity_ctx::err_iggy(identity_ctx::ERR_STREAM_ALREADY_EXISTS, "stream already exists");
+    }
+    let _, eop = schema::next_meta_op(db, "stream.created", sid, s.name[..], now_us);
+    if kboot_ddd::is_err(eop) { let _ = kboot_orm::db_rollback(db); return eop; }
+    let _ = kboot_ddd::uow_mark_dirty(uow);
+    let ec = schema::commit_uow(db, uow, evs);
+    if kboot_ddd::is_err(ec) { return ec; }
+    out = s;
+    return kboot_ddd::ok_err();
+}
+
+@kboot_ddd::CommandHandler("UpdateStream")
+fn cmd_update_stream(db: const kboot_orm::Db&, id: const stream_ctx::Identifier&,
+                     new_name: const u8[:], has_name: bool, options_json: const u8[:], has_opts: bool,
+                     now_us: u64, corr: const kboot_ddd::CorrelationContext&) -> kboot_ddd::DomainError {
+    var s = stream_ctx::StreamAggregate { .. };
+    let qerr = qry_get_stream(db, id, s);
+    if kboot_ddd::is_err(qerr) { return qerr; }
+    if has_name && !stream_ctx::resource_name_valid(new_name) {
+        return identity_ctx::err_iggy(identity_ctx::ERR_INVALID_STREAM_NAME, "invalid stream name");
+    }
+    let nm: const u8[:] = if has_name { new_name } else { s.name[..] };
+    let opts: const u8[:] = if has_opts { options_json } else { s.options_json[..] };
+
+    var uow = kboot_ddd::UnitOfWork { .. };
+    let _ = kboot_ddd::uow_begin(uow);
+    let eb = kboot_orm::db_begin(db);
+    if kboot_ddd::is_err(eb) { return eb; }
+
+    let st, perr = kboot_orm::db_prepare(db, "UPDATE kmq_streams SET name = ?, options_json = ? WHERE stream_id = ?");
+    if kboot_ddd::is_err(perr) { let _ = kboot_orm::db_rollback(db); return perr; }
+    let _ = kboot_orm::sqlite_bind_text(st, 1, nm);
+    let _ = kboot_orm::sqlite_bind_text(st, 2, opts);
+    let _ = kboot_orm::sqlite_bind_int(st, 3, s.stream_id);
+    let rc = kboot_orm::sqlite_step(st);
+    kboot_orm::sqlite_finalize(st);
+    if rc != kboot_orm::SQLITE_DONE {
+        let _ = kboot_orm::db_rollback(db);
+        return identity_ctx::err_iggy(identity_ctx::ERR_STREAM_ALREADY_EXISTS, "stream name already exists");
+    }
+    let _, eop = schema::next_meta_op(db, "stream.updated", s.stream_id, nm, now_us);
+    if kboot_ddd::is_err(eop) { let _ = kboot_orm::db_rollback(db); return eop; }
+    var evs = kboot_ddd::EventCollector { .. };
+    let _ = kboot_ddd::uow_mark_dirty(uow);
+    return schema::commit_uow(db, uow, evs);
+}
+
+@kboot_ddd::CommandHandler("DeleteStream")
+fn cmd_delete_stream(db: const kboot_orm::Db&, data_dir: const u8[:], id: const stream_ctx::Identifier&,
+                     now_us: u64, corr: const kboot_ddd::CorrelationContext&) -> kboot_ddd::DomainError {
+    var s = stream_ctx::StreamAggregate { .. };
+    let qerr = qry_get_stream(db, id, s);
+    if kboot_ddd::is_err(qerr) { return qerr; }
+
+    var uow = kboot_ddd::UnitOfWork { .. };
+    let _ = kboot_ddd::uow_begin(uow);
+    let eb = kboot_orm::db_begin(db);
+    if kboot_ddd::is_err(eb) { return eb; }
+
+    let tables: const u8[:][8] = [
+        "DELETE FROM kmq_cg_members WHERE stream_id = ?",
+        "DELETE FROM kmq_consumer_groups WHERE stream_id = ?",
+        "DELETE FROM kmq_consumer_offsets WHERE stream_id = ?",
+        "DELETE FROM kmq_producer_state WHERE stream_id = ?",
+        "DELETE FROM kmq_segments WHERE stream_id = ?",
+        "DELETE FROM kmq_partitions WHERE stream_id = ?",
+        "DELETE FROM kmq_topics WHERE stream_id = ?",
+        "DELETE FROM kmq_streams WHERE stream_id = ?",
+    ];
+    for i in 8 {
+        let st, _ = kboot_orm::db_prepare(db, tables[i]);
+        let _ = kboot_orm::sqlite_bind_int(st, 1, s.stream_id);
+        let _ = kboot_orm::sqlite_step(st);
+        kboot_orm::sqlite_finalize(st);
+    }
+    let _, eop = schema::next_meta_op(db, "stream.deleted", s.stream_id, s.name[..], now_us);
+    if kboot_ddd::is_err(eop) { let _ = kboot_orm::db_rollback(db); return eop; }
+    var evs = kboot_ddd::EventCollector { .. };
+    let _ = kboot_ddd::uow_mark_dirty(uow);
+    let ec = schema::commit_uow(db, uow, evs);
+    if kboot_ddd::is_err(ec) { return ec; }
+    segment_store::delete_stream_dir(data_dir, s.stream_id);
+    return kboot_ddd::ok_err();
+}
+
+// ---------------------------------------------------------------------------
+// Topic Queries & Commands
+// ---------------------------------------------------------------------------
+
+fn read_topic_row(stmt: u64) -> stream_ctx::TopicAggregate {
+    let sid = kboot_orm::sqlite_col_int(stmt, 0) as! u32;
+    let tid = kboot_orm::sqlite_col_int(stmt, 1) as! u32;
+    var aid: u8[>..] = []; col_str(stmt, 2, aid);
+    var nm: u8[>..] = []; col_str(stmt, 3, nm);
+    let cr = kboot_orm::sqlite_col_int(stmt, 4) as! u64;
+    let pc = kboot_orm::sqlite_col_int(stmt, 5) as! u32;
+    let comp = kboot_orm::sqlite_col_int(stmt, 6) as! u8;
+    let rf = kboot_orm::sqlite_col_int(stmt, 7) as! u8;
+    let exp = kboot_orm::sqlite_col_int(stmt, 8) as! u64;
+    let mts = kboot_orm::sqlite_col_int(stmt, 9) as! u64;
+    let smb = kboot_orm::sqlite_col_int(stmt, 10) as! u64;
+    var opts: u8[>..] = []; col_str(stmt, 11, opts);
+    return stream_ctx::TopicAggregate {
+        meta: kboot_ddd::aggregate_reconstitute(aid[..], 1, (cr / 1000) as! i64, (cr / 1000) as! i64, 0),
+        stream_id: sid, topic_id: tid, name: kboot_ddd::clip(nm[..], 255),
+        created_at_us: cr, partitions_count: pc, compression: comp,
+        replication_factor: rf, message_expiry_us: exp, max_topic_size: mts,
+        segment_max_bytes: smb, options_json: kboot_ddd::clip(opts[..], 1023), ..
+    };
+}
+
+let TOPIC_COLS: const u8[:] = "stream_id, topic_id, agg_id, name, created_at_us, partitions_count, compression, replication_factor, message_expiry_us, max_topic_size, segment_max_bytes, options_json";
+
+@kboot_ddd::QueryHandler("GetTopic")
+fn qry_get_topic(db: const kboot_orm::Db&, stream_id: const stream_ctx::Identifier&,
+                 topic_id: const stream_ctx::Identifier&,
+                 out: stream_ctx::TopicAggregate&) -> kboot_ddd::DomainError {
+    var s = stream_ctx::StreamAggregate { .. };
+    let serr = qry_get_stream(db, stream_id, s);
+    if kboot_ddd::is_err(serr) { return serr; }
+    var sql: u8[>..] = [];
+    if topic_id.kind == stream_ctx::ID_KIND_NUMERIC {
+        format(sql, "SELECT ", TOPIC_COLS, " FROM kmq_topics WHERE stream_id = ? AND topic_id = ?");
+    } else {
+        format(sql, "SELECT ", TOPIC_COLS, " FROM kmq_topics WHERE stream_id = ? AND name = ?");
+    }
+    let st, err = kboot_orm::db_prepare(db, sql[..]);
+    if kboot_ddd::is_err(err) { return err; }
+    let _ = kboot_orm::sqlite_bind_int(st, 1, s.stream_id);
+    if topic_id.kind == stream_ctx::ID_KIND_NUMERIC {
+        let _ = kboot_orm::sqlite_bind_int(st, 2, topic_id.num_id);
+    } else {
+        let _ = kboot_orm::sqlite_bind_text(st, 2, topic_id.str_id[..]);
+    }
+    if kboot_orm::sqlite_step(st) != kboot_orm::SQLITE_ROW {
+        kboot_orm::sqlite_finalize(st);
+        let code = if topic_id.kind == stream_ctx::ID_KIND_NUMERIC {
+            identity_ctx::ERR_TOPIC_ID_NOT_FOUND
+        } else {
+            identity_ctx::ERR_TOPIC_NAME_NOT_FOUND
+        };
+        return identity_ctx::err_iggy(code, "topic not found");
+    }
+    var t = read_topic_row(st);
+    kboot_orm::sqlite_finalize(st);
+    fill_topic_totals(db, t);
+    out = t;
+    return kboot_ddd::ok_err();
+}
+
+@kboot_ddd::QueryHandler("ListTopics")
+fn qry_list_topics(db: const kboot_orm::Db&, stream_id: const stream_ctx::Identifier&,
+                   page: const cluster_ctx::PageQuery&,
+                   out: stream_ctx::TopicAggregate[>..]&, next_cursor: u8[>..]&) -> kboot_ddd::DomainError {
+    next_cursor.clear();
+    var s = stream_ctx::StreamAggregate { .. };
+    let serr = qry_get_stream(db, stream_id, s);
+    if kboot_ddd::is_err(serr) { return serr; }
+    let lim = cluster_ctx::page_limit_clamped(page);
+    var sql: u8[>..] = [];
+    format(sql, "SELECT ", TOPIC_COLS, " FROM kmq_topics WHERE stream_id = ? ORDER BY ",
+           if page.order == cluster_ctx::PAGE_ORDER_CREATED { "created_at_us " } else { "topic_id " },
+           if page.descending { "DESC" } else { "ASC" });
+    let st, err = kboot_orm::db_prepare(db, sql[..]);
+    if kboot_ddd::is_err(err) { return err; }
+    let _ = kboot_orm::sqlite_bind_int(st, 1, s.stream_id);
+    var raw_list: stream_ctx::TopicAggregate[>..] = [];
+    var count: u32 = 0;
+    var has_more = false;
+    while kboot_orm::sqlite_step(st) == kboot_orm::SQLITE_ROW {
+        let t = read_topic_row(st);
+        if page.name_filter.len > 0 && find(t.name[..], page.name_filter[..]) < 0 { continue; }
+        if page.has_cursor {
+            let skip = if page.descending { (t.topic_id as u64) >= page.cursor_id } else { (t.topic_id as u64) <= page.cursor_id };
+            if skip { continue; }
+        }
+        if count >= lim { has_more = true; break; }
+        raw_list.push(t);
+        count += 1;
+    }
+    kboot_orm::sqlite_finalize(st);
+    for i in raw_list.len {
+        var t = raw_list[i];
+        fill_topic_totals(db, t);
+        out.push(t);
+    }
+    if has_more && out.len > 0 {
+        let last = out[out.len - 1];
+        cluster_ctx::encode_cursor_str(cluster_ctx::CURSOR_KIND_ID, last.created_at_us, last.topic_id, next_cursor);
+    }
+    return kboot_ddd::ok_err();
+}
+
+fn insert_partition_tx(db: const kboot_orm::Db&, data_dir: const u8[:],
+                       stream_id: u32, topic_id: u32, part_id: u32, now_us: u64) -> kboot_ddd::DomainError {
+    let st1, e1 = kboot_orm::db_prepare(db,
+        "INSERT INTO kmq_partitions (stream_id, topic_id, partition_id, created_at_us, segments_count, current_offset, has_messages, size_bytes, messages_count, incarnation, owner_generation) VALUES (?, ?, ?, ?, 1, 0, 0, 0, 0, 1, 1)");
+    if kboot_ddd::is_err(e1) { return e1; }
+    let _ = kboot_orm::sqlite_bind_int(st1, 1, stream_id);
+    let _ = kboot_orm::sqlite_bind_int(st1, 2, topic_id);
+    let _ = kboot_orm::sqlite_bind_int(st1, 3, part_id);
+    let _ = kboot_orm::sqlite_bind_int(st1, 4, now_us as! i64);
+    let _ = kboot_orm::sqlite_step(st1);
+    kboot_orm::sqlite_finalize(st1);
+
+    let st2, e2 = kboot_orm::db_prepare(db,
+        "INSERT INTO kmq_segments (stream_id, topic_id, partition_id, start_offset, end_offset, size_bytes, messages_count, sealed, last_timestamp_us) VALUES (?, ?, ?, 0, 0, 0, 0, 0, 0)");
+    if kboot_ddd::is_err(e2) { return e2; }
+    let _ = kboot_orm::sqlite_bind_int(st2, 1, stream_id);
+    let _ = kboot_orm::sqlite_bind_int(st2, 2, topic_id);
+    let _ = kboot_orm::sqlite_bind_int(st2, 3, part_id);
+    let _ = kboot_orm::sqlite_step(st2);
+    kboot_orm::sqlite_finalize(st2);
+
+    let _ = segment_store::init_segment_files(data_dir, stream_id, topic_id, part_id, 0);
+    return kboot_ddd::ok_err();
+}
+
+@kboot_ddd::CommandHandler("CreateTopic")
+fn cmd_create_topic(db: const kboot_orm::Db&, data_dir: const u8[:], stream_id: const stream_ctx::Identifier&,
+                    name: const u8[:], partitions_count: u32, compression: u8, rf: u8,
+                    message_expiry_us: u64, max_topic_size: u64, seg_max_bytes: u64,
+                    options_json: const u8[:], now_us: u64, corr: const kboot_ddd::CorrelationContext&,
+                    out: stream_ctx::TopicAggregate&) -> kboot_ddd::DomainError {
+    var s = stream_ctx::StreamAggregate { .. };
+    let serr = qry_get_stream(db, stream_id, s);
+    if kboot_ddd::is_err(serr) { return serr; }
+
+    var uow = kboot_ddd::UnitOfWork { .. };
+    let _ = kboot_ddd::uow_begin(uow);
+    let eb = kboot_orm::db_begin(db);
+    if kboot_ddd::is_err(eb) { return eb; }
+
+    let id_st, _ = kboot_orm::db_prepare(db, "SELECT next_topic_id FROM kmq_streams WHERE stream_id = ?");
+    let _ = kboot_orm::sqlite_bind_int(id_st, 1, s.stream_id);
+    var tid: u32 = 1;
+    if kboot_orm::sqlite_step(id_st) == kboot_orm::SQLITE_ROW {
+        tid = kboot_orm::sqlite_col_int(id_st, 0) as! u32;
+    }
+    kboot_orm::sqlite_finalize(id_st);
+    let up_st, _ = kboot_orm::db_prepare(db, "UPDATE kmq_streams SET next_topic_id = next_topic_id + 1 WHERE stream_id = ?");
+    let _ = kboot_orm::sqlite_bind_int(up_st, 1, s.stream_id);
+    let _ = kboot_orm::sqlite_step(up_st);
+    kboot_orm::sqlite_finalize(up_st);
+
+    var evs = kboot_ddd::EventCollector { .. };
+    var t, derr = stream_ctx::topic_create(s.stream_id, tid, name, partitions_count, compression, rf,
+        message_expiry_us, max_topic_size, now_us, evs, corr);
+    if kboot_ddd::is_err(derr) { let _ = kboot_orm::db_rollback(db); return derr; }
+    let smb: u64 = if seg_max_bytes > 0 { seg_max_bytes } else { stream_ctx::DEFAULT_SEGMENT_MAX_BYTES };
+    t.segment_max_bytes = smb;
+    t.options_json = kboot_ddd::clip(if options_json.len > 0 { options_json } else { "{}" }, 1023);
+
+    let st, perr = kboot_orm::db_prepare(db,
+        "INSERT INTO kmq_topics (stream_id, topic_id, agg_id, name, created_at_us, partitions_count, compression, replication_factor, message_expiry_us, max_topic_size, segment_max_bytes, rr_counter, next_cg_id, options_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1, ?)");
+    if kboot_ddd::is_err(perr) { let _ = kboot_orm::db_rollback(db); return perr; }
+    let _ = kboot_orm::sqlite_bind_int(st, 1, s.stream_id);
+    let _ = kboot_orm::sqlite_bind_int(st, 2, tid);
+    let _ = kboot_orm::sqlite_bind_text(st, 3, t.meta.id[..]);
+    let _ = kboot_orm::sqlite_bind_text(st, 4, t.name[..]);
+    let _ = kboot_orm::sqlite_bind_int(st, 5, now_us as! i64);
+    let _ = kboot_orm::sqlite_bind_int(st, 6, t.partitions_count);
+    let _ = kboot_orm::sqlite_bind_int(st, 7, t.compression);
+    let _ = kboot_orm::sqlite_bind_int(st, 8, t.replication_factor);
+    let _ = kboot_orm::sqlite_bind_int(st, 9, t.message_expiry_us as! i64);
+    let _ = kboot_orm::sqlite_bind_int(st, 10, t.max_topic_size as! i64);
+    let _ = kboot_orm::sqlite_bind_int(st, 11, t.segment_max_bytes as! i64);
+    let _ = kboot_orm::sqlite_bind_text(st, 12, t.options_json[..]);
+    let rc = kboot_orm::sqlite_step(st);
+    kboot_orm::sqlite_finalize(st);
+    if rc != kboot_orm::SQLITE_DONE {
+        let _ = kboot_orm::db_rollback(db);
+        return identity_ctx::err_iggy(identity_ctx::ERR_TOPIC_ALREADY_EXISTS, "topic already exists");
+    }
+
+    for pid in partitions_count {
+        let pe = insert_partition_tx(db, data_dir, s.stream_id, tid, pid, now_us);
+        if kboot_ddd::is_err(pe) { let _ = kboot_orm::db_rollback(db); return pe; }
+    }
+    let _, eop = schema::next_meta_op(db, "topic.created", tid, t.name[..], now_us);
+    if kboot_ddd::is_err(eop) { let _ = kboot_orm::db_rollback(db); return eop; }
+    let _ = kboot_ddd::uow_mark_dirty(uow);
+    let ec = schema::commit_uow(db, uow, evs);
+    if kboot_ddd::is_err(ec) { return ec; }
+    out = t;
+    return kboot_ddd::ok_err();
+}
+
+@kboot_ddd::CommandHandler("UpdateTopic")
+fn cmd_update_topic(db: const kboot_orm::Db&, stream_id: const stream_ctx::Identifier&,
+                    topic_id: const stream_ctx::Identifier&, new_name: const u8[:], has_name: bool,
+                    compression: u8, has_comp: bool, message_expiry_us: u64, has_exp: bool,
+                    max_topic_size: u64, has_max: bool, rf: u8, has_rf: bool,
+                    seg_max_bytes: u64, has_smb: bool, options_json: const u8[:], has_opts: bool,
+                    now_us: u64, corr: const kboot_ddd::CorrelationContext&) -> kboot_ddd::DomainError {
+    var t = stream_ctx::TopicAggregate { .. };
+    let qerr = qry_get_topic(db, stream_id, topic_id, t);
+    if kboot_ddd::is_err(qerr) { return qerr; }
+    if has_name && !stream_ctx::resource_name_valid(new_name) {
+        return identity_ctx::err_iggy(identity_ctx::ERR_INVALID_TOPIC_NAME, "invalid topic name");
+    }
+    let nm: const u8[:] = if has_name { new_name } else { t.name[..] };
+    let comp: u8 = if has_comp { compression } else { t.compression };
+    let exp: u64 = if has_exp { message_expiry_us } else { t.message_expiry_us };
+    let mts: u64 = if has_max { max_topic_size } else { t.max_topic_size };
+    let rfv: u8  = if has_rf && rf > 0 { rf } else { t.replication_factor };
+    let smb: u64 = if has_smb && seg_max_bytes > 0 { seg_max_bytes } else { t.segment_max_bytes };
+    let opts: const u8[:] = if has_opts { options_json } else { t.options_json[..] };
+
+    var uow = kboot_ddd::UnitOfWork { .. };
+    let _ = kboot_ddd::uow_begin(uow);
+    let eb = kboot_orm::db_begin(db);
+    if kboot_ddd::is_err(eb) { return eb; }
+
+    let st, perr = kboot_orm::db_prepare(db,
+        "UPDATE kmq_topics SET name = ?, compression = ?, message_expiry_us = ?, max_topic_size = ?, replication_factor = ?, segment_max_bytes = ?, options_json = ? WHERE stream_id = ? AND topic_id = ?");
+    if kboot_ddd::is_err(perr) { let _ = kboot_orm::db_rollback(db); return perr; }
+    let _ = kboot_orm::sqlite_bind_text(st, 1, nm);
+    let _ = kboot_orm::sqlite_bind_int(st, 2, comp);
+    let _ = kboot_orm::sqlite_bind_int(st, 3, exp as! i64);
+    let _ = kboot_orm::sqlite_bind_int(st, 4, mts as! i64);
+    let _ = kboot_orm::sqlite_bind_int(st, 5, rfv);
+    let _ = kboot_orm::sqlite_bind_int(st, 6, smb as! i64);
+    let _ = kboot_orm::sqlite_bind_text(st, 7, opts);
+    let _ = kboot_orm::sqlite_bind_int(st, 8, t.stream_id);
+    let _ = kboot_orm::sqlite_bind_int(st, 9, t.topic_id);
+    let rc = kboot_orm::sqlite_step(st);
+    kboot_orm::sqlite_finalize(st);
+    if rc != kboot_orm::SQLITE_DONE {
+        let _ = kboot_orm::db_rollback(db);
+        return identity_ctx::err_iggy(identity_ctx::ERR_TOPIC_ALREADY_EXISTS, "topic name already exists");
+    }
+    let _, eop = schema::next_meta_op(db, "topic.updated", t.topic_id, nm, now_us);
+    if kboot_ddd::is_err(eop) { let _ = kboot_orm::db_rollback(db); return eop; }
+    var evs = kboot_ddd::EventCollector { .. };
+    let _ = kboot_ddd::uow_mark_dirty(uow);
+    return schema::commit_uow(db, uow, evs);
+}
+
+@kboot_ddd::CommandHandler("DeleteTopic")
+fn cmd_delete_topic(db: const kboot_orm::Db&, data_dir: const u8[:], stream_id: const stream_ctx::Identifier&,
+                    topic_id: const stream_ctx::Identifier&, now_us: u64,
+                    corr: const kboot_ddd::CorrelationContext&) -> kboot_ddd::DomainError {
+    var t = stream_ctx::TopicAggregate { .. };
+    let qerr = qry_get_topic(db, stream_id, topic_id, t);
+    if kboot_ddd::is_err(qerr) { return qerr; }
+
+    var uow = kboot_ddd::UnitOfWork { .. };
+    let _ = kboot_ddd::uow_begin(uow);
+    let eb = kboot_orm::db_begin(db);
+    if kboot_ddd::is_err(eb) { return eb; }
+
+    let tables: const u8[:][7] = [
+        "DELETE FROM kmq_cg_members WHERE stream_id = ? AND topic_id = ?",
+        "DELETE FROM kmq_consumer_groups WHERE stream_id = ? AND topic_id = ?",
+        "DELETE FROM kmq_consumer_offsets WHERE stream_id = ? AND topic_id = ?",
+        "DELETE FROM kmq_producer_state WHERE stream_id = ? AND topic_id = ?",
+        "DELETE FROM kmq_segments WHERE stream_id = ? AND topic_id = ?",
+        "DELETE FROM kmq_partitions WHERE stream_id = ? AND topic_id = ?",
+        "DELETE FROM kmq_topics WHERE stream_id = ? AND topic_id = ?",
+    ];
+    for i in 7 {
+        let st, _ = kboot_orm::db_prepare(db, tables[i]);
+        let _ = kboot_orm::sqlite_bind_int(st, 1, t.stream_id);
+        let _ = kboot_orm::sqlite_bind_int(st, 2, t.topic_id);
+        let _ = kboot_orm::sqlite_step(st);
+        kboot_orm::sqlite_finalize(st);
+    }
+    let _, eop = schema::next_meta_op(db, "topic.deleted", t.topic_id, t.name[..], now_us);
+    if kboot_ddd::is_err(eop) { let _ = kboot_orm::db_rollback(db); return eop; }
+    var evs = kboot_ddd::EventCollector { .. };
+    let _ = kboot_ddd::uow_mark_dirty(uow);
+    let ec = schema::commit_uow(db, uow, evs);
+    if kboot_ddd::is_err(ec) { return ec; }
+    segment_store::delete_topic_dir(data_dir, t.stream_id, t.topic_id);
+    return kboot_ddd::ok_err();
+}
+
+// ---------------------------------------------------------------------------
+// Partition & Segment Queries & Commands
+// ---------------------------------------------------------------------------
+
+@kboot_ddd::QueryHandler("ListPartitions")
+fn qry_list_partitions(db: const kboot_orm::Db&, stream_id: u32, topic_id: u32,
+                       out: stream_ctx::PartitionEntity[>..]&) -> kboot_ddd::DomainError {
+    let st, err = kboot_orm::db_prepare(db,
+        "SELECT partition_id, created_at_us, segments_count, current_offset, has_messages, size_bytes, messages_count, incarnation, owner_generation FROM kmq_partitions WHERE stream_id = ? AND topic_id = ? ORDER BY partition_id ASC");
+    if kboot_ddd::is_err(err) { return err; }
+    let _ = kboot_orm::sqlite_bind_int(st, 1, stream_id);
+    let _ = kboot_orm::sqlite_bind_int(st, 2, topic_id);
+    while kboot_orm::sqlite_step(st) == kboot_orm::SQLITE_ROW {
+        out.push(stream_ctx::PartitionEntity {
+            stream_id: stream_id,
+            topic_id: topic_id,
+            partition_id: kboot_orm::sqlite_col_int(st, 0) as! u32,
+            created_at_us: kboot_orm::sqlite_col_int(st, 1) as! u64,
+            segments_count: kboot_orm::sqlite_col_int(st, 2) as! u32,
+            current_offset: kboot_orm::sqlite_col_int(st, 3) as! u64,
+            has_messages: kboot_orm::sqlite_col_int(st, 4) != 0,
+            size_bytes: kboot_orm::sqlite_col_int(st, 5) as! u64,
+            messages_count: kboot_orm::sqlite_col_int(st, 6) as! u64,
+            incarnation: kboot_orm::sqlite_col_int(st, 7) as! u64,
+            owner_generation: kboot_orm::sqlite_col_int(st, 8) as! u64,
+        });
+    }
+    kboot_orm::sqlite_finalize(st);
+    return kboot_ddd::ok_err();
+}
+
+@kboot_ddd::CommandHandler("CreatePartitions")
+fn cmd_create_partitions(db: const kboot_orm::Db&, data_dir: const u8[:],
+                         stream_id: const stream_ctx::Identifier&, topic_id: const stream_ctx::Identifier&,
+                         add_count: u32, now_us: u64, corr: const kboot_ddd::CorrelationContext&) -> kboot_ddd::DomainError {
+    if add_count == 0 || add_count > stream_ctx::MAX_PARTITIONS_PER_OP {
+        return identity_ctx::err_iggy(identity_ctx::ERR_INVALID_PARTITIONS_COUNT, "invalid partitions_count");
+    }
+    var t = stream_ctx::TopicAggregate { .. };
+    let qerr = qry_get_topic(db, stream_id, topic_id, t);
+    if kboot_ddd::is_err(qerr) { return qerr; }
+
+    var uow = kboot_ddd::UnitOfWork { .. };
+    let _ = kboot_ddd::uow_begin(uow);
+    let eb = kboot_orm::db_begin(db);
+    if kboot_ddd::is_err(eb) { return eb; }
+
+    let base_pid = t.partitions_count;
+    for i in add_count {
+        let pe = insert_partition_tx(db, data_dir, t.stream_id, t.topic_id, base_pid + i, now_us);
+        if kboot_ddd::is_err(pe) { let _ = kboot_orm::db_rollback(db); return pe; }
+    }
+    let up, _ = kboot_orm::db_prepare(db, "UPDATE kmq_topics SET partitions_count = partitions_count + ? WHERE stream_id = ? AND topic_id = ?");
+    let _ = kboot_orm::sqlite_bind_int(up, 1, add_count);
+    let _ = kboot_orm::sqlite_bind_int(up, 2, t.stream_id);
+    let _ = kboot_orm::sqlite_bind_int(up, 3, t.topic_id);
+    let _ = kboot_orm::sqlite_step(up);
+    kboot_orm::sqlite_finalize(up);
+
+    let _, eop = schema::next_meta_op(db, "partitions.created", t.topic_id, t.name[..], now_us);
+    if kboot_ddd::is_err(eop) { let _ = kboot_orm::db_rollback(db); return eop; }
+    var evs = kboot_ddd::EventCollector { .. };
+    let _ = kboot_ddd::uow_mark_dirty(uow);
+    return schema::commit_uow(db, uow, evs);
+}
+
+@kboot_ddd::CommandHandler("DeletePartitions")
+fn cmd_delete_partitions(db: const kboot_orm::Db&, data_dir: const u8[:],
+                         stream_id: const stream_ctx::Identifier&, topic_id: const stream_ctx::Identifier&,
+                         del_count: u32, now_us: u64, corr: const kboot_ddd::CorrelationContext&) -> kboot_ddd::DomainError {
+    var t = stream_ctx::TopicAggregate { .. };
+    let qerr = qry_get_topic(db, stream_id, topic_id, t);
+    if kboot_ddd::is_err(qerr) { return qerr; }
+    if del_count == 0 || del_count > t.partitions_count {
+        return identity_ctx::err_iggy(identity_ctx::ERR_INVALID_PARTITIONS_COUNT, "delete partitions count exceeds existing partitions");
+    }
+    let keep = t.partitions_count - del_count;
+
+    var uow = kboot_ddd::UnitOfWork { .. };
+    let _ = kboot_ddd::uow_begin(uow);
+    let eb = kboot_orm::db_begin(db);
+    if kboot_ddd::is_err(eb) { return eb; }
+
+    let st1, _ = kboot_orm::db_prepare(db, "DELETE FROM kmq_segments WHERE stream_id = ? AND topic_id = ? AND partition_id >= ?");
+    let _ = kboot_orm::sqlite_bind_int(st1, 1, t.stream_id);
+    let _ = kboot_orm::sqlite_bind_int(st1, 2, t.topic_id);
+    let _ = kboot_orm::sqlite_bind_int(st1, 3, keep);
+    let _ = kboot_orm::sqlite_step(st1);
+    kboot_orm::sqlite_finalize(st1);
+
+    let st2, _ = kboot_orm::db_prepare(db, "DELETE FROM kmq_consumer_offsets WHERE stream_id = ? AND topic_id = ? AND partition_id >= ?");
+    let _ = kboot_orm::sqlite_bind_int(st2, 1, t.stream_id);
+    let _ = kboot_orm::sqlite_bind_int(st2, 2, t.topic_id);
+    let _ = kboot_orm::sqlite_bind_int(st2, 3, keep);
+    let _ = kboot_orm::sqlite_step(st2);
+    kboot_orm::sqlite_finalize(st2);
+
+    let st3, _ = kboot_orm::db_prepare(db, "DELETE FROM kmq_partitions WHERE stream_id = ? AND topic_id = ? AND partition_id >= ?");
+    let _ = kboot_orm::sqlite_bind_int(st3, 1, t.stream_id);
+    let _ = kboot_orm::sqlite_bind_int(st3, 2, t.topic_id);
+    let _ = kboot_orm::sqlite_bind_int(st3, 3, keep);
+    let _ = kboot_orm::sqlite_step(st3);
+    kboot_orm::sqlite_finalize(st3);
+
+    let up, _ = kboot_orm::db_prepare(db, "UPDATE kmq_topics SET partitions_count = ? WHERE stream_id = ? AND topic_id = ?");
+    let _ = kboot_orm::sqlite_bind_int(up, 1, keep);
+    let _ = kboot_orm::sqlite_bind_int(up, 2, t.stream_id);
+    let _ = kboot_orm::sqlite_bind_int(up, 3, t.topic_id);
+    let _ = kboot_orm::sqlite_step(up);
+    kboot_orm::sqlite_finalize(up);
+
+    let _, eop = schema::next_meta_op(db, "partitions.deleted", t.topic_id, t.name[..], now_us);
+    if kboot_ddd::is_err(eop) { let _ = kboot_orm::db_rollback(db); return eop; }
+    var evs = kboot_ddd::EventCollector { .. };
+    let _ = kboot_ddd::uow_mark_dirty(uow);
+    let ec = schema::commit_uow(db, uow, evs);
+    if kboot_ddd::is_err(ec) { return ec; }
+
+    for pid in keep..t.partitions_count {
+        segment_store::delete_partition_dir(data_dir, t.stream_id, t.topic_id, pid);
+    }
+    return kboot_ddd::ok_err();
+}
+
+// Delete oldest SEALED segments only (active open segment is NEVER deleted).
+// Anchored in PartitionLogAndSegmentRoll.tla (`ActiveSegmentNeverDeleted`).
+@kboot_ddd::CommandHandler("DeleteSegments")
+fn cmd_delete_segments(db: const kboot_orm::Db&, data_dir: const u8[:],
+                       stream_id: const stream_ctx::Identifier&, topic_id: const stream_ctx::Identifier&,
+                       partition_id: u32, segments_count: u32, now_us: u64,
+                       corr: const kboot_ddd::CorrelationContext&) -> kboot_ddd::DomainError {
+    if segments_count == 0 { return kboot_ddd::ok_err(); }
+    var t = stream_ctx::TopicAggregate { .. };
+    let qerr = qry_get_topic(db, stream_id, topic_id, t);
+    if kboot_ddd::is_err(qerr) { return qerr; }
+    if partition_id >= t.partitions_count {
+        return identity_ctx::err_iggy(identity_ctx::ERR_PARTITION_NOT_FOUND, "partition not found");
+    }
+
+    var uow = kboot_ddd::UnitOfWork { .. };
+    let _ = kboot_ddd::uow_begin(uow);
+    let eb = kboot_orm::db_begin(db);
+    if kboot_ddd::is_err(eb) { return eb; }
+
+    let st, err = kboot_orm::db_prepare(db,
+        "SELECT start_offset, size_bytes, messages_count, sealed FROM kmq_segments WHERE stream_id = ? AND topic_id = ? AND partition_id = ? AND sealed = 1 ORDER BY start_offset ASC LIMIT ?");
+    if kboot_ddd::is_err(err) { let _ = kboot_orm::db_rollback(db); return err; }
+    let _ = kboot_orm::sqlite_bind_int(st, 1, t.stream_id);
+    let _ = kboot_orm::sqlite_bind_int(st, 2, t.topic_id);
+    let _ = kboot_orm::sqlite_bind_int(st, 3, partition_id);
+    let _ = kboot_orm::sqlite_bind_int(st, 4, segments_count);
+
+    var to_del: u64[>..] = [];
+    var freed_bytes: u64 = 0;
+    var freed_msgs: u64 = 0;
+    while kboot_orm::sqlite_step(st) == kboot_orm::SQLITE_ROW {
+        let so = kboot_orm::sqlite_col_int(st, 0) as! u64;
+        let sb = kboot_orm::sqlite_col_int(st, 1) as! u64;
+        let mc = kboot_orm::sqlite_col_int(st, 2) as! u64;
+        let sl = kboot_orm::sqlite_col_int(st, 3) != 0;
+        let seg = stream_ctx::SegmentMeta { start_offset: so, sealed: sl, .. };
+        if stream_ctx::can_delete_segment(seg) {
+            to_del.push(so);
+            freed_bytes += sb;
+            freed_msgs += mc;
+        }
+    }
+    kboot_orm::sqlite_finalize(st);
+
+    for i in to_del.len {
+        let dst, _ = kboot_orm::db_prepare(db,
+            "DELETE FROM kmq_segments WHERE stream_id = ? AND topic_id = ? AND partition_id = ? AND start_offset = ?");
+        let _ = kboot_orm::sqlite_bind_int(dst, 1, t.stream_id);
+        let _ = kboot_orm::sqlite_bind_int(dst, 2, t.topic_id);
+        let _ = kboot_orm::sqlite_bind_int(dst, 3, partition_id);
+        let _ = kboot_orm::sqlite_bind_int(dst, 4, to_del[i] as! i64);
+        let _ = kboot_orm::sqlite_step(dst);
+        kboot_orm::sqlite_finalize(dst);
+    }
+    if to_del.len > 0 {
+        let up, _ = kboot_orm::db_prepare(db,
+            "UPDATE kmq_partitions SET segments_count = MAX(1, segments_count - ?), size_bytes = MAX(0, size_bytes - ?), messages_count = MAX(0, messages_count - ?) WHERE stream_id = ? AND topic_id = ? AND partition_id = ?");
+        let _ = kboot_orm::sqlite_bind_int(up, 1, to_del.len);
+        let _ = kboot_orm::sqlite_bind_int(up, 2, freed_bytes as! i64);
+        let _ = kboot_orm::sqlite_bind_int(up, 3, freed_msgs as! i64);
+        let _ = kboot_orm::sqlite_bind_int(up, 4, t.stream_id);
+        let _ = kboot_orm::sqlite_bind_int(up, 5, t.topic_id);
+        let _ = kboot_orm::sqlite_bind_int(up, 6, partition_id);
+        let _ = kboot_orm::sqlite_step(up);
+        kboot_orm::sqlite_finalize(up);
+    }
+    let _, eop = schema::next_meta_op(db, "segments.deleted", partition_id, t.name[..], now_us);
+    if kboot_ddd::is_err(eop) { let _ = kboot_orm::db_rollback(db); return eop; }
+    var evs = kboot_ddd::EventCollector { .. };
+    let _ = kboot_ddd::uow_mark_dirty(uow);
+    let ec = schema::commit_uow(db, uow, evs);
+    if kboot_ddd::is_err(ec) { return ec; }
+
+    for i in to_del.len {
+        segment_store::delete_segment_files(data_dir, t.stream_id, t.topic_id, partition_id, to_del[i]);
+    }
+    return kboot_ddd::ok_err();
+}
+
+@kboot_ddd::CommandHandler("SweepRetention")
+fn cmd_sweep_retention(db: const kboot_orm::Db&, data_dir: const u8[:], now_us: u64) -> i64 {
+    var deleted_total: i64 = 0;
+    let st, err = kboot_orm::db_prepare(db,
+        "SELECT s.stream_id, s.topic_id, s.partition_id, s.start_offset, s.size_bytes, s.messages_count, s.last_timestamp_us, t.message_expiry_us FROM kmq_segments s JOIN kmq_topics t ON s.stream_id = t.stream_id AND s.topic_id = t.topic_id WHERE s.sealed = 1 AND t.message_expiry_us > 0");
+    if kboot_ddd::is_err(err) { return 0; }
+    var del_s: u32[>..] = []; var del_t: u32[>..] = []; var del_p: u32[>..] = [];
+    var del_o: u64[>..] = []; var del_b: u64[>..] = []; var del_m: u64[>..] = [];
+    while kboot_orm::sqlite_step(st) == kboot_orm::SQLITE_ROW {
+        let sid = kboot_orm::sqlite_col_int(st, 0) as! u32;
+        let tid = kboot_orm::sqlite_col_int(st, 1) as! u32;
+        let pid = kboot_orm::sqlite_col_int(st, 2) as! u32;
+        let so  = kboot_orm::sqlite_col_int(st, 3) as! u64;
+        let sb  = kboot_orm::sqlite_col_int(st, 4) as! u64;
+        let mc  = kboot_orm::sqlite_col_int(st, 5) as! u64;
+        let lts = kboot_orm::sqlite_col_int(st, 6) as! u64;
+        let exp = kboot_orm::sqlite_col_int(st, 7) as! u64;
+        let seg = stream_ctx::SegmentMeta { start_offset: so, sealed: true, last_timestamp_us: lts, .. };
+        if stream_ctx::is_segment_expired(seg, exp, now_us) {
+            del_s.push(sid); del_t.push(tid); del_p.push(pid);
+            del_o.push(so); del_b.push(sb); del_m.push(mc);
+        }
+    }
+    kboot_orm::sqlite_finalize(st);
+    for i in del_o.len {
+        let dst, _ = kboot_orm::db_prepare(db,
+            "DELETE FROM kmq_segments WHERE stream_id = ? AND topic_id = ? AND partition_id = ? AND start_offset = ?");
+        let _ = kboot_orm::sqlite_bind_int(dst, 1, del_s[i]);
+        let _ = kboot_orm::sqlite_bind_int(dst, 2, del_t[i]);
+        let _ = kboot_orm::sqlite_bind_int(dst, 3, del_p[i]);
+        let _ = kboot_orm::sqlite_bind_int(dst, 4, del_o[i] as! i64);
+        let _ = kboot_orm::sqlite_step(dst);
+        kboot_orm::sqlite_finalize(dst);
+
+        let up, _ = kboot_orm::db_prepare(db,
+            "UPDATE kmq_partitions SET segments_count = MAX(1, segments_count - 1), size_bytes = MAX(0, size_bytes - ?), messages_count = MAX(0, messages_count - ?) WHERE stream_id = ? AND topic_id = ? AND partition_id = ?");
+        let _ = kboot_orm::sqlite_bind_int(up, 1, del_b[i] as! i64);
+        let _ = kboot_orm::sqlite_bind_int(up, 2, del_m[i] as! i64);
+        let _ = kboot_orm::sqlite_bind_int(up, 3, del_s[i]);
+        let _ = kboot_orm::sqlite_bind_int(up, 4, del_t[i]);
+        let _ = kboot_orm::sqlite_bind_int(up, 5, del_p[i]);
+        let _ = kboot_orm::sqlite_step(up);
+        kboot_orm::sqlite_finalize(up);
+
+        segment_store::delete_segment_files(data_dir, del_s[i], del_t[i], del_p[i], del_o[i]);
+        deleted_total += 1;
+    }
+    return deleted_total;
+}

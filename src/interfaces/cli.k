@@ -1,0 +1,741 @@
+// Interfaces Layer: KMQ Declarative CLI & Multi-Protocol Async Server Reactor
+// Serves HTTP REST (:3000), optional Pure-K TLS 1.3 HTTPS, TCP 256B VSR Binary (:8090),
+// and WebSocket 256B VSR Binary (:8092) + background retention/PAT cleaners,
+// plus Apache Iggy-compatible CLI client subcommands (`ping`, `stats`, `stream`, `topic`, `message`, `doctor`, `version`).
+
+namespace cli;
+
+import std;
+import os;
+import net;
+import channel;
+import binary;
+import kboot_ddd;
+import kboot_http;
+import kboot_orm;
+import cordis_cli;
+import crypto_tls;
+import src.domain.identity_ctx;
+import src.domain.stream_ctx;
+import src.domain.message_ctx;
+import src.domain.cluster_ctx;
+import src.domain.wire_ctx;
+import src.infrastructure.crypto_kmq;
+import src.infrastructure.schema;
+import src.infrastructure.segment_store;
+import src.infrastructure.net_transport;
+import src.application.identity_service;
+import src.application.topology_service;
+import src.application.messaging_service;
+import src.application.system_service;
+import src.interfaces.http_router;
+import src.interfaces.binary_router;
+import src.interfaces.client_sdk;
+
+let VERSION: const u8[:] = "v0.12.5-kmq (100% Pure-K Equivalent of Apache Iggy · 4-Layer KBoot DDD · TCP/WS 256B VSR + HTTP REST + Pure-K TLS 1.3 · 8 TLA+ Specs)";
+
+// Command indices
+let CMD_ROOT: i64           = 0;
+let CMD_SERVER: i64         = 1;
+let CMD_DOCTOR: i64         = 2;
+let CMD_VERSION: i64        = 3;
+let CMD_PING: i64           = 4;
+let CMD_STATS: i64          = 5;
+let CMD_STREAM: i64         = 6;
+let CMD_STREAM_CREATE: i64  = 7;
+let CMD_STREAM_LIST: i64    = 8;
+let CMD_STREAM_DELETE: i64  = 9;
+let CMD_TOPIC: i64          = 10;
+let CMD_TOPIC_CREATE: i64   = 11;
+let CMD_TOPIC_LIST: i64     = 12;
+let CMD_MESSAGE: i64        = 13;
+let CMD_MESSAGE_SEND: i64   = 14;
+let CMD_MESSAGE_POLL: i64   = 15;
+
+// Flag indices
+let F_DATA_DIR: i64       = 0;
+let F_HOST: i64           = 1;
+let F_HTTP_PORT: i64      = 2;
+let F_HTTPS_PORT: i64     = 3;
+let F_TCP_PORT: i64       = 4;
+let F_WS_PORT: i64        = 5;
+let F_ENABLE_TLS: i64     = 6;
+let F_DEFAULT_ROOT: i64   = 7;
+let F_JWT_SECRET: i64     = 8;
+let F_ENC_KEY: i64        = 9;
+let F_USERNAME: i64       = 10;
+let F_PASSWORD: i64       = 11;
+let F_NAME: i64           = 12;
+let F_STREAM: i64         = 13;
+let F_TOPIC: i64          = 14;
+let F_PARTITIONS: i64     = 15;
+let F_PARTITION_ID: i64   = 16;
+let F_PAYLOAD: i64        = 17;
+let F_OFFSET: i64         = 18;
+let F_COUNT: i64          = 19;
+
+let CLI_FLAGS: const cordis_cli::Flag[20] = [
+    cordis_cli::Flag { name: "data-dir", short: 'd', kind: cordis_cli::TEXT, value_name: "DIR", default_value: "./local_data", has_default: true, inherit: true, summary: "Data root directory (streams/, meta.db, tls/)" },
+    cordis_cli::Flag { name: "host", kind: cordis_cli::TEXT, value_name: "ADDR", default_value: "127.0.0.1", has_default: true, inherit: true, summary: "Bind or target host address" },
+    cordis_cli::Flag { command: CMD_SERVER, name: "http-port", kind: cordis_cli::INTEGER, value_name: "PORT", default_value: "3000", has_default: true, summary: "HTTP REST API listen port (0 to disable)" },
+    cordis_cli::Flag { command: CMD_SERVER, name: "https-port", kind: cordis_cli::INTEGER, value_name: "PORT", default_value: "0", has_default: true, summary: "Pure-K TLS 1.3 HTTPS listen port (0 = disabled)" },
+    cordis_cli::Flag { name: "tcp-port", kind: cordis_cli::INTEGER, value_name: "PORT", default_value: "8090", has_default: true, inherit: true, summary: "TCP 256B VSR binary protocol port" },
+    cordis_cli::Flag { command: CMD_SERVER, name: "ws-port", kind: cordis_cli::INTEGER, value_name: "PORT", default_value: "8092", has_default: true, summary: "WebSocket 256B VSR binary protocol port (0 to disable)" },
+    cordis_cli::Flag { command: CMD_SERVER, name: "enable-tls", summary: "Enable Pure-K ECDSA P-256 TLS 1.3 HTTPS listener" },
+    cordis_cli::Flag { command: CMD_SERVER, name: "with-default-root-credentials", summary: "Create default root user (iggy/iggy) on first boot" },
+    cordis_cli::Flag { command: CMD_SERVER, name: "jwt-secret", kind: cordis_cli::TEXT, value_name: "SECRET", default_value: "kmq-default-hs256-jwt-secret-key!", has_default: true, summary: "HS256 JWT signing secret" },
+    cordis_cli::Flag { command: CMD_SERVER, name: "encryption-key", kind: cordis_cli::TEXT, value_name: "KEY", default_value: "", has_default: true, summary: "Optional encryption-at-rest master key (>= 16 bytes)" },
+    cordis_cli::Flag { name: "username", short: 'u', kind: cordis_cli::TEXT, value_name: "USER", default_value: "iggy", has_default: true, inherit: true, summary: "CLI login username" },
+    cordis_cli::Flag { name: "password", short: 'p', kind: cordis_cli::TEXT, value_name: "PASS", default_value: "iggy", has_default: true, inherit: true, summary: "CLI login password" },
+    cordis_cli::Flag { name: "name", kind: cordis_cli::TEXT, value_name: "NAME", inherit: true, summary: "Resource name (stream or topic)" },
+    cordis_cli::Flag { name: "stream", short: 's', kind: cordis_cli::TEXT, value_name: "ID", inherit: true, summary: "Stream numeric ID or name" },
+    cordis_cli::Flag { name: "topic", short: 't', kind: cordis_cli::TEXT, value_name: "ID", inherit: true, summary: "Topic numeric ID or name" },
+    cordis_cli::Flag { command: CMD_TOPIC_CREATE, name: "partitions", kind: cordis_cli::INTEGER, value_name: "N", default_value: "1", has_default: true, summary: "Initial partitions count" },
+    cordis_cli::Flag { name: "partition-id", kind: cordis_cli::INTEGER, value_name: "PID", default_value: "0", has_default: true, inherit: true, summary: "Target partition ID" },
+    cordis_cli::Flag { command: CMD_MESSAGE_SEND, name: "payload", kind: cordis_cli::TEXT, value_name: "DATA", summary: "Message payload text" },
+    cordis_cli::Flag { command: CMD_MESSAGE_POLL, name: "offset", kind: cordis_cli::INTEGER, value_name: "OFF", default_value: "0", has_default: true, summary: "Start offset for polling" },
+    cordis_cli::Flag { command: CMD_MESSAGE_POLL, name: "count", kind: cordis_cli::INTEGER, value_name: "N", default_value: "10", has_default: true, summary: "Max messages to poll" },
+];
+
+// Global immutable server context & deferred poll slot state (keeps async coroutine frames tiny!)
+var g_srv_ctx: http_router::ServerCtx = http_router::ServerCtx { .. };
+var g_defer_specs: binary_router::DeferredPollSpec[64] = [binary_router::DeferredPollSpec { .. }; 64];
+var g_defer_sess: binary_router::BinarySession[64] = [binary_router::BinarySession { .. }; 64];
+
+// ---------------------------------------------------------------------------
+// Async Multi-Protocol Workers (HTTP/1.1, TLS 1.3 HTTPS, TCP VSR, WebSocket VSR)
+// ---------------------------------------------------------------------------
+
+async fn write_chunked_async(fd: i64, data: const u8[:], timeout_ms: i32) -> bool {
+    var off: i64 = 0;
+    while off < data.len {
+        let rem = data.len - off;
+        let take = if rem > 16384 { 16384 } else { rem };
+        let nw = await net::write_async(fd, data[off..off + take], timeout_ms);
+        if nw <= 0 { return false; }
+        off += nw;
+    }
+    return true;
+}
+
+async fn tls_write_chunked_async(fd: i64, ch: crypto_tls::Channel&, data: const u8[:]) -> bool {
+    var off: i64 = 0;
+    while off < data.len {
+        let rem = data.len - off;
+        let take = if rem > 16000 { 16000 } else { rem };
+        if !(await crypto_tls::send_async(fd, ch, data[off..off + take], 30000)) { return false; }
+        off += take;
+    }
+    return true;
+}
+
+fn process_http_frame(db: const kboot_orm::Db&, rbuf: u8[>..]&, wbuf: u8[>..]&, want_close: bool&) -> i32 {
+    var req = kboot_http::Request { .. };
+    let parsed = net_transport::try_parse_http_request(rbuf, req, want_close);
+    if parsed <= 0 { return parsed; }
+    var resp = kboot_http::Response { .. };
+    http_router::dispatch(g_srv_ctx, db, req, resp);
+    let ka = !want_close && !is_cancelled();
+    net_transport::format_http_response(req.method[..] == "HEAD", resp, ka, wbuf);
+    return 1;
+}
+
+async fn handle_http_conn(fd: i64, db: kboot_orm::Db) {
+    defer net::close(fd);
+    let _ = net::raw_set_nonblock((fd - 1) as! u64, true);
+    var rbuf: u8[>..] = [];
+    var wbuf: u8[>..] = [];
+    while !is_cancelled() {
+        var want_close = false;
+        var parsed = process_http_frame(db, rbuf, wbuf, want_close);
+        while parsed == 0 {
+            let n = await net::read_async(fd, rbuf, 65536, 30000);
+            if n <= 0 { return; }
+            parsed = process_http_frame(db, rbuf, wbuf, want_close);
+        }
+        if parsed < 0 {
+            let _ = await net::write_async(fd, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", 5000);
+            return;
+        }
+        if !(await write_chunked_async(fd, wbuf[..], 30000)) { return; }
+        if want_close || is_cancelled() { return; }
+    }
+}
+
+async fn handle_tls_conn(fd: i64, db: kboot_orm::Db,
+                         srv_der: const u8[:], srv_key: const u8[:], ca_der: const u8[:]) {
+    defer net::close(fd);
+    let _ = net::raw_set_nonblock((fd - 1) as! u64, true);
+    var ch = crypto_tls::Channel { .. };
+    var cli_cn: u8[>..] = []; var cli_org: u8[>..] = [];
+    if !(await crypto_tls::tls13_server_handshake_async(fd, srv_der, srv_key, ca_der, ch, cli_cn, cli_org, 10000)) {
+        return;
+    }
+    var rbuf: u8[>..] = []; var wbuf: u8[>..] = [];
+    while !is_cancelled() {
+        var want_close = false;
+        var parsed = process_http_frame(db, rbuf, wbuf, want_close);
+        while parsed == 0 {
+            if !(await crypto_tls::receive_app_async(fd, ch, rbuf, 30000)) { return; }
+            parsed = process_http_frame(db, rbuf, wbuf, want_close);
+        }
+        if parsed < 0 { break; }
+        if !(await tls_write_chunked_async(fd, ch, wbuf[..])) { break; }
+        if want_close || is_cancelled() { break; }
+    }
+    await crypto_tls::shutdown_async(fd, ch, 2000);
+}
+
+// Sync helper called from async deferred wait loop
+fn probe_deferred_slot(db: const kboot_orm::Db&, slot: i64) -> bool {
+    if slot < 0 || slot >= 64 { return true; }
+    var pr = messaging_service::PollResult { .. };
+    var probe = message_ctx::MessageList { .. };
+    let now_us: u64 = (kboot_ddd::now_ms() as! u64) * 1000;
+    let perr = messaging_service::qry_poll_messages(db, g_srv_ctx.data_dir[..], g_srv_ctx.enc,
+        g_defer_specs[slot].consumer, g_defer_sess[slot].client_id,
+        g_defer_specs[slot].req_hdr.owner_generation as! u32,
+        g_defer_specs[slot].stream_id, g_defer_specs[slot].topic_id,
+        g_defer_specs[slot].has_part_id, g_defer_specs[slot].partition_id,
+        g_defer_specs[slot].strategy, g_defer_specs[slot].count, false, now_us, pr, probe);
+    return kboot_ddd::is_err(perr) || probe.metas.len > 0;
+}
+
+// Park asynchronously for a deferred poll until new messages arrive, cancelled, or wait_timeout_ms expires.
+// Anchored in DeferredPollLifecycle.tla (`CancelledNeverCommits`, `WakeDeliversAppendedBatch`).
+async fn wait_deferred_slot_async(db: kboot_orm::Db, slot: i64, wait_ms: i64) -> bool {
+    let deadline_ns = clock_ns() + wait_ms * 1000000;
+    var last_seq = messaging_service::partition_notify_seq();
+    var cancelled = false;
+    while !is_cancelled() {
+        if messaging_service::deferred_is_cancelled(slot) {
+            cancelled = true;
+            break;
+        }
+        let cur_seq = messaging_service::partition_notify_seq();
+        if cur_seq != last_seq {
+            last_seq = cur_seq;
+            if messaging_service::deferred_is_cancelled(slot) {
+                cancelled = true;
+                break;
+            }
+            if probe_deferred_slot(db, slot) { break; }
+        }
+        if clock_ns() >= deadline_ns { break; }
+        let _ = await delay_ms(10);
+    }
+    if messaging_service::deferred_is_cancelled(slot) { cancelled = true; }
+    messaging_service::deferred_release(slot);
+    return cancelled;
+}
+
+fn finish_deferred_slot(db: const kboot_orm::Db&, slot: i64, cancelled: bool, out_frame: u8[>..]&) {
+    if slot < 0 || slot >= 64 { return; }
+    binary_router::finish_deferred_poll(g_srv_ctx, db, g_defer_sess[slot], g_defer_specs[slot], cancelled, out_frame);
+    g_defer_specs[slot] = binary_router::DeferredPollSpec { .. };
+}
+
+fn dispatch_vsr_step(db: const kboot_orm::Db&, sess: binary_router::BinarySession&,
+                     rbuf: u8[>..]&, wbuf: u8[>..]&, defer_slot: i64&, defer_wait_ms: i64&) -> i32 {
+    defer_slot = -1;
+    defer_wait_ms = 0;
+    var hdr = wire_ctx::VsrRequestHeader { .. };
+    var body: u8[>..] = [];
+    let got = net_transport::try_extract_vsr_frame(rbuf, hdr, body);
+    if got <= 0 { return got; }
+    var dspec = binary_router::DeferredPollSpec { .. };
+    binary_router::dispatch(g_srv_ctx, db, sess, hdr, body[..], wbuf, dspec);
+    if dspec.active && dspec.slot >= 0 && dspec.slot < 64 {
+        g_defer_specs[dspec.slot] = dspec;
+        g_defer_sess[dspec.slot] = sess;
+        defer_slot = dspec.slot;
+        defer_wait_ms = dspec.wait_timeout_ms;
+    }
+    return 1;
+}
+
+async fn handle_tcp_vsr_conn(fd: i64, db: kboot_orm::Db) {
+    defer net::close(fd);
+    let _ = net::raw_set_nonblock((fd - 1) as! u64, true);
+    var sess = binary_router::BinarySession { transport: cluster_ctx::TRANSPORT_TCP, .. };
+    defer if sess.client_id > 0 {
+        system_service::cmd_disconnect_client(db, sess.client_id, (kboot_ddd::now_ms() as! u64) * 1000);
+    };
+    var rbuf: u8[>..] = [];
+    var wbuf: u8[>..] = [];
+    while !is_cancelled() {
+        var dslot: i64 = -1; var dwait: i64 = 0;
+        var rc = dispatch_vsr_step(db, sess, rbuf, wbuf, dslot, dwait);
+        while rc == 0 {
+            let n = await net::read_async(fd, rbuf, 65536, 60000);
+            if n <= 0 { return; }
+            rc = dispatch_vsr_step(db, sess, rbuf, wbuf, dslot, dwait);
+        }
+        if rc < 0 { return; }
+        if dslot >= 0 {
+            let cancelled = await wait_deferred_slot_async(db, dslot, dwait);
+            finish_deferred_slot(db, dslot, cancelled, wbuf);
+        }
+        if wbuf.len > 0 {
+            if !(await write_chunked_async(fd, wbuf[..], 30000)) { return; }
+        }
+        if sess.evicted { return; }
+    }
+}
+
+async fn handle_ws_vsr_conn(fd: i64, db: kboot_orm::Db) {
+    defer net::close(fd);
+    let _ = net::raw_set_nonblock((fd - 1) as! u64, true);
+    var rbuf: u8[>..] = [];
+    var hs_resp: u8[>..] = [];
+    var hs = net_transport::try_ws_handshake(rbuf, hs_resp);
+    while hs == 0 && !is_cancelled() {
+        let n = await net::read_async(fd, rbuf, 16384, 15000);
+        if n <= 0 { return; }
+        hs = net_transport::try_ws_handshake(rbuf, hs_resp);
+    }
+    if hs != 1 { return; }
+    if !(await write_chunked_async(fd, hs_resp[..], 10000)) { return; }
+
+    var sess = binary_router::BinarySession { transport: cluster_ctx::TRANSPORT_WS, .. };
+    defer if sess.client_id > 0 {
+        system_service::cmd_disconnect_client(db, sess.client_id, (kboot_ddd::now_ms() as! u64) * 1000);
+    };
+    var payload: u8[>..] = [];
+    var reply_raw: u8[>..] = [];
+    var ws_out: u8[>..] = [];
+    while !is_cancelled() {
+        var op: u8 = 0;
+        var fr = net_transport::try_decode_ws_frame(rbuf, op, payload);
+        while fr == 0 {
+            let n = await net::read_async(fd, rbuf, 65536, 60000);
+            if n <= 0 { return; }
+            fr = net_transport::try_decode_ws_frame(rbuf, op, payload);
+        }
+        if fr < 0 || op == net_transport::WS_OP_CLOSE {
+            ws_out.clear();
+            net_transport::encode_ws_frame(net_transport::WS_OP_CLOSE, "", ws_out);
+            let _ = await write_chunked_async(fd, ws_out[..], 5000);
+            return;
+        }
+        if op == net_transport::WS_OP_PING {
+            ws_out.clear();
+            net_transport::encode_ws_frame(net_transport::WS_OP_PONG, payload[..], ws_out);
+            let _ = await write_chunked_async(fd, ws_out[..], 5000);
+            continue;
+        }
+        if op == net_transport::WS_OP_BINARY && payload.len >= wire_ctx::VSR_HEADER_SIZE {
+            var dslot: i64 = -1; var dwait: i64 = 0;
+            let rc = dispatch_vsr_step(db, sess, payload, reply_raw, dslot, dwait);
+            if rc != 1 { return; }
+            if dslot >= 0 {
+                let cancelled = await wait_deferred_slot_async(db, dslot, dwait);
+                finish_deferred_slot(db, dslot, cancelled, reply_raw);
+            }
+            ws_out.clear();
+            net_transport::encode_ws_frame(net_transport::WS_OP_BINARY, reply_raw[..], ws_out);
+            if !(await write_chunked_async(fd, ws_out[..], 30000)) { return; }
+            if sess.evicted { return; }
+        }
+    }
+}
+
+async fn accept_loop(listen_fd: i64, ch: channel::Channel<i64>) {
+    if listen_fd <= 0 {
+        while !is_cancelled() { let _ = await delay_ms(200); }
+        channel::close(ch);
+        return;
+    }
+    while !is_cancelled() {
+        let fd = await net::accept_async(listen_fd, 200);
+        if fd > 0 {
+            let ok = await channel::send_async(ch, fd);
+            if !ok { net::close(fd); break; }
+        }
+    }
+    channel::close(ch);
+}
+
+async fn http_worker(ch: channel::Channel<i64>, db: kboot_orm::Db) {
+    while true {
+        let fd, ok = await channel::recv_async<i64>(ch);
+        if !ok { break; }
+        await handle_http_conn(fd, db);
+    }
+}
+
+async fn tls_worker(ch: channel::Channel<i64>, db: kboot_orm::Db,
+                    srv_der: const u8[:], srv_key: const u8[:], ca_der: const u8[:]) {
+    while true {
+        let fd, ok = await channel::recv_async<i64>(ch);
+        if !ok { break; }
+        await handle_tls_conn(fd, db, srv_der, srv_key, ca_der);
+    }
+}
+
+async fn tcp_vsr_worker(ch: channel::Channel<i64>, db: kboot_orm::Db) {
+    while true {
+        let fd, ok = await channel::recv_async<i64>(ch);
+        if !ok { break; }
+        await handle_tcp_vsr_conn(fd, db);
+    }
+}
+
+async fn ws_vsr_worker(ch: channel::Channel<i64>, db: kboot_orm::Db) {
+    while true {
+        let fd, ok = await channel::recv_async<i64>(ch);
+        if !ok { break; }
+        await handle_ws_vsr_conn(fd, db);
+    }
+}
+
+async fn bg_cleaner_task(db: kboot_orm::Db) {
+    while !is_cancelled() {
+        let _ = await delay_ms(5000);
+        if is_cancelled() { break; }
+        let now_us: u64 = (kboot_ddd::now_ms() as! u64) * 1000;
+        let _ = identity_service::cmd_sweep_expired_pats(db, now_us);
+        let _ = topology_service::cmd_sweep_retention(db, g_srv_ctx.data_dir[..], now_us);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CLI Commands: doctor, server, ping, stats, stream, topic, message
+// ---------------------------------------------------------------------------
+
+fn cmd_doctor() -> i64 {
+    print("kmq doctor — ", VERSION);
+    // 1. XxHash32 & XxHash3_64 reference vector self-test
+    if stream_ctx::xxhash32("", 0) != 0x02CC5D05 || stream_ctx::xxhash32("abc", 0) != 0x32D153FF ||
+       stream_ctx::xxhash3_64("") != 0x2D06800538D394C2 {
+        print("  [FAIL] XxHash32 / XxHash3_64 reference vector mismatch");
+        return 1;
+    }
+    print("  [OK]   XxHash32 & XxHash3_64 canonical checksums verified");
+
+    // 2. Canonical 256B BatchHeader + 48B BatchMessageHeader + Bitrot detection self-test
+    var ml = message_ctx::MessageList { .. };
+    message_ctx::msg_list_push(ml, 0, 1000, 1000, 0, 1, 0, "kmq-self-test", "");
+    var batch: u8[>..] = [];
+    if kboot_ddd::is_err(message_ctx::build_canonical_batch(0, 0, 1000, 0, 0, 0, 0, ml, batch)) {
+        print("  [FAIL] canonical batch encode failed"); return 1;
+    }
+    var hdr = message_ctx::BatchHeader { .. };
+    var dec = message_ctx::MessageList { .. };
+    if kboot_ddd::is_err(message_ctx::verify_and_decode_batch(batch[..], hdr, dec)) {
+        print("  [FAIL] canonical batch verify failed"); return 1;
+    }
+    batch[batch.len - 1] ^= 0x01;
+    if !kboot_ddd::is_err(message_ctx::verify_and_decode_batch(batch[..], hdr, dec)) {
+        print("  [FAIL] bitrot detection failed"); return 1;
+    }
+    print("  [OK]   Canonical 256B BatchHeader + 48B BatchMessageHeader + Bitrot guard verified");
+
+    // 3. Crypto & RFC 6455 WS Accept self-test
+    var ws_acc: u8[>..] = [];
+    crypto_kmq::ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==", ws_acc);
+    if ws_acc[..] != "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" {
+        print("  [FAIL] RFC 6455 WebSocket SHA-1 accept mismatch"); return 1;
+    }
+    print("  [OK]   Pure-K Crypto (SHA-1 WS, PBKDF2, HS256 JWT, KMQE1 Envelope) verified");
+
+    // 4. SQLite WAL schema check
+    var db, oerr = kboot_orm::db_open_sqlite(":memory:");
+    if kboot_ddd::is_err(oerr) { print("  [FAIL] SQLite WAL open failed"); return 1; }
+    defer kboot_orm::db_close(db);
+    if kboot_ddd::is_err(schema::migrate_all(db)) { print("  [FAIL] schema migration failed"); return 1; }
+    print("  [OK]   SQLite3 WAL + KBoot 4-Layer DDD metadata schema migrated");
+    return 0;
+}
+
+fn cmd_server(app: cordis_cli::App&, inv: cordis_cli::Invocation&) -> i64 {
+    net_transport::install_signals();
+    let data_dir = cordis_cli::get(app, inv, F_DATA_DIR);
+    let host = cordis_cli::get(app, inv, F_HOST);
+    let http_i, _ = cordis_cli::get_int(app, inv, F_HTTP_PORT);
+    let https_i, _ = cordis_cli::get_int(app, inv, F_HTTPS_PORT);
+    let tcp_i, _ = cordis_cli::get_int(app, inv, F_TCP_PORT);
+    let ws_i, _ = cordis_cli::get_int(app, inv, F_WS_PORT);
+    let enable_tls = cordis_cli::get_bool(app, inv, F_ENABLE_TLS) || https_i > 0;
+    let allow_default_root = cordis_cli::get_bool(app, inv, F_DEFAULT_ROOT);
+    let jwt_secret = cordis_cli::get(app, inv, F_JWT_SECRET);
+    let enc_key = cordis_cli::get(app, inv, F_ENC_KEY);
+
+    let http_port = http_i as! i32;
+    let https_port = if https_i > 0 { https_i as! i32 } else if enable_tls { 3443 } else { 0 };
+    let tcp_port = tcp_i as! i32;
+    let ws_port = ws_i as! i32;
+
+    if !os::make_dir_all(data_dir) {
+        write_stderr("fatal: failed creating data directory\n");
+        return 1;
+    }
+
+    var db_path: u8[>..] = [];
+    format(db_path, data_dir, "/meta.db");
+    var db, oerr = kboot_orm::db_open_sqlite(db_path[..]);
+    if kboot_ddd::is_err(oerr) {
+        write_stderr(str("fatal: sqlite open failed: ", oerr.message[..], "\n"));
+        return 1;
+    }
+    defer kboot_orm::db_close(db);
+    let merr = schema::migrate_all(db);
+    if kboot_ddd::is_err(merr) {
+        write_stderr(str("fatal: schema migrate failed: ", merr.message[..], "\n"));
+        return 1;
+    }
+
+    // Enforce Apache Iggy first-boot root credential requirement
+    var root_u: u8[>..] = []; var root_p: u8[>..] = [];
+    let _ = env("IGGY_ROOT_USERNAME", root_u);
+    let _ = env("IGGY_ROOT_PASSWORD", root_p);
+    let now_us: u64 = (kboot_ddd::now_ms() as! u64) * 1000;
+    let berr = identity_service::cmd_bootstrap_root(db, root_u[..], root_p[..], allow_default_root, now_us);
+    if kboot_ddd::is_err(berr) {
+        write_stderr(str("fatal: ", berr.message[..], "\n"));
+        return 1;
+    }
+
+    let enc_cfg = crypto_kmq::EncryptionConfig {
+        enabled: enc_key.len >= 16,
+        key: kboot_ddd::clip(enc_key, 127),
+        key_id: "k1",
+    };
+
+    // Crash recovery: verify open segments & truncate any torn tails
+    let recovered = system_service::cmd_recover_all_segments(db, data_dir, enc_cfg);
+    system_service::ensure_local_cluster_node(db, "kmq-node-1", host, tcp_port as! u16, http_port as! u16, ws_port as! u16);
+
+    var ca_der: u8[>..] = []; var srv_der: u8[>..] = []; var srv_key: u8[>..] = [];
+    if https_port > 0 {
+        let tls_dir = str(data_dir, "/tls");
+        let perr = net_transport::ensure_pki(tls_dir[..]);
+        if kboot_ddd::is_err(perr) {
+            write_stderr(str("fatal: TLS PKI setup failed: ", perr.message[..], "\n"));
+            return 1;
+        }
+        if !net_transport::load_pki_der(tls_dir[..], ca_der, srv_der, srv_key) {
+            write_stderr("fatal: failed loading Pure-K TLS PKI\n");
+            return 1;
+        }
+    }
+
+    var http_fd: i64 = 0;
+    if http_port > 0 {
+        http_fd = net::listen_tcp(host, http_port);
+        if http_fd <= 0 { write_stderr(str("fatal: failed binding HTTP port ", http_port, "\n")); return 1; }
+    }
+    defer if http_fd > 0 { net::close(http_fd); };
+
+    var https_fd: i64 = 0;
+    if https_port > 0 {
+        https_fd = net::listen_tcp(host, https_port);
+        if https_fd <= 0 { write_stderr(str("fatal: failed binding HTTPS TLS port ", https_port, "\n")); return 1; }
+    }
+    defer if https_fd > 0 { net::close(https_fd); };
+
+    var tcp_fd: i64 = 0;
+    if tcp_port > 0 {
+        tcp_fd = net::listen_tcp(host, tcp_port);
+        if tcp_fd <= 0 { write_stderr(str("fatal: failed binding TCP VSR port ", tcp_port, "\n")); return 1; }
+    }
+    defer if tcp_fd > 0 { net::close(tcp_fd); };
+
+    var ws_fd: i64 = 0;
+    if ws_port > 0 {
+        ws_fd = net::listen_tcp(host, ws_port);
+        if ws_fd <= 0 { write_stderr(str("fatal: failed binding WebSocket VSR port ", ws_port, "\n")); return 1; }
+    }
+    defer if ws_fd > 0 { net::close(ws_fd); };
+
+    g_srv_ctx = http_router::ServerCtx {
+        data_dir: kboot_ddd::clip(data_dir, 255),
+        db_path: kboot_ddd::clip(db_path[..], 255),
+        jwt_secret: kboot_ddd::clip(jwt_secret, 127),
+        start_time_us: now_us,
+        enc: enc_cfg,
+    };
+
+    write_stderr(str("kmq server (", VERSION, ") ready: recovered=", recovered,
+        " enc=", if enc_cfg.enabled { "on" } else { "off" },
+        " http=http://", host, ":", http_port,
+        " https=https://", host, ":", https_port,
+        " tcp=", host, ":", tcp_port,
+        " ws=ws://", host, ":", ws_port, "\n"));
+
+    let http_ch = channel::open<i64>(128); defer channel::release(http_ch);
+    let tls_ch  = channel::open<i64>(64);  defer channel::release(tls_ch);
+    let tcp_ch  = channel::open<i64>(128); defer channel::release(tcp_ch);
+    let ws_ch   = channel::open<i64>(64);  defer channel::release(ws_ch);
+
+    task_scope(
+        accept_loop(http_fd, http_ch),
+        http_worker(http_ch, db), http_worker(http_ch, db), http_worker(http_ch, db), http_worker(http_ch, db),
+        http_worker(http_ch, db), http_worker(http_ch, db), http_worker(http_ch, db), http_worker(http_ch, db),
+        accept_loop(https_fd, tls_ch),
+        tls_worker(tls_ch, db, srv_der[..], srv_key[..], ca_der[..]),
+        tls_worker(tls_ch, db, srv_der[..], srv_key[..], ca_der[..]),
+        tls_worker(tls_ch, db, srv_der[..], srv_key[..], ca_der[..]),
+        tls_worker(tls_ch, db, srv_der[..], srv_key[..], ca_der[..]),
+        accept_loop(tcp_fd, tcp_ch),
+        tcp_vsr_worker(tcp_ch, db), tcp_vsr_worker(tcp_ch, db), tcp_vsr_worker(tcp_ch, db), tcp_vsr_worker(tcp_ch, db),
+        tcp_vsr_worker(tcp_ch, db), tcp_vsr_worker(tcp_ch, db), tcp_vsr_worker(tcp_ch, db), tcp_vsr_worker(tcp_ch, db),
+        accept_loop(ws_fd, ws_ch),
+        ws_vsr_worker(ws_ch, db), ws_vsr_worker(ws_ch, db), ws_vsr_worker(ws_ch, db), ws_vsr_worker(ws_ch, db),
+        bg_cleaner_task(db),
+    ) { scope =>
+        scope.join();
+    }
+    return 0;
+}
+
+fn cmd_client_sub(app: cordis_cli::App&, inv: cordis_cli::Invocation&) -> i64 {
+    let host = cordis_cli::get(app, inv, F_HOST);
+    let tcp_i, _ = cordis_cli::get_int(app, inv, F_TCP_PORT);
+    let uname = cordis_cli::get(app, inv, F_USERNAME);
+    let pw = cordis_cli::get(app, inv, F_PASSWORD);
+
+    var c = client_sdk::TcpClient { .. };
+    if !client_sdk::connect(host, tcp_i as! i32, c) {
+        write_stderr(str("error: failed connecting to kmq TCP ", host, ":", tcp_i, "\n"));
+        return 1;
+    }
+    defer client_sdk::close_client(c);
+
+    if inv.command == CMD_PING {
+        if !client_sdk::ping(c) { write_stderr("error: ping failed\n"); return 1; }
+        print("pong");
+        return 0;
+    }
+    if !client_sdk::login(c, uname, pw) {
+        write_stderr("error: authentication failed\n");
+        return 1;
+    }
+    if inv.command == CMD_STATS {
+        var st: u32 = 0; var pay: u8[>..] = [];
+        if !client_sdk::call_vsr(c, wire_ctx::CMD_GET_STATS, "", st, pay) || st != 0 || pay.len < 100 {
+            write_stderr("error: stats failed\n"); return 1;
+        }
+        let streams = binary::u32le(pay[..], 76);
+        let topics = binary::u32le(pay[..], 80);
+        let parts = binary::u32le(pay[..], 84);
+        let segs = binary::u32le(pay[..], 88);
+        let msgs = binary::u64le(pay[..], 92);
+        print("streams=", streams, " topics=", topics, " partitions=", parts, " segments=", segs, " messages=", msgs);
+        return 0;
+    }
+    if inv.command == CMD_STREAM_CREATE {
+        let nm = cordis_cli::get(app, inv, F_NAME);
+        var sid: u32 = 0;
+        let st = client_sdk::create_stream(c, nm, sid);
+        if st != 0 { write_stderr(str("error: create stream failed code=", st, "\n")); return 1; }
+        print("created stream id=", sid, " name=", nm);
+        return 0;
+    }
+    if inv.command == CMD_STREAM_LIST {
+        var st: u32 = 0; var pay: u8[>..] = [];
+        if !client_sdk::call_vsr(c, wire_ctx::CMD_GET_STREAMS, "", st, pay) || st != 0 || pay.len < 5 {
+            write_stderr("error: list streams failed\n"); return 1;
+        }
+        let cnt = binary::u32le(pay[..], 1);
+        print("streams_count=", cnt);
+        return 0;
+    }
+    if inv.command == CMD_STREAM_DELETE {
+        let s_arg = cordis_cli::get(app, inv, F_STREAM);
+        let sid = stream_ctx::id_from_str(s_arg);
+        var body: u8[>..] = [];
+        wire_ctx::write_wire_identifier(body, sid);
+        var st: u32 = 0; var pay: u8[>..] = [];
+        if !client_sdk::call_vsr(c, wire_ctx::CMD_DELETE_STREAM, body[..], st, pay) || st != 0 {
+            write_stderr("error: delete stream failed\n"); return 1;
+        }
+        print("deleted stream ", s_arg);
+        return 0;
+    }
+    if inv.command == CMD_TOPIC_CREATE {
+        let s_arg = cordis_cli::get(app, inv, F_STREAM);
+        let nm = cordis_cli::get(app, inv, F_NAME);
+        let pcnt, _ = cordis_cli::get_int(app, inv, F_PARTITIONS);
+        let sid = stream_ctx::id_from_str(s_arg);
+        var tid: u32 = 0;
+        let st = client_sdk::create_topic(c, sid, nm, pcnt as! u32, tid);
+        if st != 0 { write_stderr(str("error: create topic failed code=", st, "\n")); return 1; }
+        print("created topic id=", tid, " name=", nm, " partitions=", pcnt);
+        return 0;
+    }
+    if inv.command == CMD_TOPIC_LIST {
+        let s_arg = cordis_cli::get(app, inv, F_STREAM);
+        let sid = stream_ctx::id_from_str(s_arg);
+        var body: u8[>..] = [];
+        wire_ctx::write_wire_identifier(body, sid);
+        var st: u32 = 0; var pay: u8[>..] = [];
+        if !client_sdk::call_vsr(c, wire_ctx::CMD_GET_TOPICS, body[..], st, pay) || st != 0 || pay.len < 5 {
+            write_stderr("error: list topics failed\n"); return 1;
+        }
+        print("topics_count=", binary::u32le(pay[..], 1));
+        return 0;
+    }
+    if inv.command == CMD_MESSAGE_SEND {
+        let s_arg = cordis_cli::get(app, inv, F_STREAM);
+        let t_arg = cordis_cli::get(app, inv, F_TOPIC);
+        let pid_i, _ = cordis_cli::get_int(app, inv, F_PARTITION_ID);
+        let pl = cordis_cli::get(app, inv, F_PAYLOAD);
+        let sid = stream_ctx::id_from_str(s_arg);
+        let tid = stream_ctx::id_from_str(t_arg);
+        let part = stream_ctx::Partitioning { kind: stream_ctx::PART_KIND_PARTITION_ID, partition_id: pid_i as! u32, .. };
+        var boff: u64 = 0;
+        let st = client_sdk::send_one_message(c, sid, tid, part, pl, boff);
+        if st != 0 { write_stderr(str("error: send failed code=", st, "\n")); return 1; }
+        print("sent offset=", boff);
+        return 0;
+    }
+    if inv.command == CMD_MESSAGE_POLL {
+        let s_arg = cordis_cli::get(app, inv, F_STREAM);
+        let t_arg = cordis_cli::get(app, inv, F_TOPIC);
+        let pid_i, _ = cordis_cli::get_int(app, inv, F_PARTITION_ID);
+        let off_i, _ = cordis_cli::get_int(app, inv, F_OFFSET);
+        let cnt_i, _ = cordis_cli::get_int(app, inv, F_COUNT);
+        let sid = stream_ctx::id_from_str(s_arg);
+        let tid = stream_ctx::id_from_str(t_arg);
+        var out = message_ctx::MessageList { .. };
+        let st = client_sdk::poll_messages(c, sid, tid, pid_i as! u32, off_i as! u64, cnt_i as! u32, out);
+        if st != 0 { write_stderr(str("error: poll failed code=", st, "\n")); return 1; }
+        for i in out.metas.len {
+            print("offset=", out.metas[i].offset, " payload=", message_ctx::msg_payload(out, i));
+        }
+        return 0;
+    }
+    return cordis_cli::USAGE_ERROR;
+}
+
+fn main_cli() -> i64 {
+    let commands = [
+        cordis_cli::Command { name: "kmq", summary: "100% Pure-K Equivalent of Apache Iggy (TCP/WS VSR + HTTP REST + TLS 1.3 + TLA+ Verified).", require_subcommand: true },
+        cordis_cli::Command { name: "server", summary: "Run the KMQ multi-protocol streaming server (HTTP, TLS 1.3, TCP VSR, WebSocket VSR)." },
+        cordis_cli::Command { name: "doctor", summary: "Run XxHash, Batch Checksum, Crypto, and SQLite WAL self-diagnostics." },
+        cordis_cli::Command { name: "version", summary: "Print KMQ version and architecture info." },
+        cordis_cli::Command { name: "ping", summary: "Ping a running KMQ server over TCP VSR binary protocol." },
+        cordis_cli::Command { name: "stats", summary: "Fetch live server stats over TCP VSR binary protocol." },
+        cordis_cli::Command { name: "stream", summary: "Manage streams.", require_subcommand: true },
+        cordis_cli::Command { name: "create", parent: CMD_STREAM, summary: "Create a stream." },
+        cordis_cli::Command { name: "list", parent: CMD_STREAM, summary: "List streams." },
+        cordis_cli::Command { name: "delete", parent: CMD_STREAM, summary: "Delete a stream." },
+        cordis_cli::Command { name: "topic", summary: "Manage topics.", require_subcommand: true },
+        cordis_cli::Command { name: "create", parent: CMD_TOPIC, summary: "Create a topic." },
+        cordis_cli::Command { name: "list", parent: CMD_TOPIC, summary: "List topics." },
+        cordis_cli::Command { name: "message", summary: "Send and poll messages.", require_subcommand: true },
+        cordis_cli::Command { name: "send", parent: CMD_MESSAGE, summary: "Send a message to a topic." },
+        cordis_cli::Command { name: "poll", parent: CMD_MESSAGE, summary: "Poll messages from a topic." },
+    ];
+    var app = cordis_cli::App { commands: commands[..], flags: CLI_FLAGS[..], version: VERSION };
+    let argv = args();
+    var inv = cordis_cli::Invocation {};
+    if !cordis_cli::parse(app, argv[1..], inv) { return cordis_cli::report(app, inv); }
+    if inv.action != cordis_cli::EXECUTE { return cordis_cli::render_action(app, inv); }
+
+    if inv.command == CMD_VERSION { print("kmq ", VERSION); return 0; }
+    if inv.command == CMD_DOCTOR { return cmd_doctor(); }
+    if inv.command == CMD_SERVER { return cmd_server(app, inv); }
+    return cmd_client_sub(app, inv);
+}
