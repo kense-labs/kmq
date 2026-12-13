@@ -1,0 +1,13 @@
+# model-check-design freeze: spec=IdempotentProducerDedup.tla config=IdempotentProducerDedup.cfg at 2026-12-13T10:50Z
+# Do not edit. Weakening any line needs the user's approval and a fresh judge (references/judge.md).
+inv 5400592558935cd73042b968d4e1a9aa698c8af9f77e1dcfdc6bd0ab86258dc0 ZombieEpochAlwaysRejected
+inv 4adc23c484b471a6c2e1e48c36b0761bf65506051a349c33249503716e6f7173 DuplicateSequenceNeverReappended
+inv e8dfdf576aea02dab77935fac1ec1da200456747a40d192a9c87e9306797eaf7 CommittedSeqMatchesLogLen
+const MaxEpoch 2
+const MaxSeq 2
+action AcceptNextSeq
+action BumpEpoch
+action Done
+action RetryDuplicateSeq
+action ZombieAttempt
+deadlock on

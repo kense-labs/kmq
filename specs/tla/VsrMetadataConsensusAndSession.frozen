@@ -1,0 +1,16 @@
+# model-check-design freeze: spec=VsrMetadataConsensusAndSession.tla config=VsrMetadataConsensusAndSession.cfg at 2026-12-13T10:50Z
+# Do not edit. Weakening any line needs the user's approval and a fresh judge (references/judge.md).
+inv feb3430575fee823aecddf6a1c2dc9534654c7dd0437ebe09cf951fdfd9c447e CommitNeverExceedsOp
+inv cda539380b2e66878da6099480009ac08461efc3b3a09f0f2dd5e8d0fd108588 ViewMonotonic
+inv 6146374797fd9f94056f4ee5e9c1b92ee49eb1e8845f97ab4c469086a10ed07f EvictedSessionNeverMutates
+inv 3294a8f7750a5c9a8203bef679f7482b8449542152e6cc5fef51542754c371bb ClientRequestMonotonic
+const Clients {"c1", "c2"}
+const MaxOp 3
+const MaxView 2
+const MaxReq 2
+action AdvanceView
+action Done
+action EvictClient
+action PrepareAndCommit
+action RejectEvictedRequest
+deadlock on

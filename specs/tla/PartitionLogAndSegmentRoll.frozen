@@ -1,0 +1,13 @@
+# model-check-design freeze: spec=PartitionLogAndSegmentRoll.tla config=PartitionLogAndSegmentRoll.cfg at 2026-12-13T10:50Z
+# Do not edit. Weakening any line needs the user's approval and a fresh judge (references/judge.md).
+inv 5b5339763be5358107f238929386158320c8a9d70c7bd1881ae0d4e3ad7abd8e ContiguousOffsetsNoGaps
+inv 6a95fc40df3427eb8baa757d4a4b3284bee55d8014ff0392a706e00631098ce1 ActiveSegmentNeverDeleted
+inv 367110e22f081155c00d7a7215a9b31e1a5484836394c8ff3cfd38024f4bd767 SegmentRollPreservesContiguity
+inv f8a211162346bad40f5a0d458f5a9c6aa8108736837214ad181a12dceceef4c7 OnlySealedSegmentsDeleted
+const Writers {w1, w2}
+const MaxSegSize 1
+const MaxAppends 2
+action AppendTx
+action DeleteSealedSegment
+action Done
+deadlock on

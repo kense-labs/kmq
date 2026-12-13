@@ -1,0 +1,16 @@
+# model-check-design freeze: spec=ConsumerGroupRebalanceFencing.tla config=ConsumerGroupRebalanceFencing.cfg at 2026-12-13T10:50Z
+# Do not edit. Weakening any line needs the user's approval and a fresh judge (references/judge.md).
+inv 288293e42a0685d78ba260918f59a1f517b28eafdd59f7ab245c401aae98de5c DisjointPartitionOwnership
+inv 5896ec2287781fbb61f7c52740c36bce87397e2317deec162b0b81dddcb2f1ff AllPartitionsAssignedWhenNonEmpty
+inv b41f5f098119a801faefeb03ace963febef629dd79d32f2848838d76f6e14dc2 MonotonicGroupGeneration
+inv 23c7d6e9011494c52f2fdd980745472e415e8cbbc65112b80534f622685277b0 StaleGenerationFenced
+const Members {m1, m2}
+const Partitions {p0, p1}
+const MaxGen 3
+action Done
+action MemberJoinRebalance
+action MemberLeaveRebalance
+action MemberPollOrCommit
+action MemberSync
+action StaleMemberAttempt
+deadlock on

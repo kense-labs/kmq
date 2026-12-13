@@ -1,0 +1,12 @@
+# model-check-design freeze: spec=ConsumerOffsetMonotonicityAndCommit.tla config=ConsumerOffsetMonotonicityAndCommit.cfg at 2026-12-13T10:50Z
+# Do not edit. Weakening any line needs the user's approval and a fresh judge (references/judge.md).
+inv b134936df47c2bb76f440ae1ba1e025ff9b987a1a16cf5711059e25ed0c0b0b8 StoredOffsetWithinBounds
+inv 6f625127f2b54320aa657440c727963539f771cf66bb1100925d28e3a75c6aa3 AutoCommitMatchesDeliveredOffset
+inv d68ff5fadd12b7252f481c50eb05b76cab5f5cee4b75ea92892646aaa65dd7b4 DeleteOffsetClearsStoredState
+const MaxMessages 2
+action AppendMessage
+action DeleteOffset
+action Done
+action PollNextAutoCommit
+action StoreOffsetExplicit
+deadlock on

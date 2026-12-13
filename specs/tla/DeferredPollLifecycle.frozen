@@ -1,0 +1,18 @@
+# model-check-design freeze: spec=DeferredPollLifecycle.tla config=DeferredPollLifecycle.cfg at 2026-12-13T10:50Z
+# Do not edit. Weakening any line needs the user's approval and a fresh judge (references/judge.md).
+inv 9bbb7240624106fc863ce9a4ec6b5875200c3d2649b94f2b67f6cff96f5fc2c9 BoundedDeferredCapacity
+inv 2ae068917be3a053148a445d4df3ad418240e021f6655102cc031406410fb9b0 CancelledNeverCommits
+inv b11243acfaeafca0081e5e201211060f3e84874fcb9f87a6ba2a4138866af407 WakeDeliversAppendedBatch
+inv f03eba300cca1416a9d23003fe856a024bde4e0db040d5be2333b24cc1cef1fe TerminalStateReleasesSlot
+const Slots {"s1", "s2"}
+const MaxActive 2
+const MaxBatches 2
+size TerminalStates 3
+action AppendBatch
+action CancelDeferred
+action Done
+action FinishCancelled
+action RegisterDeferred
+action TimeoutSlot
+action WakeDeliver
+deadlock on

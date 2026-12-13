@@ -1,0 +1,15 @@
+# model-check-design freeze: spec=SegmentBitrotAndCrashRecovery.tla config=SegmentBitrotAndCrashRecovery.cfg at 2026-12-13T10:50Z
+# Do not edit. Weakening any line needs the user's approval and a fresh judge (references/judge.md).
+inv 763da3b06ac11fd3a691c6077433a66360920e17cf27edf28fc78593f98ef281 NoPlaintextWhenEncryptionEnabled
+inv 2f795fb38975e29c26999839a3c4cba8fefd0e71370904dfce16559fc447f78b BitrotNeverReturnedToConsumer
+inv 49aa89bfdd9648304eba7ab57c77b6300bf571445bff1eec6792a231b09bbeaa TornTailTruncatedCleanly
+inv 09299b610967dedbac776b10ff8d603cde0c74290e2d42e044cf11e7a938e92c CommittedPrefixAlwaysReadable
+const MaxBatches 3
+size GoodFrames 2
+action AppendCommittedBatch
+action AppendTornTailAndCrash
+action Done
+action InjectBitrot
+action ReadSegment
+action RecoverTail
+deadlock on

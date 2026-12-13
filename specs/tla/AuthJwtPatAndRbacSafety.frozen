@@ -1,0 +1,19 @@
+# model-check-design freeze: spec=AuthJwtPatAndRbacSafety.tla config=AuthJwtPatAndRbacSafety.cfg at 2026-12-13T10:50Z
+# Do not edit. Weakening any line needs the user's approval and a fresh judge (references/judge.md).
+inv 196595445afdac0e3dd56b27b2e10bf38dcc31c15cdca008edbce5d05af641e5 RootBootstrapRequiresCredentials
+inv f50e9ed260c0c8427b61dab943db6b4a8c9e8e1389ea227b1cf86030d773f623 RevokedOrExpiredJwtNeverAuthenticates
+inv 040af1bcc3287b7c46602dafcf72d9a5d96fcfc13e9477d9c25208a656444b80 ExpiredOrDeletedPatNeverAuthenticates
+inv 27f8899f908cf476eedbd4b972a0c6b0810f5befcfbbb4cc276ad909e222bd8f InactiveUserNeverAuthenticates
+const Users {"u1"}
+const MaxTime 2
+action AttemptJwtAuth
+action AttemptPatAuth
+action BootstrapRoot
+action CreatePat
+action DeactivateUser
+action DeletePat
+action Done
+action IssueJwt
+action RevokeJwt
+action Tick
+deadlock on
