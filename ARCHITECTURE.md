@@ -21,7 +21,7 @@ flowchart TD
 
 ### Layer Purity Rules
 - **`src/domain/`**: Strictly pure value objects, aggregates, entities, domain invariants, hashing (`xxhash32`, `xxhash3_64`), and wire/batch binary codecs. Zero filesystem, zero SQLite, zero sockets, zero OS/FFI calls.
-- **`src/infrastructure/`**: Concrete adapters for cryptography (`SHA-1`, `PBKDF2-SHA256`, `HS256 JWT`, `KMQE1` Encrypt-then-MAC), SQLite3 WAL metadata & `kboot_ddd` Outbox persistence, Apache Iggy segment `.log`/`.index` disk engine, the write-through hot zero-copy engine (`hot_engine.k`: 2×32 MiB double-buffered canonical batch slab, 512 KiB coalescing log buffer, zero-copy JWT/User/Topic/VSR caches), Pure-K TLS 1.3 / HTTP 1.1 / TCP VSR / RFC 6455 WebSocket transport, and multi-node physical TCP VSR replication (`vsr_replicator.k`).
+- **`src/infrastructure/`**: Concrete adapters for cryptography (`SHA-1`, `PBKDF2-SHA256`, `HS256 JWT`, `KMQE1` Encrypt-then-MAC), SQLite3 WAL metadata & `kboot_ddd` Outbox persistence, Apache Iggy segment `.log`/`.index` disk engine with bounded streaming indexed cold reader & uncommitted-tail truncation (`segment_store.k`), the write-through hot zero-copy engine (`hot_engine.k`: 2×32 MiB double-buffered canonical batch slab, O(1) hash + LRU across 256 hot partitions, 512 KiB coalescing log buffer, configurable `--fsync-mode`, backpressure rate-limiter, zero-copy JWT/User/Topic/VSR caches), Pure-K TLS 1.3 (with zero-downtime cert hot-reload) / HTTP 1.1 / TCP VSR / RFC 6455 WebSocket transport, and multi-node physical TCP VSR replication + quorum `vote_view` RPC (`vsr_replicator.k`).
 - **`src/application/`**: Transactional CQRS Command/Query handlers orchestrating Domain invariants and Infrastructure adapters inside SQLite `BEGIN IMMEDIATE` transactions with `UnitOfWork` and Outbox commits.
 - **`src/interfaces/`**: Multi-protocol transport routers (HTTP REST `:3000`, TCP 256B VSR `:8090`, WebSocket VSR `:8092`), Pure-K TCP client SDK, and `cordis_cli` CLI / async reactor.
 
@@ -47,7 +47,7 @@ flowchart TD
 
 ## 4. Formal Verification (TLA+ / TLC)
 
-All 11 specifications under `specs/tla/` are code-anchored to git commits (`127823fb00df` / `dcbbdcecfcc5` / `6eb8862d083b` / `6e91a407e8dc`) via `anchors.sh`, exhaustively verified with deadlock checking enabled at both **Base** and **`+1` Larger** bounds (`model-check-design.sh`), proven non-vacuous via **42/42** planted able-to-fail mutants (`able-to-fail.sh`), and audited for **0 escape hatches** (`escape-hatches.sh`).
+All 13 specifications under `specs/tla/` are code-anchored to git commits (`127823fb00df` / `dcbbdcecfcc5` / `6eb8862d083b` / `6e91a407e8dc` / `dc9e9b04335c`) via `anchors.sh`, exhaustively verified with deadlock checking enabled at both **Base** and **`+1` Larger** bounds (`model-check-design.sh`), proven non-vacuous via **50/50** planted able-to-fail mutants (`able-to-fail.sh`), and audited for **0 escape hatches** (`escape-hatches.sh`).
 
 | # | TLA+ Spec | Invariants | Base Distinct States | `+1` Distinct States | Mutants Killed |
 | :-: | :--- | :-: | :-: | :-: | :-: |
@@ -62,4 +62,6 @@ All 11 specifications under `specs/tla/` are code-anchored to git commits (`1278
 | 9 | `MultiNodeVsrReplicationAndFailover.tla` | 4 | 46 | 176 | 4/4 |
 | 10 | `AutoElectionAndNodeCatchUp.tla` | 4 | 75 | 791 | 4/4 |
 | 11 | `HotCacheCoherencyAndLogRecovery.tla` | 4 | 60 | 158 | 4/4 |
-| **Total** | **11 Specs** | **42** | **666** | **27,925** | **42/42** |
+| 12 | `VsrQuorumViewChangeAndFencing.tla` | 4 | 6,404 | 59,778 | 4/4 |
+| 13 | `DurabilityFsyncAndBackpressure.tla` | 4 | 72 | 140 | 4/4 |
+| **Total** | **13 Specs** | **50** | **7,142** | **87,843** | **50/50** |

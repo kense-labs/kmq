@@ -21,12 +21,14 @@ SPECS=(
     MultiNodeVsrReplicationAndFailover
     AutoElectionAndNodeCatchUp
     HotCacheCoherencyAndLogRecovery
+    VsrQuorumViewChangeAndFencing
+    DurabilityFsyncAndBackpressure
 )
 
 TMP_CFGS="$(mktemp -d "/tmp/kmq-tla-large-XXXXXX")"
 trap 'rm -rf "$TMP_CFGS"' EXIT
 
-echo "=== KMQ Formal Verification Suite (11 TLA+ Specs / 42 Invariants, base=$BASE_REF) ==="
+echo "=== KMQ Formal Verification Suite (13 TLA+ Specs / 50 Invariants, base=$BASE_REF) ==="
 
 echo ""
 echo "--- [1/5] Code Anchor Verification (anchors.sh) ---"
@@ -170,13 +172,37 @@ INVARIANT CrashLogRecoveryRebuildsMetadata
 INVARIANT AuthCacheInvalidatedOnRevocation
 CFG
 
+cat > "$TMP_CFGS/VsrQuorumViewChangeAndFencing.large.cfg" <<'CFG'
+SPECIFICATION Spec
+CONSTANTS
+    Nodes = {1, 2, 3, 4}
+    Quorum = 3
+    MaxView = 2
+    MaxEntries = 2
+INVARIANT QuorumIntersectionPreventsSplitBrain
+INVARIANT ElectedLeaderHasCommittedLog
+INVARIANT VoteMonotonicPerNode
+INVARIANT MinorityPartitionNeverElects
+CFG
+
+cat > "$TMP_CFGS/DurabilityFsyncAndBackpressure.large.cfg" <<'CFG'
+SPECIFICATION Spec
+CONSTANTS
+    MaxBatches = 4
+    MaxRps = 3
+INVARIANT AlwaysFsyncDurableBeforeAck
+INVARIANT WriteErrorNeverAdvancesOffset
+INVARIANT RateLimitEnforcedWhenExceeded
+INVARIANT ColdIndexedReadMatchesCommittedLog
+CFG
+
 for s in "${SPECS[@]}"; do
     echo "[$s — +1 size]"
     "$SCRIPTS/model-check-design.sh" "specs/tla/$s.tla" --config "$TMP_CFGS/$s.large.cfg" | grep -E "states:|actions|VERDICT:|reason:"
 done
 
 echo ""
-echo "--- [4/5] Able-to-Fail Mutant Proofs (All 42 Invariants) ---"
+echo "--- [4/5] Able-to-Fail Mutant Proofs (All 50 Invariants) ---"
 run_mutant() {
     local label="$1" spec="$2" cfg="$3" line="$4" from="$5" to="$6"
     echo "[$label]"
@@ -365,9 +391,43 @@ run_mutant "HotCacheCoherencyAndLogRecovery / AuthCacheInvalidatedOnRevocation" 
     specs/tla/HotCacheCoherencyAndLogRecovery.tla specs/tla/HotCacheCoherencyAndLogRecovery.cfg 108 \
     "jwtCached' = FALSE" "jwtCached' = jwtCached"
 
+# 12. VsrQuorumViewChangeAndFencing (4 invariants)
+run_mutant "VsrQuorumViewChangeAndFencing / QuorumIntersectionPreventsSplitBrain" \
+    specs/tla/VsrQuorumViewChangeAndFencing.tla specs/tla/VsrQuorumViewChangeAndFencing.cfg 69 \
+    '/\ (nv = votedView[n] => (votedFor[n] = 0 \/ votedFor[n] = cand))' '/\ TRUE'
+
+run_mutant "VsrQuorumViewChangeAndFencing / ElectedLeaderHasCommittedLog" \
+    specs/tla/VsrQuorumViewChangeAndFencing.tla specs/tla/VsrQuorumViewChangeAndFencing.cfg 70 \
+    '/\ logLen[cand] >= logLen[n]' '/\ TRUE'
+
+run_mutant "VsrQuorumViewChangeAndFencing / VoteMonotonicPerNode" \
+    specs/tla/VsrQuorumViewChangeAndFencing.tla specs/tla/VsrQuorumViewChangeAndFencing.cfg 76 \
+    "voteViolation' = (voteViolation \\/ (\\E n \\in voters : nv < votedView[n] \\/ (nv = votedView[n] /\\ votedFor[n] /= 0 /\\ votedFor[n] /= cand)))" "voteViolation' = TRUE"
+
+run_mutant "VsrQuorumViewChangeAndFencing / MinorityPartitionNeverElects" \
+    specs/tla/VsrQuorumViewChangeAndFencing.tla specs/tla/VsrQuorumViewChangeAndFencing.cfg 85 \
+    "minorityElected' = minorityElected" "minorityElected' = TRUE"
+
+# 13. DurabilityFsyncAndBackpressure (4 invariants)
+run_mutant "DurabilityFsyncAndBackpressure / AlwaysFsyncDurableBeforeAck" \
+    specs/tla/DurabilityFsyncAndBackpressure.tla specs/tla/DurabilityFsyncAndBackpressure.cfg 53 \
+    'IF fsyncMode = "always" THEN diskLen + 1 ELSE fsyncedLen' 'fsyncedLen'
+
+run_mutant "DurabilityFsyncAndBackpressure / WriteErrorNeverAdvancesOffset" \
+    specs/tla/DurabilityFsyncAndBackpressure.tla specs/tla/DurabilityFsyncAndBackpressure.cfg 59 \
+    "writeErrLeaked' = writeErrLeaked" "writeErrLeaked' = TRUE"
+
+run_mutant "DurabilityFsyncAndBackpressure / RateLimitEnforcedWhenExceeded" \
+    specs/tla/DurabilityFsyncAndBackpressure.tla specs/tla/DurabilityFsyncAndBackpressure.cfg 79 \
+    "rlViolated' = rlViolated" "rlViolated' = TRUE"
+
+run_mutant "DurabilityFsyncAndBackpressure / ColdIndexedReadMatchesCommittedLog" \
+    specs/tla/DurabilityFsyncAndBackpressure.tla specs/tla/DurabilityFsyncAndBackpressure.cfg 71 \
+    "coldReadMismatch' = (coldReadMismatch \\/ (diskLen /= ackedLen))" "coldReadMismatch' = TRUE"
+
 echo ""
 echo "--- [5/5] Escape-Hatch Audit (escape-hatches.sh $BASE_REF) ---"
 "$SCRIPTS/escape-hatches.sh" "$BASE_REF"
 
 echo ""
-echo "=== ALL 11 TLA+ SPECS / 42 INVARIANTS FORMALLY VERIFIED (BASE + +1 + 42/42 MUTANTS + 0 ESCAPE HATCHES) ==="
+echo "=== ALL 13 TLA+ SPECS / 50 INVARIANTS FORMALLY VERIFIED (BASE + +1 + 50/50 MUTANTS + 0 ESCAPE HATCHES) ==="

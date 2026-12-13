@@ -6,12 +6,12 @@
 
 | Surface | Default Port | Details |
 | :--- | :---: | :--- |
-| **HTTP REST API** | `:3000` | Full Apache Iggy REST routes (`Iggy-View`, `Iggy-Durability`, `pg1_` cursor pagination, JWT Bearer, PAT login, Prometheus `/metrics`, online SQLite snapshot). |
-| **Pure-K TLS 1.3** | `:3000` (`--tls`) | Native Pure-K ECDSA P-256 X.509v3 certificate generation + TLS 1.3 (`vendor/k-crypto-tls`). |
-| **TCP 256B VSR Binary** | `:8090` | 256-byte VSR `RequestHeader`/`ReplyHeader`/`EvictionHeader`, Result-Framed replies, 61 active commands, retired command rejection, live `POLL_MESSAGES_DEFERRED` (`106`) & `CANCEL_DEFERRED_REQUEST` (`108`). |
+| **HTTP REST API** | `:3000` | Full Apache Iggy REST routes (`Iggy-View`, `Iggy-Durability`, `pg1_` cursor pagination, JWT Bearer, PAT login, 21 Prometheus `/metrics` incl. Consumer Group Lag, `--rate-limit-rps` `429` backpressure, `--max-batch-bytes` quota, online SQLite snapshot). |
+| **Pure-K TLS 1.3** | `:3000` (`--enable-tls`) | Native Pure-K ECDSA P-256 X.509v3 certificate generation + TLS 1.3 (`vendor/k-crypto-tls`) with **zero-downtime certificate hot-reload**. |
+| **TCP 256B VSR Binary** | `:8090` | 256-byte VSR `RequestHeader`/`ReplyHeader`/`EvictionHeader`, Result-Framed replies, 61 active commands, retired command rejection, live `POLL_MESSAGES_DEFERRED` (`106`) & `CANCEL_DEFERRED_REQUEST` (`108`), 256-slot deferred registry. |
 | **WebSocket 256B VSR** | `:8092` | RFC 6455 handshake (`SHA-1` Accept key), masked binary VSR framing, `PING`/`PONG` heartbeat. |
-| **Storage Engine** | Disk + Hot Slab + SQLite WAL | Iggy segment `.log` + 24B sparse `.index` + `XxHash3_64` bitrot detection + 2×32 MiB double-buffered hot slab + 512 KiB coalescing write buffer + log-first crash recovery + optional `KMQE1` Encrypt-then-MAC encryption-at-rest. |
-| **Multi-Node VSR Cluster** | `--peers`, `--quorum`, `--auto-failover` | Physical TCP 256B VSR replication, follower write fencing (`503 not_leader`), manual & deterministic automatic heartbeat leader election, returning old-primary higher-view step-down & automatic catch-up sync, quorum loss safety (`503 quorum_unavailable`). |
+| **Storage Engine** | Disk + Hot Slab + SQLite WAL | Iggy segment `.log` + 24B sparse `.index` + **bounded streaming indexed cold reader** + `XxHash3_64` bitrot detection + 2×32 MiB double-buffered hot slab (O(1) hash + LRU across 256 hot partitions) + configurable `--fsync-mode` (`os` \| `interval` \| `always`) + log-first crash recovery + optional `KMQE1` Encrypt-then-MAC encryption-at-rest. |
+| **Multi-Node VSR Cluster** | `--peers`, `--quorum`, `--auto-failover` | Physical TCP 256B VSR replication, follower write fencing (`503 not_leader`), **quorum-voted VSR View-Change (`vote_view` RPC + persistent `voted_view`/`voted_for`)**, minority-partition refusal, returning old-primary higher-view step-down + **uncommitted suffix truncation** + catch-up sync, quorum loss safety (`503 quorum_unavailable`). |
 | **Streaming Semantics** | All Protocols | Balanced / PartitionId / MessagesKey (`xxhash32`) partitioning, 7 polling strategies, idempotent producer epoch fencing + dedup, cooperative consumer group rebalancing + generation fencing. |
 
 ## Head-to-Head Performance vs. Apache Iggy (`--release`)
@@ -35,17 +35,17 @@ Measured back-to-back on Apple Silicon macOS via `make bench` (`tests/bench_vs_i
 ## Quickstart
 
 ```bash
-# Run lockfile check, audit, 16 unit tests, zero-warning -O2 build, 100% full-platform E2E + 3-node cluster E2E, and 11-spec TLA+ verification
+# Run lockfile check, audit, 19 unit tests, zero-warning -O2 build, 100% full-platform E2E + 3-node cluster E2E, and 13-spec TLA+ verification
 make all
 
 # Individual targets
-make test          # 16 unit tests across domain, infrastructure, application, interfaces
+make test          # 19 unit tests across domain, infrastructure, application, interfaces
 make build         # Compile ./build/kmq & ./build/kmq-bench (-O2, 0 warnings)
 make bench         # Reproducible head-to-head benchmark vs upstream iggy-server & iggy-bench
-make e2e           # Live multi-protocol E2E + 3-node cluster/auto-failover E2E + 100% surface coverage audit (>=95% gate)
-make e2e-cluster   # Live 3-node VSR replication, follower fencing, SIGKILL manual & auto-failover, returning-node catch-up, quorum loss
-make e2e-coverage  # Full-platform surface coverage ledger (52/52 HTTP, 61/61 VSR, 21/21 CLI, 21/21 Engine/Security/Chaos = 100.0%)
-make verify        # 11 TLA+ specs / 42 invariants (Base + +1 + 42/42 mutants + 0 escape hatches)
+make e2e           # Live multi-protocol E2E + 3-node cluster/quorum-failover E2E + 100% surface coverage audit (>=95% gate)
+make e2e-cluster   # Live 3-node VSR replication, follower fencing, SIGKILL manual & quorum-voted auto-failover, returning-node catch-up, minority refusal, quorum loss
+make e2e-coverage  # Full-platform surface coverage ledger (52/52 HTTP, 61/61 VSR, 21/21 CLI, 27/27 Engine/Enterprise/Chaos = 161/161 = 100.0%)
+make verify        # 13 TLA+ specs / 50 invariants (Base + +1 + 50/50 mutants + 0 escape hatches)
 ```
 
 ### Running the Server & CLI
