@@ -24,6 +24,7 @@ import src.infrastructure.crypto_kmq;
 import src.infrastructure.schema;
 import src.infrastructure.segment_store;
 import src.infrastructure.net_transport;
+import src.infrastructure.vsr_replicator;
 import src.application.identity_service;
 import src.application.topology_service;
 import src.application.messaging_service;
@@ -90,8 +91,10 @@ let F_ROLE: i64           = 21;
 let F_PEERS: i64          = 22;
 let F_QUORUM: i64         = 23;
 let F_NEW_PASSWORD: i64   = 24;
+let F_AUTO_FAILOVER: i64  = 25;
+let F_HEARTBEAT_MS: i64   = 26;
 
-let CLI_FLAGS: const cordis_cli::Flag[25] = [
+let CLI_FLAGS: const cordis_cli::Flag[27] = [
     cordis_cli::Flag { name: "data-dir", short: 'd', kind: cordis_cli::TEXT, value_name: "DIR", default_value: "./local_data", has_default: true, inherit: true, summary: "Data root directory (streams/, meta.db, tls/)" },
     cordis_cli::Flag { name: "host", kind: cordis_cli::TEXT, value_name: "ADDR", default_value: "127.0.0.1", has_default: true, inherit: true, summary: "Bind or target host address" },
     cordis_cli::Flag { command: CMD_SERVER, name: "http-port", kind: cordis_cli::INTEGER, value_name: "PORT", default_value: "3000", has_default: true, summary: "HTTP REST API listen port (0 to disable)" },
@@ -117,6 +120,8 @@ let CLI_FLAGS: const cordis_cli::Flag[25] = [
     cordis_cli::Flag { command: CMD_SERVER, name: "peers", kind: cordis_cli::TEXT, value_name: "LIST", default_value: "", has_default: true, summary: "Peer TCP endpoints: id=host:port,..." },
     cordis_cli::Flag { command: CMD_SERVER, name: "quorum", kind: cordis_cli::INTEGER, value_name: "N", default_value: "1", has_default: true, summary: "Required write quorum including primary" },
     cordis_cli::Flag { command: CMD_USER_CREATE, name: "new-password", kind: cordis_cli::TEXT, value_name: "PASS", default_value: "secret123", has_default: true, summary: "Password for newly created user" },
+    cordis_cli::Flag { command: CMD_SERVER, name: "auto-failover", summary: "Enable automatic heartbeat leader election & returning-node catch-up" },
+    cordis_cli::Flag { command: CMD_SERVER, name: "heartbeat-ms", kind: cordis_cli::INTEGER, value_name: "MS", default_value: "250", has_default: true, summary: "Cluster heartbeat & catch-up interval in milliseconds" },
 ];
 
 // Global immutable server context & deferred poll slot state (keeps async coroutine frames tiny!)
@@ -421,6 +426,99 @@ async fn bg_cleaner_task(db: kboot_orm::Db) {
     }
 }
 
+// Synchronous one-tick cluster heartbeat probe, step-down, catch-up sync, and deterministic auto-election.
+// Anchored in AutoElectionAndNodeCatchUp.tla (`AtMostOneLeaderPerView`, `OldLeaderStepsDownOnHigherView`, `CatchUpPreservesLogPrefix`).
+fn cluster_tick_step(db: const kboot_orm::Db&, auto_failover: bool,
+                     missed_ticks: u32&, needs_catchup: bool&, tick_no: u32&) {
+    if g_srv_ctx.cluster.peer_count <= 0 { return; }
+    tick_no += 1;
+    let now_us: u64 = (kboot_ddd::now_ms() as! u64) * 1000;
+    var local_vsr = cluster_ctx::VsrMetadataState { .. };
+    system_service::qry_local_vsr_state(db, local_vsr);
+    let local_id = g_srv_ctx.cluster.node_id;
+    let initial_role = http_router::local_node_role(db, g_srv_ctx.cluster);
+
+    // An established Primary only probes peers on startup ticks (1..3) to detect if it restarted behind a higher-view Primary.
+    // Avoiding steady-state leader->follower heartbeat probes eliminates mutual blocking with incoming replication frames.
+    if initial_role == cluster_ctx::NODE_ROLE_LEADER && tick_no > 3 {
+        return;
+    }
+
+    var live_nodes: u32 = 1; // self
+    var lowest_live_id: u32 = local_id;
+    var highest_view: u32 = local_vsr.view;
+    var highest_leader_id: u32 = 0;
+    var leader_peer_idx: i64 = -1;
+    var leader_alive = false;
+
+    for i in g_srv_ctx.cluster.peer_count {
+        var pv: u32 = 0; var pl: u32 = 0;
+        if vsr_replicator::probe_peer_status(g_srv_ctx.cluster.peers[i], g_srv_ctx.root_user[..], g_srv_ctx.root_pass[..], pv, pl) {
+            live_nodes += 1;
+            let pid = g_srv_ctx.cluster.peers[i].node_id;
+            if pid > 0 && pid < lowest_live_id { lowest_live_id = pid; }
+            if pv > highest_view || (pv == highest_view && pl > 0 && highest_leader_id == 0) {
+                highest_view = pv;
+                highest_leader_id = pl;
+            }
+            if pl == pid && pv >= local_vsr.view {
+                leader_alive = true;
+                leader_peer_idx = i;
+                highest_leader_id = pl;
+                if pv > highest_view { highest_view = pv; }
+            }
+        }
+    }
+
+    // 1. Step down / advance view if a higher-view active leader is observed (returning old leader!)
+    if highest_leader_id > 0 && cluster_ctx::should_step_down_to_follower(local_vsr.view, highest_view, local_id, highest_leader_id) {
+        let _ = system_service::cmd_sync_view(db, highest_view, highest_leader_id);
+        missed_ticks = 0;
+        needs_catchup = true;
+    }
+
+    let cur_role = http_router::local_node_role(db, g_srv_ctx.cluster);
+    if cur_role == cluster_ctx::NODE_ROLE_FOLLOWER {
+        if leader_alive && leader_peer_idx >= 0 {
+            missed_ticks = 0;
+            if needs_catchup {
+                let synced = system_service::cmd_catchup_from_leader(db, g_srv_ctx.data_dir[..], g_srv_ctx.enc,
+                    g_srv_ctx.cluster.peers[leader_peer_idx], g_srv_ctx.root_user[..], g_srv_ctx.root_pass[..], now_us);
+                if synced == 0 { needs_catchup = false; }
+            }
+        } else if auto_failover {
+            missed_ticks += 1;
+            if cluster_ctx::should_trigger_auto_election(cur_role, local_id, lowest_live_id,
+                    missed_ticks, 3, live_nodes, g_srv_ctx.cluster.quorum) {
+                var new_v: u32 = 0;
+                if !kboot_ddd::is_err(system_service::cmd_promote_local_node(db, local_id, now_us, new_v)) {
+                    missed_ticks = 0;
+                    needs_catchup = false;
+                    write_stderr(str("kmq cluster: auto-elected node=", local_id, " as primary at view=", new_v, "\n"));
+                }
+            }
+        }
+    } else {
+        missed_ticks = 0;
+    }
+}
+
+async fn bg_cluster_task(db: kboot_orm::Db, auto_failover: bool, hb_ms: i64) {
+    if g_srv_ctx.cluster.peer_count <= 0 || !auto_failover { return; }
+    let step_ms: i64 = if hb_ms < 50 { 250 } else { hb_ms };
+    // Stagger initial tick by node_id so peers never probe synchronously on the same millisecond
+    let stagger: i64 = (g_srv_ctx.cluster.node_id % 5) * 40;
+    if stagger > 0 { let _ = await delay_ms(stagger); }
+    var missed: u32 = 0;
+    var needs_catchup = true;
+    var tick_no: u32 = 0;
+    while !is_cancelled() {
+        let _ = await delay_ms(step_ms);
+        if is_cancelled() { break; }
+        cluster_tick_step(db, auto_failover, missed, needs_catchup, tick_no);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // CLI Commands: doctor, server, ping, stats, stream, topic, message
 // ---------------------------------------------------------------------------
@@ -486,6 +584,8 @@ fn cmd_server(app: cordis_cli::App&, inv: cordis_cli::Invocation&) -> i64 {
     let role_s = cordis_cli::get(app, inv, F_ROLE);
     let peers_s = cordis_cli::get(app, inv, F_PEERS);
     let quorum_i, _ = cordis_cli::get_int(app, inv, F_QUORUM);
+    let auto_failover = cordis_cli::get_bool(app, inv, F_AUTO_FAILOVER);
+    let hb_ms_i, _ = cordis_cli::get_int(app, inv, F_HEARTBEAT_MS);
 
     let http_port = http_i as! i32;
     let https_port = if https_i > 0 { https_i as! i32 } else if enable_tls { 3443 } else { 0 };
@@ -647,6 +747,7 @@ fn cmd_server(app: cordis_cli::App&, inv: cordis_cli::Invocation&) -> i64 {
         accept_loop(ws_fd, ws_ch),
         ws_vsr_worker(ws_ch, db), ws_vsr_worker(ws_ch, db), ws_vsr_worker(ws_ch, db), ws_vsr_worker(ws_ch, db),
         bg_cleaner_task(db),
+        bg_cluster_task(db, auto_failover, hb_ms_i),
     ) { scope =>
         scope.join();
     }

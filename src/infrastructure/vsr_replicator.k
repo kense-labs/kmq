@@ -119,7 +119,11 @@ fn replicate_vsr_cmd(cfg: const cluster_ctx::ClusterRuntimeConfig&, view: u32,
     }
     var acks: u32 = 1; // Primary self-ack
     for i in cfg.peer_count {
-        if replicate_to_one_peer(cfg.peers[i], cfg.node_id, view, root_user, root_pass, cmd_code, body) {
+        var ok = replicate_to_one_peer(cfg.peers[i], cfg.node_id, view, root_user, root_pass, cmd_code, body);
+        if !ok {
+            ok = replicate_to_one_peer(cfg.peers[i], cfg.node_id, view, root_user, root_pass, cmd_code, body);
+        }
+        if ok {
             acks += 1;
         }
     }
@@ -146,4 +150,66 @@ fn build_replicated_send_body(sid: const stream_ctx::Identifier&, tid: const str
     binary::write_u32le(out, meta.len as! u32);
     out.append(meta[..]);
     out.append(batch[..]);
+}
+
+// Generic authenticated read/query VSR RPC to a remote peer (used for heartbeat probe & catch-up sync).
+fn fetch_remote_vsr(peer: const cluster_ctx::ClusterPeerSpec&,
+                    root_user: const u8[:], root_pass: const u8[:],
+                    cmd_code: u32, body: const u8[:],
+                    status_out: u32&, pay_out: u8[>..]&) -> bool {
+    pay_out.clear();
+    status_out = identity_ctx::ERR_ERROR;
+    let fd = net::connect_tcp(peer.host[..], peer.tcp_port, 300);
+    if fd <= 0 { return false; }
+    defer net::close(fd);
+    let _ = net::set_timeout(fd, 500, 500);
+
+    let clo: u64 = (kboot_ddd::now_ms() as! u64) | 1;
+    var lbody: u8[>..] = [];
+    wire_ctx::write_wire_name(lbody, root_user);
+    wire_ctx::write_wire_name(lbody, root_pass);
+    binary::write_u32le(lbody, wire_ctx::IGGY_PROTOCOL_VERSION);
+    wire_ctx::write_wire_name(lbody, "kmq-sync");
+    wire_ctx::write_wire_name(lbody, "0.12.5");
+    binary::write_u32le(lbody, 0);
+
+    var lst: u32 = 0; var lpay: u8[>..] = [];
+    if !send_peer_frame(fd, clo, 0, 0, 0, 0, wire_ctx::CMD_LOGIN_REGISTER, lbody[..], lst, lpay) {
+        return false;
+    }
+    if lst != identity_ctx::ERR_OK || lpay.len < 12 { return false; }
+    let sess_id = binary::u64le(lpay[..], 4);
+    return send_peer_frame(fd, clo, sess_id, 1, 0, 0, cmd_code, body, status_out, pay_out);
+}
+
+// Probe a peer's liveness, current VSR view, and who it believes is Primary.
+// Anchored in AutoElectionAndNodeCatchUp.tla (`OldLeaderStepsDownOnHigherView`).
+fn probe_peer_status(peer: const cluster_ctx::ClusterPeerSpec&,
+                     root_user: const u8[:], root_pass: const u8[:],
+                     view_out: u32&, leader_id_out: u32&) -> bool {
+    view_out = 0;
+    leader_id_out = 0;
+    var st: u32 = 0; var pay: u8[>..] = [];
+    if !fetch_remote_vsr(peer, root_user, root_pass, wire_ctx::CMD_GET_CLUSTER_MEMBERS, "", st, pay) {
+        return false;
+    }
+    if st != identity_ctx::ERR_OK || pay.len < 8 { return false; }
+    var r = binary::reader(pay[..]);
+    let v, o1 = binary::read_u32le(r);
+    let cnt, o2 = binary::read_u32le(r);
+    if !(o1 && o2) { return false; }
+    view_out = v;
+    for _ in cnt {
+        let nid, c1 = binary::read_u32le(r);
+        let _, c2 = wire_ctx::read_wire_name(r);
+        let _, c3 = wire_ctx::read_wire_name(r);
+        let _, c4 = binary::read_u16le(r);
+        let role, c5 = binary::read_u8(r);
+        let _, c6 = binary::read_u8(r);
+        if !(c1 && c2 && c3 && c4 && c5 && c6) { break; }
+        if role == cluster_ctx::NODE_ROLE_LEADER {
+            leader_id_out = nid;
+        }
+    }
+    return true;
 }

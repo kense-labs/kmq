@@ -5,15 +5,22 @@ namespace system_service;
 
 import std;
 import os;
+import binary;
 import kboot_ddd;
 import kboot_auth;
 import kboot_orm;
 import src.domain.identity_ctx;
+import src.domain.stream_ctx;
+import src.domain.message_ctx;
 import src.domain.cluster_ctx;
+import src.domain.wire_ctx;
 import src.infrastructure.crypto_kmq;
 import src.infrastructure.schema;
 import src.infrastructure.segment_store;
+import src.infrastructure.vsr_replicator;
+import src.application.topology_service;
 import src.application.consumer_group_service;
+import src.application.messaging_service;
 
 fn col_str(stmt: u64, col: i32, out: u8[>..]&) {
     out.clear();
@@ -488,4 +495,149 @@ fn cmd_recover_all_segments(db: const kboot_orm::Db&, data_dir: const u8[:],
         }
     }
     return repaired;
+}
+
+// Catch up missing streams, topics, partitions, and message batches from the active Primary over TCP VSR.
+// Anchored in AutoElectionAndNodeCatchUp.tla (`CatchUpPreservesLogPrefix`, `NoDataLossAfterFullRecovery`).
+@kboot_ddd::CommandHandler("CatchUpFromLeader")
+fn cmd_catchup_from_leader(db: const kboot_orm::Db&, data_dir: const u8[:],
+                           enc: const crypto_kmq::EncryptionConfig&,
+                           leader_peer: const cluster_ctx::ClusterPeerSpec&,
+                           root_user: const u8[:], root_pass: const u8[:],
+                           now_us: u64) -> i64 {
+    var synced: i64 = 0;
+    let corr = kboot_ddd::correlation_new("vsr-catchup", "follower", "sync");
+
+    // 1. Fetch remote streams list (CMD_GET_STREAMS = 201)
+    var st_s: u32 = 0; var pay_s: u8[>..] = [];
+    if !vsr_replicator::fetch_remote_vsr(leader_peer, root_user, root_pass, wire_ctx::CMD_GET_STREAMS, "", st_s, pay_s) {
+        return 0;
+    }
+    if st_s != identity_ctx::ERR_OK || pay_s.len < 5 { return 0; }
+
+    var rs = binary::reader(pay_s[..]);
+    let ncl, o0 = binary::read_u8(rs);
+    if !o0 { return 0; }
+    if ncl > 0 { let _, _ = binary::read_bytes(rs, ncl); }
+    let scnt, o1 = binary::read_u32le(rs);
+    if !o1 { return 0; }
+
+    var remote_sids: u32[>..] = [];
+    for _ in scnt {
+        let rsid, a1 = binary::read_u32le(rs);
+        let _, a2 = binary::read_u64le(rs); // created_at
+        let _, a3 = binary::read_u32le(rs); // topics_count
+        let _, a4 = binary::read_u64le(rs); // size
+        let _, a5 = binary::read_u64le(rs); // messages
+        let sname, a6 = wire_ctx::read_wire_name(rs);
+        if !(a1 && a2 && a3 && a4 && a5 && a6) { break; }
+        remote_sids.push(rsid);
+
+        // Ensure stream exists locally
+        let sid_id = stream_ctx::id_from_str(sname);
+        var local_s = stream_ctx::StreamAggregate { .. };
+        if kboot_ddd::is_err(topology_service::qry_get_stream(db, sid_id, local_s)) {
+            let _ = topology_service::cmd_create_stream(db, sname, "{}", now_us, corr, local_s);
+        }
+    }
+
+    // 2. For each stream, sync topics, partitions, and missing messages
+    for si in remote_sids.len {
+        let sid_id = stream_ctx::id_numeric(remote_sids[si]);
+        var tbody: u8[>..] = [];
+        wire_ctx::write_wire_identifier(tbody, sid_id);
+        var st_t: u32 = 0; var pay_t: u8[>..] = [];
+        if !vsr_replicator::fetch_remote_vsr(leader_peer, root_user, root_pass, wire_ctx::CMD_GET_TOPICS, tbody[..], st_t, pay_t) {
+            continue;
+        }
+        if st_t != identity_ctx::ERR_OK || pay_t.len < 5 { continue; }
+        var rt = binary::reader(pay_t[..]);
+        let tncl, t0 = binary::read_u8(rt);
+        if !t0 { continue; }
+        if tncl > 0 { let _, _ = binary::read_bytes(rt, tncl); }
+        let tcnt, t1 = binary::read_u32le(rt);
+        if !t1 { continue; }
+
+        for _ in tcnt {
+            let rtid, b1 = binary::read_u32le(rt);
+            let _, b2 = binary::read_u64le(rt); // created_at
+            let pcnt, b3 = binary::read_u32le(rt);
+            let mexp, b4 = binary::read_u64le(rt);
+            let comp, b5 = binary::read_u8(rt);
+            let mts, b6 = binary::read_u64le(rt);
+            let rf, b7 = binary::read_u8(rt);
+            let _, b8 = binary::read_u64le(rt); // size
+            let _, b9 = binary::read_u64le(rt); // messages
+            let tname, b10 = wire_ctx::read_wire_name(rt);
+            if !(b1 && b2 && b3 && b4 && b5 && b6 && b7 && b8 && b9 && b10) { break; }
+
+            let tid_id = stream_ctx::id_numeric(rtid);
+            var local_t = stream_ctx::TopicAggregate { .. };
+            if kboot_ddd::is_err(topology_service::qry_get_topic(db, sid_id, tid_id, local_t)) {
+                let _ = topology_service::cmd_create_topic(db, data_dir, sid_id, tname, pcnt, comp, rf, mexp, mts, 0, "{}", now_us, corr, local_t);
+            }
+
+            // Fetch remote partitions to detect lagging partitions
+            var pbody: u8[>..] = [];
+            wire_ctx::write_wire_identifier(pbody, sid_id);
+            wire_ctx::write_wire_identifier(pbody, tid_id);
+            var st_p: u32 = 0; var pay_p: u8[>..] = [];
+            if !vsr_replicator::fetch_remote_vsr(leader_peer, root_user, root_pass, wire_ctx::CMD_GET_PARTITIONS, pbody[..], st_p, pay_p) {
+                continue;
+            }
+            if st_p != identity_ctx::ERR_OK || pay_p.len < 4 { continue; }
+            var rp = binary::reader(pay_p[..]);
+            let rpcnt, p0 = binary::read_u32le(rp);
+            if !p0 { continue; }
+
+            var local_parts: stream_ctx::PartitionEntity[>..] = [];
+            let _ = topology_service::qry_list_partitions(db, remote_sids[si], rtid, local_parts);
+
+            for _ in rpcnt {
+                let pid, d1 = binary::read_u32le(rp);
+                let _, d2 = binary::read_u64le(rp);
+                let _, d3 = binary::read_u32le(rp);
+                let _, d4 = binary::read_u64le(rp);
+                let _, d5 = binary::read_u64le(rp);
+                let r_msgs, d6 = binary::read_u64le(rp);
+                if !(d1 && d2 && d3 && d4 && d5 && d6) { break; }
+
+                var l_msgs: u64 = 0; var l_cur: u64 = 0;
+                for li in local_parts.len {
+                    if local_parts[li].partition_id == pid {
+                        l_msgs = local_parts[li].messages_count;
+                        l_cur = local_parts[li].current_offset;
+                    }
+                }
+                if r_msgs <= l_msgs { continue; }
+                let start_off = cluster_ctx::compute_catchup_offset(l_msgs, l_cur);
+
+                // Fetch missing messages via CMD_FETCH_MESSAGES (109)
+                var fbody: u8[>..] = [];
+                wire_ctx::write_wire_identifier(fbody, sid_id);
+                wire_ctx::write_wire_identifier(fbody, tid_id);
+                binary::write_u32le(fbody, pid);
+                let fstrat = message_ctx::PollingStrategy { kind: message_ctx::POLL_OFFSET, value: start_off };
+                wire_ctx::write_wire_polling_strategy(fbody, fstrat);
+                var st_f: u32 = 0; var pay_f: u8[>..] = [];
+                if !vsr_replicator::fetch_remote_vsr(leader_peer, root_user, root_pass, wire_ctx::CMD_FETCH_MESSAGES, fbody[..], st_f, pay_f) {
+                    continue;
+                }
+                if st_f != identity_ctx::ERR_OK || pay_f.len <= 48 { continue; }
+                // FETCH_MESSAGES response has 48-byte prefix (24B ctx + 8B chain_next + 4B cnt + 12B pad) followed by canonical batch
+                var bh = message_ctx::BatchHeader { .. };
+                var ml = message_ctx::MessageList { .. };
+                if kboot_ddd::is_err(message_ctx::verify_and_decode_batch(pay_f[48..], bh, ml)) { continue; }
+                if ml.metas.len == 0 { continue; }
+                let part_spec = stream_ctx::Partitioning { kind: stream_ctx::PART_KIND_PARTITION_ID, partition_id: pid, .. };
+                var sr = messaging_service::SendResult { .. };
+                let serr = messaging_service::cmd_send_messages(db, data_dir, enc, sid_id, tid_id, part_spec,
+                    bh.producer_id, bh.epoch, bh.base_sequence, bh.flags, ml, true, now_us, corr, sr);
+                if !kboot_ddd::is_err(serr) {
+                    synced += sr.count;
+                }
+            }
+        }
+    }
+    return synced;
 }

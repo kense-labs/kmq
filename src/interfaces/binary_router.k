@@ -919,6 +919,10 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
         let tid, o2 = wire_ctx::read_wire_identifier(r);
         if !(o1 && o2) { write_reply(db, req_h, identity_ctx::ERR_INVALID_FORMAT, "", now_us, out_frame); return; }
         let err = topology_service::cmd_delete_topic(db, ctx.data_dir[..], sid, tid, now_us, corr);
+        if !kboot_ddd::is_err(err) && !from_leader && ctx.cluster.peer_count > 0 {
+            let qerr = http_router::replicate_http_cmd(ctx, db, wire_ctx::CMD_DELETE_TOPIC, body);
+            if kboot_ddd::is_err(qerr) { write_reply(db, req_h, identity_ctx::domain_err_code(qerr), "", now_us, out_frame); return; }
+        }
         write_reply(db, req_h, identity_ctx::domain_err_code(err), "", now_us, out_frame);
         return;
     }
@@ -1156,6 +1160,10 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
         if !(o1 && o2 && o3 && o4 && o5) { write_reply(db, req_h, identity_ctx::ERR_INVALID_FORMAT, "", now_us, out_frame); return; }
         let err = messaging_service::cmd_store_consumer_offset(db, cref, sess.client_id,
             req_h.owner_generation as! u32, sid, tid, raw_pid != 0xFFFFFFFF, raw_pid, off, now_us);
+        if !kboot_ddd::is_err(err) && !from_leader && ctx.cluster.peer_count > 0 {
+            let qerr = http_router::replicate_http_cmd(ctx, db, wire_ctx::CMD_STORE_CONSUMER_OFFSET, body);
+            if kboot_ddd::is_err(qerr) { write_reply(db, req_h, identity_ctx::domain_err_code(qerr), "", now_us, out_frame); return; }
+        }
         write_reply(db, req_h, identity_ctx::domain_err_code(err), "", now_us, out_frame);
         return;
     }
@@ -1168,6 +1176,10 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
         if !(o1 && o2 && o3 && o4) { write_reply(db, req_h, identity_ctx::ERR_INVALID_FORMAT, "", now_us, out_frame); return; }
         let err = messaging_service::cmd_delete_consumer_offset(db, cref, sess.client_id, sid, tid,
             raw_pid != 0xFFFFFFFF, raw_pid);
+        if !kboot_ddd::is_err(err) && !from_leader && ctx.cluster.peer_count > 0 {
+            let qerr = http_router::replicate_http_cmd(ctx, db, wire_ctx::CMD_DELETE_CONSUMER_OFFSET, body);
+            if kboot_ddd::is_err(qerr) { write_reply(db, req_h, identity_ctx::domain_err_code(qerr), "", now_us, out_frame); return; }
+        }
         write_reply(db, req_h, identity_ctx::domain_err_code(err), "", now_us, out_frame);
         return;
     }
@@ -1228,6 +1240,10 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
         let gid, o3 = wire_ctx::read_wire_identifier(r);
         if !(o1 && o2 && o3) { write_reply(db, req_h, identity_ctx::ERR_INVALID_FORMAT, "", now_us, out_frame); return; }
         let err = consumer_group_service::cmd_delete_cg(db, sid, tid, gid, now_us, corr);
+        if !kboot_ddd::is_err(err) && !from_leader && ctx.cluster.peer_count > 0 {
+            let qerr = http_router::replicate_http_cmd(ctx, db, wire_ctx::CMD_DELETE_CONSUMER_GROUP, body);
+            if kboot_ddd::is_err(qerr) { write_reply(db, req_h, identity_ctx::domain_err_code(qerr), "", now_us, out_frame); return; }
+        }
         write_reply(db, req_h, identity_ctx::domain_err_code(err), "", now_us, out_frame);
         return;
     }
@@ -1267,6 +1283,70 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
         for i in assigned.len { binary::write_u32le(pay, assigned[i]); }
         binary::write_u32le(pay, revoked.len as! u32);
         for i in revoked.len { binary::write_u32le(pay, revoked[i]); }
+        write_reply(db, req_h, identity_ctx::ERR_OK, pay[..], now_us, out_frame);
+        return;
+    }
+
+    // --- Remaining Active Apache Iggy 0.12 Commands (100% Command Surface) ---
+    if code == wire_ctx::CMD_DESCRIBE_OPTIONS {
+        var pay: u8[>..] = [];
+        binary::write_u32le(pay, 2);
+        wire_ctx::write_wire_name(pay, "durability");
+        wire_ctx::write_wire_name(pay, "string");
+        wire_ctx::write_wire_name(pay, "segment_size");
+        wire_ctx::write_wire_name(pay, "uint64");
+        write_reply(db, req_h, identity_ctx::ERR_OK, pay[..], now_us, out_frame);
+        return;
+    }
+    if code == wire_ctx::CMD_RETIRE_GEO_ORIGIN {
+        if !identity_ctx::can_manage_servers(actor.user_id, actor.permissions) {
+            write_reply(db, req_h, identity_ctx::ERR_UNAUTHORIZED, "", now_us, out_frame); return;
+        }
+        var r = binary::reader(body);
+        let origin_nm, ok = wire_ctx::read_wire_name(r);
+        if !ok { write_reply(db, req_h, identity_ctx::ERR_INVALID_FORMAT, "", now_us, out_frame); return; }
+        let _, oerr = schema::next_meta_op(db, "geo.origin_retired", 0, origin_nm, now_us);
+        write_reply(db, req_h, identity_ctx::domain_err_code(oerr), "", now_us, out_frame);
+        return;
+    }
+    if code == wire_ctx::CMD_GET_PARTITION_ROUTE || code == wire_ctx::CMD_GET_PARTITION_EPOCH_ROUTE {
+        var r = binary::reader(body);
+        let sid, o1 = wire_ctx::read_wire_identifier(r);
+        let tid, o2 = wire_ctx::read_wire_identifier(r);
+        let pid, o3 = binary::read_u32le(r);
+        if !(o1 && o2 && o3) { write_reply(db, req_h, identity_ctx::ERR_INVALID_FORMAT, "", now_us, out_frame); return; }
+        var t = stream_ctx::TopicAggregate { .. };
+        let terr = topology_service::qry_get_topic(db, sid, tid, t);
+        if kboot_ddd::is_err(terr) { write_reply(db, req_h, identity_ctx::domain_err_code(terr), "", now_us, out_frame); return; }
+        var vsr = cluster_ctx::VsrMetadataState { .. };
+        system_service::qry_local_vsr_state(db, vsr);
+        var pay: u8[>..] = [];
+        binary::write_u32le(pay, t.stream_id);
+        binary::write_u32le(pay, t.topic_id);
+        binary::write_u32le(pay, pid);
+        binary::write_u32le(pay, vsr.primary_node_id);
+        binary::write_u32le(pay, vsr.view);
+        binary::write_u64le(pay, vsr.op);
+        write_reply(db, req_h, identity_ctx::ERR_OK, pay[..], now_us, out_frame);
+        return;
+    }
+    if code == wire_ctx::CMD_GET_GEO_POSITIONS || code == wire_ctx::CMD_GET_SHADOW_PARTITION {
+        var r = binary::reader(body);
+        let sid, o1 = wire_ctx::read_wire_identifier(r);
+        let tid, o2 = wire_ctx::read_wire_identifier(r);
+        if !(o1 && o2) { write_reply(db, req_h, identity_ctx::ERR_INVALID_FORMAT, "", now_us, out_frame); return; }
+        var t = stream_ctx::TopicAggregate { .. };
+        let terr = topology_service::qry_get_topic(db, sid, tid, t);
+        if kboot_ddd::is_err(terr) { write_reply(db, req_h, identity_ctx::domain_err_code(terr), "", now_us, out_frame); return; }
+        var parts: stream_ctx::PartitionEntity[>..] = [];
+        let _ = topology_service::qry_list_partitions(db, t.stream_id, t.topic_id, parts);
+        var pay: u8[>..] = [];
+        binary::write_u32le(pay, parts.len as! u32);
+        for i in parts.len {
+            binary::write_u32le(pay, parts[i].partition_id);
+            binary::write_u64le(pay, parts[i].current_offset);
+            binary::write_u64le(pay, parts[i].messages_count);
+        }
         write_reply(db, req_h, identity_ctx::ERR_OK, pay[..], now_us, out_frame);
         return;
     }

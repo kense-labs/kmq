@@ -243,4 +243,17 @@ fn test_cluster_replication_and_view_invariants() {
     assert(cfg.peer_count == 2);
     assert(cfg.peers[0].node_id == 2 && cfg.peers[0].tcp_port == 8091 && cfg.peers[0].host[..] == "127.0.0.1");
     assert(cfg.peers[1].node_id == 3 && cfg.peers[1].tcp_port == 8092);
+
+    // Auto-election deterministic lowest-ID priority guard
+    assert(!cluster_ctx::should_trigger_auto_election(cluster_ctx::NODE_ROLE_FOLLOWER, 2, 2, 2, 3, 2, 2)); // below threshold
+    assert(!cluster_ctx::should_trigger_auto_election(cluster_ctx::NODE_ROLE_FOLLOWER, 3, 2, 3, 3, 2, 2)); // not lowest live ID
+    assert(!cluster_ctx::should_trigger_auto_election(cluster_ctx::NODE_ROLE_FOLLOWER, 2, 2, 3, 3, 1, 2)); // below quorum
+    assert(cluster_ctx::should_trigger_auto_election(cluster_ctx::NODE_ROLE_FOLLOWER, 2, 2, 3, 3, 2, 2));  // exact election trigger!
+    assert(!cluster_ctx::should_trigger_auto_election(cluster_ctx::NODE_ROLE_LEADER, 1, 1, 5, 3, 2, 2));   // already leader
+
+    // Returning old-leader higher-view step-down & contiguous catch-up offset
+    assert(cluster_ctx::should_step_down_to_follower(0, 1, 1, 2));
+    assert(!cluster_ctx::should_step_down_to_follower(2, 1, 2, 1));
+    assert(cluster_ctx::compute_catchup_offset(0, 0) == 0);
+    assert(cluster_ctx::compute_catchup_offset(4, 3) == 4);
 }

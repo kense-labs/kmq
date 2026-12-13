@@ -205,8 +205,174 @@ PYEOF
     pid3=""
 }
 
+run_auto_failover_and_catchup() {
+    local tmpdir
+    tmpdir="$(mktemp -d "/tmp/kmq-auto-failover-XXXXXX")"
+    local pid1="" pid2="" pid3=""
+    cleanup_af() {
+        for p in "${pid1:-}" "${pid2:-}" "${pid3:-}"; do
+            if [ -n "$p" ]; then
+                kill "$p" 2>/dev/null || true
+                wait "$p" 2>/dev/null || true
+            fi
+        done
+        if [ -n "${tmpdir:-}" ]; then rm -rf "$tmpdir"; fi
+    }
+    trap cleanup_af RETURN
+
+    local h1 h2 h3 t1 t2 t3
+    h1="$(pick_port)"; h2="$(pick_port)"; h3="$(pick_port)"
+    t1="$(pick_port)"; t2="$(pick_port)"; t3="$(pick_port)"
+
+    echo "--- [Auto-Failover & Returning-Node Catch-Up] n1($h1/$t1) n2($h2/$t2) n3($h3/$t3) ---"
+
+    "$KMQ_BIN" server --data-dir "$tmpdir/n1" --host 127.0.0.1 \
+        --http-port "$h1" --https-port 0 --tcp-port "$t1" --ws-port 0 \
+        --node-id 1 --role leader --quorum 2 --auto-failover --heartbeat-ms 150 \
+        --peers "2=127.0.0.1:${t2},3=127.0.0.1:${t3}" \
+        --with-default-root-credentials >"$tmpdir/n1.log" 2>&1 &
+    pid1=$!
+
+    "$KMQ_BIN" server --data-dir "$tmpdir/n2" --host 127.0.0.1 \
+        --http-port "$h2" --https-port 0 --tcp-port "$t2" --ws-port 0 \
+        --node-id 2 --role follower --quorum 2 --auto-failover --heartbeat-ms 150 \
+        --peers "1=127.0.0.1:${t1},3=127.0.0.1:${t3}" \
+        --with-default-root-credentials >"$tmpdir/n2.log" 2>&1 &
+    pid2=$!
+
+    "$KMQ_BIN" server --data-dir "$tmpdir/n3" --host 127.0.0.1 \
+        --http-port "$h3" --https-port 0 --tcp-port "$t3" --ws-port 0 \
+        --node-id 3 --role follower --quorum 2 --auto-failover --heartbeat-ms 150 \
+        --peers "1=127.0.0.1:${t1},2=127.0.0.1:${t2}" \
+        --with-default-root-credentials >"$tmpdir/n3.log" 2>&1 &
+    pid3=$!
+
+    for hp in "$h1" "$h2" "$h3"; do
+        local ready=0
+        for _ in $(seq 1 60); do
+            if curl -sf "http://127.0.0.1:${hp}/ping" | grep -F >/dev/null "pong"; then ready=1; break; fi
+            sleep 0.1
+        done
+        if [ "$ready" -ne 1 ]; then echo "FAIL: auto-failover node http=$hp not ready"; exit 1; fi
+    done
+
+    # 1. Seed initial stream/topic/2 messages on Primary node1
+    python3 - "$h1" "$h2" "$h3" <<'PYEOF'
+import base64, http.client, json, sys
+h1, h2, h3 = map(int, sys.argv[1:4])
+def req(port, m, p, b=None, t=None):
+    hdrs = {"Host": f"127.0.0.1:{port}"}
+    if t: hdrs["Authorization"] = f"Bearer {t}"
+    raw = json.dumps(b).encode() if b is not None else b""
+    if b is not None: hdrs["Content-Type"] = "application/json"
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    c.request(m, p, body=raw, headers=hdrs)
+    r = c.getresponse(); d = r.read(); c.close(); return r.status, d
+tok1 = json.loads(req(h1, "POST", "/users/login", {"username": "iggy", "password": "iggy"})[1])["access_token"]["token"]
+assert req(h1, "POST", "/streams", {"name": "events"}, tok1)[0] == 201
+assert req(h1, "POST", "/streams/events/topics", {"name": "audit", "partitions_count": 1}, tok1)[0] == 201
+assert req(h1, "POST", "/streams/events/topics/audit/messages?ack=replicated", {
+    "partitioning": {"kind": "partition_id", "value": "0"},
+    "messages": [
+        {"id": 1, "payload": base64.b64encode(b"pre-crash-0").decode()},
+        {"id": 2, "payload": base64.b64encode(b"pre-crash-1").decode()},
+    ],
+}, tok1)[0] == 201
+PYEOF
+
+    # 2. SIGKILL Primary node1 WITHOUT calling promote manually -> node2 MUST auto-elect!
+    kill -9 "$pid1" 2>/dev/null || true
+    wait "$pid1" 2>/dev/null || true
+    pid1=""
+
+    # Poll until node2 auto-promotes to view=1 leader (deterministic lowest live ID = 2)
+    python3 - "$h2" "$h3" <<'PYEOF'
+import base64, http.client, json, sys, time
+h2, h3 = map(int, sys.argv[1:3])
+def req(port, m, p, b=None, t=None):
+    hdrs = {"Host": f"127.0.0.1:{port}"}
+    if t: hdrs["Authorization"] = f"Bearer {t}"
+    raw = json.dumps(b).encode() if b is not None else b""
+    if b is not None: hdrs["Content-Type"] = "application/json"
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    c.request(m, p, body=raw, headers=hdrs)
+    r = c.getresponse(); d = r.read(); c.close(); return r.status, d
+tok2 = json.loads(req(h2, "POST", "/users/login", {"username": "iggy", "password": "iggy"})[1])["access_token"]["token"]
+elected = False
+for _ in range(40):
+    st, d = req(h2, "GET", "/cluster/members", None, tok2)
+    if st == 200:
+        arr = json.loads(d)
+        n2 = [x for x in arr if x["node_id"] == 2][0]
+        if n2["role"] == "leader" and n2["view"] >= 1:
+            elected = True
+            break
+    time.sleep(0.15)
+assert elected, "node2 did not auto-elect after primary SIGKILL!"
+# Verify zero split-brain: node3 MUST remain follower!
+tok3 = json.loads(req(h3, "POST", "/users/login", {"username": "iggy", "password": "iggy"})[1])["access_token"]["token"]
+assert req(h3, "POST", "/streams", {"name": "split-brain-check"}, tok3)[0] == 503
+# Write 2 new messages to auto-elected Primary node2 (offsets 2..3) while node1 is dead!
+st, d = req(h2, "POST", "/streams/events/topics/audit/messages?ack=replicated", {
+    "partitioning": {"kind": "partition_id", "value": "0"},
+    "messages": [
+        {"id": 3, "payload": base64.b64encode(b"during-outage-2").decode()},
+        {"id": 4, "payload": base64.b64encode(b"during-outage-3").decode()},
+    ],
+}, tok2)
+assert st == 201 and json.loads(d)["base_offset"] == 2, f"write to auto-elected node2 failed: {st} {d}"
+print("  [OK] Automatic heartbeat leader election (node2 view=1, zero split-brain on node3) + quorum writes verified")
+PYEOF
+
+    # 3. RESTART crashed old Primary node1 with its original data dir -> MUST step down to follower AND auto-catch-up offsets 2..3!
+    "$KMQ_BIN" server --data-dir "$tmpdir/n1" --host 127.0.0.1 \
+        --http-port "$h1" --https-port 0 --tcp-port "$t1" --ws-port 0 \
+        --node-id 1 --role leader --quorum 2 --auto-failover --heartbeat-ms 150 \
+        --peers "2=127.0.0.1:${t2},3=127.0.0.1:${t3}" \
+        --with-default-root-credentials >"$tmpdir/n1-restarted.log" 2>&1 &
+    pid1=$!
+
+    for _ in $(seq 1 60); do
+        if curl -sf "http://127.0.0.1:${h1}/ping" | grep -F >/dev/null "pong"; then break; fi
+        sleep 0.1
+    done
+
+    python3 - "$h1" <<'PYEOF'
+import base64, http.client, json, sys, time
+h1 = int(sys.argv[1])
+def req(port, m, p, b=None, t=None):
+    hdrs = {"Host": f"127.0.0.1:{port}"}
+    if t: hdrs["Authorization"] = f"Bearer {t}"
+    raw = json.dumps(b).encode() if b is not None else b""
+    if b is not None: hdrs["Content-Type"] = "application/json"
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    c.request(m, p, body=raw, headers=hdrs)
+    r = c.getresponse(); d = r.read(); c.close(); return r.status, d
+tok1 = json.loads(req(h1, "POST", "/users/login", {"username": "iggy", "password": "iggy"})[1])["access_token"]["token"]
+caught_up = False
+for _ in range(40):
+    st_m, d_m = req(h1, "GET", "/streams/events/topics/audit/messages?partition_id=0&kind=offset&value=0&count=10", None, tok1)
+    if st_m == 200:
+        msgs = json.loads(d_m)["messages"]
+        if len(msgs) == 4:
+            offs = [m["header"]["offset"] for m in msgs]
+            pls = [base64.b64decode(m["payload"]) for m in msgs]
+            assert offs == [0, 1, 2, 3], offs
+            assert pls == [b"pre-crash-0", b"pre-crash-1", b"during-outage-2", b"during-outage-3"], pls
+            caught_up = True
+            break
+    time.sleep(0.15)
+assert caught_up, "restarted node1 did not automatically catch up missed messages!"
+# Restarted old primary MUST have stepped down to follower at view >= 1 and fence direct writes!
+st_w, d_w = req(h1, "POST", "/streams", {"name": "stale-leader-write"}, tok1)
+assert st_w == 503 and json.loads(d_w)["code"] == "not_leader", f"restarted old primary did not step down: {st_w} {d_w}"
+print("  [OK] Restarted old Primary automatically stepped down (503 not_leader) and caught up missed offsets 0..3!")
+PYEOF
+}
+
 for r in $(seq 1 "$RUNS"); do
     run_cluster_once "$r"
 done
+run_auto_failover_and_catchup
 
-echo "=== ALL $RUNS LIVE 3-NODE VSR CLUSTER E2E RUN(S) PASSED ==="
+echo "=== ALL $RUNS LIVE 3-NODE VSR CLUSTER + AUTO-FAILOVER & CATCH-UP E2E RUN(S) PASSED ==="

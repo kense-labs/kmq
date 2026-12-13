@@ -130,6 +130,36 @@ fn can_accept_leader_view(local_view: u32, incoming_view: u32) -> kboot_ddd::Dom
     return kboot_ddd::ok_err();
 }
 
+// Deterministic lowest-ID auto-election guard (prevents split-brain promotions in the same view).
+// Anchored in AutoElectionAndNodeCatchUp.tla (`AtMostOneLeaderPerView`).
+@kboot_ddd::Invariant("deterministic_auto_election")
+fn should_trigger_auto_election(local_role: u8, local_node_id: u32, lowest_live_id: u32,
+                                missed_ticks: u32, threshold: u32,
+                                live_nodes: u32, required_quorum: u32) -> bool {
+    let thr = if threshold == 0 { 3 } else { threshold };
+    let req = if required_quorum == 0 { 1 } else { required_quorum };
+    return local_role == NODE_ROLE_FOLLOWER &&
+           missed_ticks >= thr &&
+           local_node_id == lowest_live_id &&
+           live_nodes >= req;
+}
+
+// Step-down guard when a restarted old leader discovers a strictly higher-view active leader.
+// Anchored in AutoElectionAndNodeCatchUp.tla (`OldLeaderStepsDownOnHigherView`).
+@kboot_ddd::Invariant("higher_view_step_down")
+fn should_step_down_to_follower(local_view: u32, observed_view: u32,
+                                local_node_id: u32, observed_primary_id: u32) -> bool {
+    return observed_view > local_view && observed_primary_id > 0 && observed_primary_id != local_node_id;
+}
+
+// Next contiguous offset for returning-node catch-up sync.
+// Anchored in AutoElectionAndNodeCatchUp.tla (`CatchUpPreservesLogPrefix`).
+@kboot_ddd::Invariant("catchup_contiguous_offset")
+fn compute_catchup_offset(local_messages_count: u64, local_current_offset: u64) -> u64 {
+    if local_messages_count == 0 { return 0; }
+    return local_current_offset + 1;
+}
+
 // Parse `--peers "2=127.0.0.1:8091,3=127.0.0.1:8092"` into ClusterRuntimeConfig.
 fn parse_peers_spec(raw: const u8[:], cfg: ClusterRuntimeConfig&) {
     cfg.peer_count = 0;
