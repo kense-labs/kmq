@@ -740,7 +740,7 @@ fn cmd_server(app: cordis_cli::App&, inv: cordis_cli::Invocation&) -> i64 {
     let tcp_port = tcp_i as! i32;
     let ws_port = ws_i as! i32;
 
-    if !os::make_dir_all(data_dir) {
+    if !segment_store::mkdir_p(data_dir) {
         write_stderr("fatal: failed creating data directory\n");
         return 1;
     }

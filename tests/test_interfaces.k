@@ -12,6 +12,7 @@ import kmq.src.domain.stream_ctx;
 import kmq.src.domain.message_ctx;
 import kmq.src.domain.wire_ctx;
 import kmq.src.infrastructure.schema;
+import kmq.src.infrastructure.segment_store;
 import kmq.src.application.identity_service;
 import kmq.src.interfaces.http_router;
 import kmq.src.interfaces.binary_router;
@@ -33,8 +34,8 @@ fn make_http_req(method: const u8[:], path: const u8[:], query: const u8[:],
 fn test_http_router_full_flow() {
     var uid: u8[>..] = []; kboot_ddd::uuid_v4(uid);
     var tmp: u8[>..] = []; format(tmp, "/tmp/kmq-http-test-", uid[..]);
-    assert(os::make_dir_all(tmp[..]));
-    defer os::remove_dir_all(tmp[..]);
+    assert(segment_store::mkdir_p(tmp[..]));
+    defer segment_store::rm_rf(tmp[..]);
 
     var db, oerr = kboot_orm::db_open_sqlite(":memory:");
     assert(!kboot_ddd::is_err(oerr));
@@ -112,8 +113,8 @@ fn test_http_router_full_flow() {
 fn test_binary_vsr_router_full_flow() {
     var uid: u8[>..] = []; kboot_ddd::uuid_v4(uid);
     var tmp: u8[>..] = []; format(tmp, "/tmp/kmq-vsr-test-", uid[..]);
-    assert(os::make_dir_all(tmp[..]));
-    defer os::remove_dir_all(tmp[..]);
+    assert(segment_store::mkdir_p(tmp[..]));
+    defer segment_store::rm_rf(tmp[..]);
 
     var db, oerr = kboot_orm::db_open_sqlite(":memory:");
     assert(!kboot_ddd::is_err(oerr));
@@ -182,8 +183,8 @@ fn test_binary_vsr_router_full_flow() {
 fn test_binary_vsr_follower_fencing_and_promotion() {
     var uid: u8[>..] = []; kboot_ddd::uuid_v4(uid);
     var tmp: u8[>..] = []; format(tmp, "/tmp/kmq-vsr-fol-", uid[..]);
-    assert(os::make_dir_all(tmp[..]));
-    defer os::remove_dir_all(tmp[..]);
+    assert(segment_store::mkdir_p(tmp[..]));
+    defer segment_store::rm_rf(tmp[..]);
 
     var db, oerr = kboot_orm::db_open_sqlite(":memory:");
     assert(!kboot_ddd::is_err(oerr));

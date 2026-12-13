@@ -177,8 +177,27 @@ fn build_x509_p256(subj_cn: const u8[:], issuer_cn: const u8[:],
     return true;
 }
 
+fn mkdir_p_tls(path: const u8[:]) -> bool {
+    if path.len == 0 { return false; }
+    if is_dir(path) { return true; }
+    var cur: u8[>..] = [];
+    var i: i64 = 0;
+    if path[0] == '/' || path[0] == '\\' { cur.push(path[0]); i = 1; }
+    while i < path.len {
+        let start = i;
+        while i < path.len && path[i] != '/' && path[i] != '\\' { i += 1; }
+        if i > start {
+            if cur.len > 0 && cur[cur.len - 1] != '/' { cur.push('/'); }
+            cur.append(path[start..i]);
+            if !make_dir(cur[..]) { return false; }
+        }
+        while i < path.len && (path[i] == '/' || path[i] == '\\') { i += 1; }
+    }
+    return is_dir(path);
+}
+
 fn ensure_pki(tls_dir: const u8[:]) -> kboot_ddd::DomainError {
-    if !os::make_dir_all(tls_dir) {
+    if !mkdir_p_tls(tls_dir) {
         return kboot_ddd::err_infra("pki_dir", "failed creating TLS PKI directory");
     }
     let ca_crt_p  = str(tls_dir, "/ca.crt");

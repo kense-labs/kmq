@@ -55,10 +55,80 @@ fn segment_paths(data_dir: const u8[:], stream_id: u32, topic_id: u32,
     idx_out.append(".index");
 }
 
+// Portable mkdir -p / rm -rf (compatible with both klang v0.4.1 and v0.5.0 stdlib)
+fn mkdir_p(path: const u8[:]) -> bool {
+    if path.len == 0 { return false; }
+    if is_dir(path) { return true; }
+    var cur: u8[>..] = [];
+    var i: i64 = 0;
+    if path[0] == '/' || path[0] == '\\' {
+        cur.push(path[0]);
+        i = 1;
+    }
+    while i < path.len {
+        let start = i;
+        while i < path.len && path[i] != '/' && path[i] != '\\' { i += 1; }
+        if i > start {
+            if cur.len > 0 && cur[cur.len - 1] != '/' && cur[cur.len - 1] != '\\' { cur.push('/'); }
+            cur.append(path[start..i]);
+            if !make_dir(cur[..]) { return false; }
+        }
+        while i < path.len && (path[i] == '/' || path[i] == '\\') { i += 1; }
+    }
+    return is_dir(path);
+}
+
+fn rm_rf(path: const u8[:]) -> bool {
+    if path.len == 0 { return false; }
+    let kind = stat_kind(path, false);
+    if kind == 0 { return true; }
+    if kind != 2 { return delete_file(path); }
+    var buf: u8[>..] = [];
+    var starts: i64[>..] = [];
+    var lens: i64[>..] = [];
+    var expanded: u8[>..] = [];
+    starts.push(0); lens.push(path.len); expanded.push(0);
+    buf.append(path);
+    var cur: u8[>..] = []; var entries: u8[>..] = []; var child: u8[>..] = [];
+    while starts.len > 0 {
+        let top = starts.len - 1;
+        let s = starts[top]; let n = lens[top];
+        if expanded[top] != 0 {
+            cur.clear(); cur.append(buf[s..s + n]);
+            starts.pop(); lens.pop(); expanded.pop(); buf.resize(s);
+            if !delete_dir(cur[..]) { return false; }
+            continue;
+        }
+        expanded[top] = 1;
+        cur.clear(); cur.append(buf[s..s + n]);
+        entries.clear();
+        if !list_dir(cur[..], entries) { return false; }
+        var pos: i64 = 0;
+        while pos < entries.len {
+            var end = pos;
+            while end < entries.len && entries[end] != '\n' { end += 1; }
+            if end > pos {
+                child.clear(); child.append(cur[..]);
+                if cur.len > 0 && cur[cur.len - 1] != '/' { child.push('/'); }
+                child.append(entries[pos..end]);
+                let ckind = stat_kind(child[..], false);
+                if ckind == 2 {
+                    starts.push(buf.len); lens.push(child.len); expanded.push(0);
+                    buf.append(child[..]);
+                } else if ckind != 0 {
+                    if !delete_file(child[..]) { return false; }
+                }
+            }
+            pos = end + 1;
+        }
+    }
+    return true;
+}
+
 fn ensure_partition_dir(data_dir: const u8[:], stream_id: u32, topic_id: u32, partition_id: u32) -> bool {
     var dir: u8[>..] = [];
     partition_dir_path(data_dir, stream_id, topic_id, partition_id, dir);
-    return os::make_dir_all(dir[..]);
+    return mkdir_p(dir[..]);
 }
 
 fn init_segment_files(data_dir: const u8[:], stream_id: u32, topic_id: u32,
@@ -422,19 +492,19 @@ fn delete_segment_files(data_dir: const u8[:], stream_id: u32, topic_id: u32,
 fn delete_partition_dir(data_dir: const u8[:], stream_id: u32, topic_id: u32, partition_id: u32) {
     var dir: u8[>..] = [];
     partition_dir_path(data_dir, stream_id, topic_id, partition_id, dir);
-    let _ = os::remove_dir_all(dir[..]);
+    let _ = rm_rf(dir[..]);
 }
 
 fn delete_topic_dir(data_dir: const u8[:], stream_id: u32, topic_id: u32) {
     var dir: u8[>..] = [];
     format(dir, data_dir, "/streams/", stream_id, "/topics/", topic_id);
-    let _ = os::remove_dir_all(dir[..]);
+    let _ = rm_rf(dir[..]);
 }
 
 fn delete_stream_dir(data_dir: const u8[:], stream_id: u32) {
     var dir: u8[>..] = [];
     format(dir, data_dir, "/streams/", stream_id);
-    let _ = os::remove_dir_all(dir[..]);
+    let _ = rm_rf(dir[..]);
 }
 
 // Crash-consistent online SQLite snapshot via VACUUM INTO (returned as raw snapshot bytes)
@@ -447,10 +517,10 @@ fn create_snapshot_bytes(db_path: const u8[:], out: u8[>..]&) -> kboot_ddd::Doma
     kboot_ddd::uuid_v4(uid);
     var tmp_dir: u8[>..] = [];
     format(tmp_dir, "/tmp/kmq-snap-", uid[..]);
-    if !os::make_dir_all(tmp_dir[..]) {
+    if !mkdir_p(tmp_dir[..]) {
         return identity_ctx::err_iggy(identity_ctx::ERR_SNAPSHOT_FILE_ERROR, "failed creating temp dir for snapshot");
     }
-    defer os::remove_dir_all(tmp_dir[..]);
+    defer rm_rf(tmp_dir[..]);
     var dst: u8[>..] = [];
     format(dst, tmp_dir[..], "/kmq-snapshot.db");
 

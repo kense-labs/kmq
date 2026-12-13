@@ -70,8 +70,8 @@ fn test_segment_store_index_bitrot_encryption_and_crash_recovery() {
     kboot_ddd::uuid_v4(uid);
     var tmp: u8[>..] = [];
     format(tmp, "/tmp/kmq-seg-test-", uid[..]);
-    assert(os::make_dir_all(tmp[..]));
-    defer os::remove_dir_all(tmp[..]);
+    assert(segment_store::mkdir_p(tmp[..]));
+    defer segment_store::rm_rf(tmp[..]);
 
     let no_enc = crypto_kmq::EncryptionConfig { enabled: false, .. };
     var pos: u64 = 0;
@@ -178,8 +178,8 @@ fn test_hot_engine_coherency_bitrot_invalidation_and_auth_cache() {
     kboot_ddd::uuid_v4(uid);
     var tmp: u8[>..] = [];
     format(tmp, "/tmp/kmq-hot-test-", uid[..]);
-    assert(os::make_dir_all(tmp[..]));
-    defer os::remove_dir_all(tmp[..]);
+    assert(segment_store::mkdir_p(tmp[..]));
+    defer segment_store::rm_rf(tmp[..]);
 
     var db, oerr = kboot_orm::db_open_sqlite(":memory:");
     assert(!kboot_ddd::is_err(oerr));
@@ -236,8 +236,8 @@ fn test_streaming_cold_read_fsync_always_and_uncommitted_truncation() {
     kboot_ddd::uuid_v4(uid);
     var tmp: u8[>..] = [];
     format(tmp, "/tmp/kmq-ent-infra-", uid[..]);
-    assert(os::make_dir_all(tmp[..]));
-    defer os::remove_dir_all(tmp[..]);
+    assert(segment_store::mkdir_p(tmp[..]));
+    defer segment_store::rm_rf(tmp[..]);
 
     var db_p: u8[>..] = [];
     format(db_p, tmp[..], "/meta.db");

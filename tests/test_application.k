@@ -15,6 +15,7 @@ import kmq.src.domain.consumer_group_ctx;
 import kmq.src.domain.cluster_ctx;
 import kmq.src.infrastructure.crypto_kmq;
 import kmq.src.infrastructure.schema;
+import kmq.src.infrastructure.segment_store;
 import kmq.src.application.identity_service;
 import kmq.src.application.topology_service;
 import kmq.src.application.consumer_group_service;
@@ -77,8 +78,8 @@ fn test_identity_jwt_revocation_and_pat_service() {
 fn test_topology_messaging_segment_roll_and_idempotent_dedup() {
     var uid: u8[>..] = []; kboot_ddd::uuid_v4(uid);
     var tmp: u8[>..] = []; format(tmp, "/tmp/kmq-app-test-", uid[..]);
-    assert(os::make_dir_all(tmp[..]));
-    defer os::remove_dir_all(tmp[..]);
+    assert(segment_store::mkdir_p(tmp[..]));
+    defer segment_store::rm_rf(tmp[..]);
 
     var db, oerr = kboot_orm::db_open_sqlite(":memory:");
     assert(!kboot_ddd::is_err(oerr));
@@ -152,8 +153,8 @@ fn test_topology_messaging_segment_roll_and_idempotent_dedup() {
 fn test_consumer_group_cooperative_rebalance_and_fencing_service() {
     var uid: u8[>..] = []; kboot_ddd::uuid_v4(uid);
     var tmp: u8[>..] = []; format(tmp, "/tmp/kmq-cg-test-", uid[..]);
-    assert(os::make_dir_all(tmp[..]));
-    defer os::remove_dir_all(tmp[..]);
+    assert(segment_store::mkdir_p(tmp[..]));
+    defer segment_store::rm_rf(tmp[..]);
 
     var db, oerr = kboot_orm::db_open_sqlite(":memory:");
     assert(!kboot_ddd::is_err(oerr));
@@ -206,8 +207,8 @@ fn test_vsr_quorum_vote_persistence_and_cg_lag_metrics() {
     kboot_ddd::uuid_v4(uid);
     var tmp: u8[>..] = [];
     format(tmp, "/tmp/kmq-ent-app-", uid[..]);
-    assert(os::make_dir_all(tmp[..]));
-    defer os::remove_dir_all(tmp[..]);
+    assert(segment_store::mkdir_p(tmp[..]));
+    defer segment_store::rm_rf(tmp[..]);
 
     var db, oerr = kboot_orm::db_open_sqlite(":memory:");
     assert(!kboot_ddd::is_err(oerr));
