@@ -20,12 +20,13 @@ SPECS=(
     SegmentBitrotAndCrashRecovery
     MultiNodeVsrReplicationAndFailover
     AutoElectionAndNodeCatchUp
+    HotCacheCoherencyAndLogRecovery
 )
 
 TMP_CFGS="$(mktemp -d "/tmp/kmq-tla-large-XXXXXX")"
 trap 'rm -rf "$TMP_CFGS"' EXIT
 
-echo "=== KMQ Formal Verification Suite (10 TLA+ Specs / 38 Invariants, base=$BASE_REF) ==="
+echo "=== KMQ Formal Verification Suite (11 TLA+ Specs / 42 Invariants, base=$BASE_REF) ==="
 
 echo ""
 echo "--- [1/5] Code Anchor Verification (anchors.sh) ---"
@@ -159,13 +160,23 @@ INVARIANT CatchUpPreservesLogPrefix
 INVARIANT NoDataLossAfterFullRecovery
 CFG
 
+cat > "$TMP_CFGS/HotCacheCoherencyAndLogRecovery.large.cfg" <<'CFG'
+SPECIFICATION Spec
+CONSTANTS
+    MaxBatches = 4
+INVARIANT HotReadMatchesCommittedLog
+INVARIANT ExternalBitrotInvalidatesCache
+INVARIANT CrashLogRecoveryRebuildsMetadata
+INVARIANT AuthCacheInvalidatedOnRevocation
+CFG
+
 for s in "${SPECS[@]}"; do
     echo "[$s — +1 size]"
     "$SCRIPTS/model-check-design.sh" "specs/tla/$s.tla" --config "$TMP_CFGS/$s.large.cfg" | grep -E "states:|actions|VERDICT:|reason:"
 done
 
 echo ""
-echo "--- [4/5] Able-to-Fail Mutant Proofs (All 38 Invariants) ---"
+echo "--- [4/5] Able-to-Fail Mutant Proofs (All 42 Invariants) ---"
 run_mutant() {
     local label="$1" spec="$2" cfg="$3" line="$4" from="$5" to="$6"
     echo "[$label]"
@@ -337,9 +348,26 @@ run_mutant "AutoElectionAndNodeCatchUp / NoDataLossAfterFullRecovery" \
     specs/tla/AutoElectionAndNodeCatchUp.tla specs/tla/AutoElectionAndNodeCatchUp.cfg 41 \
     "committedLen' = logLen[l] + 1" "committedLen' = logLen[l] + 2"
 
+# 11. HotCacheCoherencyAndLogRecovery (4 invariants)
+run_mutant "HotCacheCoherencyAndLogRecovery / HotReadMatchesCommittedLog" \
+    specs/tla/HotCacheCoherencyAndLogRecovery.tla specs/tla/HotCacheCoherencyAndLogRecovery.cfg 51 \
+    "hotCacheLen' = logCommitted + 1" "hotCacheLen' = logCommitted"
+
+run_mutant "HotCacheCoherencyAndLogRecovery / ExternalBitrotInvalidatesCache" \
+    specs/tla/HotCacheCoherencyAndLogRecovery.tla specs/tla/HotCacheCoherencyAndLogRecovery.cfg 76 \
+    'IF diskCorrupted' 'IF FALSE'
+
+run_mutant "HotCacheCoherencyAndLogRecovery / CrashLogRecoveryRebuildsMetadata" \
+    specs/tla/HotCacheCoherencyAndLogRecovery.tla specs/tla/HotCacheCoherencyAndLogRecovery.cfg 97 \
+    "dbCommitted' = logCommitted" "dbCommitted' = dbCommitted"
+
+run_mutant "HotCacheCoherencyAndLogRecovery / AuthCacheInvalidatedOnRevocation" \
+    specs/tla/HotCacheCoherencyAndLogRecovery.tla specs/tla/HotCacheCoherencyAndLogRecovery.cfg 108 \
+    "jwtCached' = FALSE" "jwtCached' = jwtCached"
+
 echo ""
 echo "--- [5/5] Escape-Hatch Audit (escape-hatches.sh $BASE_REF) ---"
 "$SCRIPTS/escape-hatches.sh" "$BASE_REF"
 
 echo ""
-echo "=== ALL 10 TLA+ SPECS / 38 INVARIANTS FORMALLY VERIFIED (BASE + +1 + 38/38 MUTANTS + 0 ESCAPE HATCHES) ==="
+echo "=== ALL 11 TLA+ SPECS / 42 INVARIANTS FORMALLY VERIFIED (BASE + +1 + 42/42 MUTANTS + 0 ESCAPE HATCHES) ==="
