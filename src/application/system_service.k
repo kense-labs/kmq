@@ -17,6 +17,7 @@ import src.domain.wire_ctx;
 import src.infrastructure.crypto_kmq;
 import src.infrastructure.schema;
 import src.infrastructure.segment_store;
+import src.infrastructure.hot_engine;
 import src.infrastructure.vsr_replicator;
 import src.application.topology_service;
 import src.application.consumer_group_service;
@@ -56,6 +57,7 @@ fn count_table(db: const kboot_orm::Db&, sql: const u8[:]) -> u64 {
 
 @kboot_ddd::QueryHandler("GetStats")
 fn qry_stats(db: const kboot_orm::Db&, start_time_us: u64, now_us: u64, out: SystemStats&) {
+    hot_engine::flush_all(db);
     var view: u32 = 0; var op: u64 = 0; var cm: u64 = 0;
     schema::read_meta_view_op(db, view, op, cm);
     out = SystemStats {
@@ -321,6 +323,7 @@ fn cmd_sync_view(db: const kboot_orm::Db&, incoming_view: u32, primary_node_id: 
             let _ = kboot_orm::sqlite_step(u2);
             kboot_orm::sqlite_finalize(u2);
         }
+        hot_engine::invalidate_meta_cache();
     }
     return kboot_ddd::ok_err();
 }
@@ -369,6 +372,7 @@ fn cmd_promote_local_node(db: const kboot_orm::Db&, local_node_id: u32, now_us: 
     let _ = schema::next_meta_op(db, "cluster.promoted", local_node_id, detail[..], now_us);
     let ec = kboot_orm::db_commit(db);
     if kboot_ddd::is_err(ec) { return ec; }
+    hot_engine::invalidate_meta_cache();
     new_view_out = st.view;
     return kboot_ddd::ok_err();
 }
@@ -459,28 +463,33 @@ fn qry_metadata_changes(db: const kboot_orm::Db&, after_op: u64, limit: u32,
 }
 
 // Startup crash recovery across all open segments: truncates any partial torn tail writes
-// and reconciles SQLite segment/partition metadata cleanly.
+// and reconciles SQLite segment & partition metadata directly from verified `.log` truth
+// (Log-First Crash Recovery: recovers committed batches written before SQLite checkpoint).
+// Anchored in HotCacheCoherencyAndLogRecovery.tla (`CrashLogRecoveryRebuildsMetadata`).
 @kboot_ddd::CommandHandler("RecoverAllSegments")
 fn cmd_recover_all_segments(db: const kboot_orm::Db&, data_dir: const u8[:],
                             enc: const crypto_kmq::EncryptionConfig&) -> i64 {
     var repaired: i64 = 0;
     let st, err = kboot_orm::db_prepare(db,
-        "SELECT stream_id, topic_id, partition_id, start_offset FROM kmq_segments WHERE sealed = 0");
+        "SELECT stream_id, topic_id, partition_id, start_offset, size_bytes, messages_count FROM kmq_segments WHERE sealed = 0");
     if kboot_ddd::is_err(err) { return 0; }
-    var sids: u32[>..] = []; var tids: u32[>..] = []; var pids: u32[>..] = []; var offs: u64[>..] = [];
+    var sids: u32[>..] = []; var tids: u32[>..] = []; var pids: u32[>..] = [];
+    var offs: u64[>..] = []; var dbsz: u64[>..] = []; var dbmc: u64[>..] = [];
     while kboot_orm::sqlite_step(st) == kboot_orm::SQLITE_ROW {
         sids.push(kboot_orm::sqlite_col_int(st, 0) as! u32);
         tids.push(kboot_orm::sqlite_col_int(st, 1) as! u32);
         pids.push(kboot_orm::sqlite_col_int(st, 2) as! u32);
         offs.push(kboot_orm::sqlite_col_int(st, 3) as! u64);
+        dbsz.push(kboot_orm::sqlite_col_int(st, 4) as! u64);
+        dbmc.push(kboot_orm::sqlite_col_int(st, 5) as! u64);
     }
     kboot_orm::sqlite_finalize(st);
 
     for i in sids.len {
         var vb: u64 = 0; var vm: u64 = 0; var lo: u64 = 0; var tr = false;
         let rerr = segment_store::recover_segment_tail(data_dir, sids[i], tids[i], pids[i], offs[i], enc, vb, vm, lo, tr);
-        if !kboot_ddd::is_err(rerr) && tr {
-            repaired += 1;
+        if !kboot_ddd::is_err(rerr) && (tr || vb != dbsz[i] || vm != dbmc[i]) {
+            if tr { repaired += 1; }
             let u1, _ = kboot_orm::db_prepare(db,
                 "UPDATE kmq_segments SET size_bytes = ?, messages_count = ?, end_offset = ? WHERE stream_id = ? AND topic_id = ? AND partition_id = ? AND start_offset = ?");
             let _ = kboot_orm::sqlite_bind_int(u1, 1, vb as! i64);
@@ -492,6 +501,32 @@ fn cmd_recover_all_segments(db: const kboot_orm::Db&, data_dir: const u8[:],
             let _ = kboot_orm::sqlite_bind_int(u1, 7, offs[i] as! i64);
             let _ = kboot_orm::sqlite_step(u1);
             kboot_orm::sqlite_finalize(u1);
+
+            // Recompute exact partition totals from all segments so crash before checkpoint loses zero metadata
+            let qtot, _ = kboot_orm::db_prepare(db,
+                "SELECT COALESCE(SUM(size_bytes), 0), COALESCE(SUM(messages_count), 0), COALESCE(MAX(end_offset), 0) FROM kmq_segments WHERE stream_id = ? AND topic_id = ? AND partition_id = ?");
+            let _ = kboot_orm::sqlite_bind_int(qtot, 1, sids[i]);
+            let _ = kboot_orm::sqlite_bind_int(qtot, 2, tids[i]);
+            let _ = kboot_orm::sqlite_bind_int(qtot, 3, pids[i]);
+            var tot_b: u64 = 0; var tot_m: u64 = 0; var max_eo: u64 = 0;
+            if kboot_orm::sqlite_step(qtot) == kboot_orm::SQLITE_ROW {
+                tot_b = kboot_orm::sqlite_col_int(qtot, 0) as! u64;
+                tot_m = kboot_orm::sqlite_col_int(qtot, 1) as! u64;
+                max_eo = kboot_orm::sqlite_col_int(qtot, 2) as! u64;
+            }
+            kboot_orm::sqlite_finalize(qtot);
+
+            let u2, _ = kboot_orm::db_prepare(db,
+                "UPDATE kmq_partitions SET size_bytes = ?, messages_count = ?, current_offset = ?, has_messages = ? WHERE stream_id = ? AND topic_id = ? AND partition_id = ?");
+            let _ = kboot_orm::sqlite_bind_int(u2, 1, tot_b as! i64);
+            let _ = kboot_orm::sqlite_bind_int(u2, 2, tot_m as! i64);
+            let _ = kboot_orm::sqlite_bind_int(u2, 3, max_eo as! i64);
+            let _ = kboot_orm::sqlite_bind_int(u2, 4, if tot_m > 0 { 1 } else { 0 });
+            let _ = kboot_orm::sqlite_bind_int(u2, 5, sids[i]);
+            let _ = kboot_orm::sqlite_bind_int(u2, 6, tids[i]);
+            let _ = kboot_orm::sqlite_bind_int(u2, 7, pids[i]);
+            let _ = kboot_orm::sqlite_step(u2);
+            kboot_orm::sqlite_finalize(u2);
         }
     }
     return repaired;

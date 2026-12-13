@@ -156,38 +156,65 @@ fn xxh3_rrmxmx(h0: u64, len: u64) -> u64 {
     return h ^ (h >> 28);
 }
 
+fn xxh3_u64le(b: const u8[:], at: i64) -> u64 {
+    return b[at] |
+           ((b[at + 1] as u64) << 8) |
+           ((b[at + 2] as u64) << 16) |
+           ((b[at + 3] as u64) << 24) |
+           ((b[at + 4] as u64) << 32) |
+           ((b[at + 5] as u64) << 40) |
+           ((b[at + 6] as u64) << 48) |
+           ((b[at + 7] as u64) << 56);
+}
+
 fn xxh3_mix16b(data: const u8[:], off: i64, sec_off: i64) -> u64 {
-    let i0 = binary::u64le(data, off);
-    let i1 = binary::u64le(data, off + 8);
-    let s0 = binary::u64le(XXH3_SECRET[..], sec_off);
-    let s1 = binary::u64le(XXH3_SECRET[..], sec_off + 8);
+    let d = data[off..off + 16];
+    let s = XXH3_SECRET[sec_off..sec_off + 16];
+    let i0 = xxh3_u64le(d, 0);
+    let i1 = xxh3_u64le(d, 8);
+    let s0 = xxh3_u64le(s, 0);
+    let s1 = xxh3_u64le(s, 8);
     return xxh3_mul128_fold64(i0 ^ s0, i1 ^ s1);
 }
 
 fn xxh3_acc_512(acc: u64[8]&, data: const u8[:], off: i64, sec_off: i64) {
-    for i in 8 {
-        let dval = binary::u64le(data, off + i * 8);
-        let kval = dval ^ binary::u64le(XXH3_SECRET[..], sec_off + i * 8);
-        acc[i ^ 1] = acc[i ^ 1] + dval;
-        acc[i] = acc[i] + ((kval & 0xFFFFFFFF) * (kval >> 32));
-    }
+    let d = data[off..off + 64];
+    let s = XXH3_SECRET[sec_off..sec_off + 64];
+    let d0 = xxh3_u64le(d, 0);  let k0 = d0 ^ xxh3_u64le(s, 0);
+    let d1 = xxh3_u64le(d, 8);  let k1 = d1 ^ xxh3_u64le(s, 8);
+    let d2 = xxh3_u64le(d, 16); let k2 = d2 ^ xxh3_u64le(s, 16);
+    let d3 = xxh3_u64le(d, 24); let k3 = d3 ^ xxh3_u64le(s, 24);
+    let d4 = xxh3_u64le(d, 32); let k4 = d4 ^ xxh3_u64le(s, 32);
+    let d5 = xxh3_u64le(d, 40); let k5 = d5 ^ xxh3_u64le(s, 40);
+    let d6 = xxh3_u64le(d, 48); let k6 = d6 ^ xxh3_u64le(s, 48);
+    let d7 = xxh3_u64le(d, 56); let k7 = d7 ^ xxh3_u64le(s, 56);
+    acc[1] = acc[1] + d0; acc[0] = acc[0] + ((k0 & 0xFFFFFFFF) * (k0 >> 32));
+    acc[0] = acc[0] + d1; acc[1] = acc[1] + ((k1 & 0xFFFFFFFF) * (k1 >> 32));
+    acc[3] = acc[3] + d2; acc[2] = acc[2] + ((k2 & 0xFFFFFFFF) * (k2 >> 32));
+    acc[2] = acc[2] + d3; acc[3] = acc[3] + ((k3 & 0xFFFFFFFF) * (k3 >> 32));
+    acc[5] = acc[5] + d4; acc[4] = acc[4] + ((k4 & 0xFFFFFFFF) * (k4 >> 32));
+    acc[4] = acc[4] + d5; acc[5] = acc[5] + ((k5 & 0xFFFFFFFF) * (k5 >> 32));
+    acc[7] = acc[7] + d6; acc[6] = acc[6] + ((k6 & 0xFFFFFFFF) * (k6 >> 32));
+    acc[6] = acc[6] + d7; acc[7] = acc[7] + ((k7 & 0xFFFFFFFF) * (k7 >> 32));
 }
 
 fn xxh3_scramble_acc(acc: u64[8]&, sec_off: i64) {
+    let s = XXH3_SECRET[sec_off..sec_off + 64];
     for i in 8 {
         var a = acc[i];
         a ^= a >> 47;
-        a ^= binary::u64le(XXH3_SECRET[..], sec_off + i * 8);
+        a ^= xxh3_u64le(s, i * 8);
         a = a * XXH32_P1;
         acc[i] = a;
     }
 }
 
 fn xxh3_merge_accs(acc: const u64[8]&, sec_off: i64, start: u64) -> u64 {
+    let s = XXH3_SECRET[sec_off..sec_off + 64];
     var r = start;
     for i in 4 {
-        let a0 = acc[i * 2] ^ binary::u64le(XXH3_SECRET[..], sec_off + i * 16);
-        let a1 = acc[i * 2 + 1] ^ binary::u64le(XXH3_SECRET[..], sec_off + i * 16 + 8);
+        let a0 = acc[i * 2] ^ xxh3_u64le(s, i * 16);
+        let a1 = acc[i * 2 + 1] ^ xxh3_u64le(s, i * 16 + 8);
         r = r + xxh3_mul128_fold64(a0, a1);
     }
     return xxh3_avalanche(r);

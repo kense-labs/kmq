@@ -22,6 +22,7 @@ struct TcpClient {
 fn connect(host: const u8[:], port: i32, out: TcpClient&) -> bool {
     let fd = net::connect_tcp(host, port, 5000);
     if fd <= 0 { return false; }
+    let _ = net::raw_set_nodelay((fd - 1) as! u64, true);
     let _ = net::set_timeout(fd, 10000, 10000);
     out = TcpClient { fd: fd, client_lo: (kboot_ddd::now_ms() as! u64) | 1, session_id: 0, next_req: 1, user_id: 0 };
     return true;

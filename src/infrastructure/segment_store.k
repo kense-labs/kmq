@@ -277,6 +277,8 @@ fn recover_segment_tail(data_dir: const u8[:], stream_id: u32, topic_id: u32, pa
             return identity_ctx::err_iggy(identity_ctx::ERR_ERROR, "failed truncating torn segment tail");
         }
         let _ = write_file_atomic(ip[..], rebuilt_idx[..]);
+    } else if rebuilt_idx.len > 0 && stat_size(ip[..], false) != rebuilt_idx.len {
+        let _ = write_file_atomic(ip[..], rebuilt_idx[..]);
     }
     return kboot_ddd::ok_err();
 }

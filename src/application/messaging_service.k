@@ -16,6 +16,7 @@ import src.domain.consumer_group_ctx;
 import src.infrastructure.crypto_kmq;
 import src.infrastructure.schema;
 import src.infrastructure.segment_store;
+import src.infrastructure.hot_engine;
 import src.application.topology_service;
 import src.application.consumer_group_service;
 
@@ -129,6 +130,143 @@ fn consumer_key_str(c: const message_ctx::ConsumerRef&, resolved_cg_id: u32, out
 // Anchored in PartitionLogAndSegmentRoll.tla & IdempotentProducerDedup.tla.
 // ---------------------------------------------------------------------------
 
+// Helper: resolve balanced rr_counter from hot cache (0 SQLite) or DB fallback
+fn resolve_rr_counter(db: const kboot_orm::Db&, stream_id: u32, topic_id: u32) -> u64 {
+    let rr_c, hit = hot_engine::next_topic_rr(db, stream_id, topic_id);
+    if hit { return rr_c; }
+    var rr_val: u64 = 0;
+    let rst, _ = kboot_orm::db_prepare(db, "SELECT rr_counter FROM kmq_topics WHERE stream_id = ? AND topic_id = ?");
+    let _ = kboot_orm::sqlite_bind_int(rst, 1, stream_id);
+    let _ = kboot_orm::sqlite_bind_int(rst, 2, topic_id);
+    if kboot_orm::sqlite_step(rst) == kboot_orm::SQLITE_ROW {
+        rr_val = kboot_orm::sqlite_col_int(rst, 0) as! u64;
+    }
+    kboot_orm::sqlite_finalize(rst);
+    let up_rr, _ = kboot_orm::db_prepare(db, "UPDATE kmq_topics SET rr_counter = rr_counter + 1 WHERE stream_id = ? AND topic_id = ?");
+    let _ = kboot_orm::sqlite_bind_int(up_rr, 1, stream_id);
+    let _ = kboot_orm::sqlite_bind_int(up_rr, 2, topic_id);
+    let _ = kboot_orm::sqlite_step(up_rr);
+    kboot_orm::sqlite_finalize(up_rr);
+    return rr_val;
+}
+
+// Helper: idempotent producer check before append; returns 0=proceed, 1=duplicate (res_out populated), -1=err (err_out set)
+fn check_idemp_producer(db: const kboot_orm::Db&, stream_id: u32, topic_id: u32, pid: u32,
+                        producer_id: u64, epoch: u16, base_seq: u32, now_us: u64,
+                        res_out: SendResult&, err_out: kboot_ddd::DomainError&) -> i32 {
+    let pst, _ = kboot_orm::db_prepare(db,
+        "SELECT epoch, last_sequence, last_base_offset, last_msg_count FROM kmq_producer_state WHERE stream_id = ? AND topic_id = ? AND partition_id = ? AND producer_id = ?");
+    let _ = kboot_orm::sqlite_bind_int(pst, 1, stream_id);
+    let _ = kboot_orm::sqlite_bind_int(pst, 2, topic_id);
+    let _ = kboot_orm::sqlite_bind_int(pst, 3, pid);
+    let _ = kboot_orm::sqlite_bind_int(pst, 4, producer_id as! i64);
+    var has_ps = false;
+    var ps = message_ctx::ProducerEpochState { producer_id: producer_id, .. };
+    if kboot_orm::sqlite_step(pst) == kboot_orm::SQLITE_ROW {
+        has_ps = true;
+        ps.epoch = kboot_orm::sqlite_col_int(pst, 0) as! u16;
+        ps.last_sequence = kboot_orm::sqlite_col_int(pst, 1);
+        ps.last_base_offset = kboot_orm::sqlite_col_int(pst, 2) as! u64;
+        ps.last_msg_count = kboot_orm::sqlite_col_int(pst, 3) as! u32;
+    }
+    kboot_orm::sqlite_finalize(pst);
+
+    let decision = message_ctx::check_producer_sequence(ps, has_ps, epoch, base_seq);
+    if decision == message_ctx::DEDUP_ZOMBIE_EPOCH {
+        err_out = identity_ctx::err_iggy(identity_ctx::ERR_INVALID_OFFSET, "zombie producer epoch fenced");
+        return -1;
+    }
+    if decision == message_ctx::DEDUP_OUT_OF_ORDER {
+        err_out = identity_ctx::err_iggy(identity_ctx::ERR_INVALID_OFFSET, "out-of-order producer sequence");
+        return -1;
+    }
+    if decision == message_ctx::DEDUP_DUPLICATE {
+        res_out = SendResult {
+            partition_id: pid,
+            base_offset: ps.last_base_offset,
+            timestamp: now_us,
+            count: ps.last_msg_count,
+            deduplicated: true,
+        };
+        return 1;
+    }
+    return 0;
+}
+
+fn store_idemp_producer(db: const kboot_orm::Db&, stream_id: u32, topic_id: u32, pid: u32,
+                        producer_id: u64, epoch: u16, base_seq: u32, base_offset: u64, msg_cnt: u32) {
+    let ups, _ = kboot_orm::db_prepare(db,
+        "INSERT OR REPLACE INTO kmq_producer_state (stream_id, topic_id, partition_id, producer_id, epoch, last_sequence, last_base_offset, last_msg_count) VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
+    let _ = kboot_orm::sqlite_bind_int(ups, 1, stream_id);
+    let _ = kboot_orm::sqlite_bind_int(ups, 2, topic_id);
+    let _ = kboot_orm::sqlite_bind_int(ups, 3, pid);
+    let _ = kboot_orm::sqlite_bind_int(ups, 4, producer_id as! i64);
+    let _ = kboot_orm::sqlite_bind_int(ups, 5, epoch);
+    let _ = kboot_orm::sqlite_bind_int(ups, 6, base_seq);
+    let _ = kboot_orm::sqlite_bind_int(ups, 7, base_offset as! i64);
+    let _ = kboot_orm::sqlite_bind_int(ups, 8, msg_cnt);
+    let _ = kboot_orm::sqlite_step(ups);
+    kboot_orm::sqlite_finalize(ups);
+}
+
+// Zero-copy TCP hot-path send: stamps client wire batch IN-PLACE and appends via HotPartition engine.
+// ZERO MessageList allocation, ZERO payload copy, ZERO per-request SQLite transaction!
+@kboot_ddd::CommandHandler("SendClientBatchInPlace")
+fn cmd_send_client_batch_in_place(db: const kboot_orm::Db&, data_dir: const u8[:],
+                                  enc: const crypto_kmq::EncryptionConfig&,
+                                  t: const stream_ctx::TopicAggregate&,
+                                  partitioning: const stream_ctx::Partitioning&,
+                                  batch_mut: u8[:], now_us: u64,
+                                  res_out: SendResult&) -> kboot_ddd::DomainError {
+    var peek_h = message_ctx::BatchHeader { .. };
+    let pk_err = message_ctx::peek_client_batch_header(batch_mut, peek_h);
+    if kboot_ddd::is_err(pk_err) { return pk_err; }
+
+    var rr_val: u64 = 0;
+    if partitioning.kind == stream_ctx::PART_KIND_BALANCED {
+        rr_val = resolve_rr_counter(db, t.stream_id, t.topic_id);
+    }
+    let pid, perr = stream_ctx::select_partition(partitioning, t.partitions_count, rr_val);
+    if kboot_ddd::is_err(perr) { return perr; }
+
+    let is_idemp = (peek_h.flags & message_ctx::BATCH_FLAG_PRODUCER) != 0 && peek_h.producer_id > 0;
+    if is_idemp {
+        var ierr = kboot_ddd::ok_err();
+        let ic = check_idemp_producer(db, t.stream_id, t.topic_id, pid, peek_h.producer_id,
+            peek_h.epoch, peek_h.base_sequence, now_us, res_out, ierr);
+        if ic < 0 { return ierr; }
+        if ic > 0 { return kboot_ddd::ok_err(); }
+    }
+
+    let slot = hot_engine::load_or_get_partition(db, data_dir, t, pid);
+    if slot < 0 {
+        return identity_ctx::err_iggy(identity_ctx::ERR_PARTITION_NOT_FOUND, "partition not found");
+    }
+    let base_offset = hot_engine::slot_next_base_offset(slot);
+    var stamped_h = message_ctx::BatchHeader { .. };
+    let serr = message_ctx::stamp_client_batch_in_place(batch_mut, pid, base_offset, now_us, stamped_h);
+    if kboot_ddd::is_err(serr) { return serr; }
+
+    var written: u64 = 0;
+    let aerr = hot_engine::append_placed_batch(db, data_dir, slot, base_offset,
+        stamped_h.message_count, now_us, batch_mut, enc, written);
+    if kboot_ddd::is_err(aerr) { return aerr; }
+
+    if is_idemp {
+        store_idemp_producer(db, t.stream_id, t.topic_id, pid, peek_h.producer_id,
+            peek_h.epoch, peek_h.base_sequence, base_offset, stamped_h.message_count);
+    }
+    bump_partition_notify();
+    res_out = SendResult {
+        partition_id: pid,
+        base_offset: base_offset,
+        timestamp: now_us,
+        count: stamped_h.message_count,
+        deduplicated: false,
+    };
+    return kboot_ddd::ok_err();
+}
+
 @kboot_ddd::CommandHandler("SendMessages")
 fn cmd_send_messages(db: const kboot_orm::Db&, data_dir: const u8[:],
                      enc: const crypto_kmq::EncryptionConfig&,
@@ -139,217 +277,52 @@ fn cmd_send_messages(db: const kboot_orm::Db&, data_dir: const u8[:],
                      msgs: const message_ctx::MessageList&, fsync_durable: bool,
                      now_us: u64, corr: const kboot_ddd::CorrelationContext&,
                      res_out: SendResult&) -> kboot_ddd::DomainError {
+    let _ = fsync_durable;
+    let _ = corr;
     if msgs.metas.len == 0 {
         return identity_ctx::err_iggy(identity_ctx::ERR_INVALID_MESSAGES_COUNT, "messages list cannot be empty");
     }
 
-    var uow = kboot_ddd::UnitOfWork { .. };
-    let _ = kboot_ddd::uow_begin(uow);
-    let eb = kboot_orm::db_begin(db);
-    if kboot_ddd::is_err(eb) { return eb; }
-
     var t = stream_ctx::TopicAggregate { .. };
-    let terr = topology_service::qry_get_topic(db, stream_id, topic_id, t);
-    if kboot_ddd::is_err(terr) { let _ = kboot_orm::db_rollback(db); return terr; }
+    let terr = topology_service::qry_get_topic_fast(db, stream_id, topic_id, t);
+    if kboot_ddd::is_err(terr) { return terr; }
 
-    // Fetch & advance rr_counter atomically when Balanced partitioning is used
     var rr_val: u64 = 0;
     if partitioning.kind == stream_ctx::PART_KIND_BALANCED {
-        let rst, _ = kboot_orm::db_prepare(db, "SELECT rr_counter FROM kmq_topics WHERE stream_id = ? AND topic_id = ?");
-        let _ = kboot_orm::sqlite_bind_int(rst, 1, t.stream_id);
-        let _ = kboot_orm::sqlite_bind_int(rst, 2, t.topic_id);
-        if kboot_orm::sqlite_step(rst) == kboot_orm::SQLITE_ROW {
-            rr_val = kboot_orm::sqlite_col_int(rst, 0) as! u64;
-        }
-        kboot_orm::sqlite_finalize(rst);
-        let up_rr, _ = kboot_orm::db_prepare(db, "UPDATE kmq_topics SET rr_counter = rr_counter + 1 WHERE stream_id = ? AND topic_id = ?");
-        let _ = kboot_orm::sqlite_bind_int(up_rr, 1, t.stream_id);
-        let _ = kboot_orm::sqlite_bind_int(up_rr, 2, t.topic_id);
-        let _ = kboot_orm::sqlite_step(up_rr);
-        kboot_orm::sqlite_finalize(up_rr);
+        rr_val = resolve_rr_counter(db, t.stream_id, t.topic_id);
     }
 
     let pid, perr = stream_ctx::select_partition(partitioning, t.partitions_count, rr_val);
-    if kboot_ddd::is_err(perr) { let _ = kboot_orm::db_rollback(db); return perr; }
+    if kboot_ddd::is_err(perr) { return perr; }
 
-    // Idempotent producer epoch fencing & sequence deduplication
     let is_idemp = (flags & message_ctx::BATCH_FLAG_PRODUCER) != 0 && producer_id > 0;
     if is_idemp {
-        let pst, _ = kboot_orm::db_prepare(db,
-            "SELECT epoch, last_sequence, last_base_offset, last_msg_count FROM kmq_producer_state WHERE stream_id = ? AND topic_id = ? AND partition_id = ? AND producer_id = ?");
-        let _ = kboot_orm::sqlite_bind_int(pst, 1, t.stream_id);
-        let _ = kboot_orm::sqlite_bind_int(pst, 2, t.topic_id);
-        let _ = kboot_orm::sqlite_bind_int(pst, 3, pid);
-        let _ = kboot_orm::sqlite_bind_int(pst, 4, producer_id as! i64);
-        var has_ps = false;
-        var ps = message_ctx::ProducerEpochState { producer_id: producer_id, .. };
-        if kboot_orm::sqlite_step(pst) == kboot_orm::SQLITE_ROW {
-            has_ps = true;
-            ps.epoch = kboot_orm::sqlite_col_int(pst, 0) as! u16;
-            ps.last_sequence = kboot_orm::sqlite_col_int(pst, 1);
-            ps.last_base_offset = kboot_orm::sqlite_col_int(pst, 2) as! u64;
-            ps.last_msg_count = kboot_orm::sqlite_col_int(pst, 3) as! u32;
-        }
-        kboot_orm::sqlite_finalize(pst);
-
-        let decision = message_ctx::check_producer_sequence(ps, has_ps, epoch, base_seq);
-        if decision == message_ctx::DEDUP_ZOMBIE_EPOCH {
-            let _ = kboot_orm::db_rollback(db);
-            return identity_ctx::err_iggy(identity_ctx::ERR_INVALID_OFFSET, "zombie producer epoch fenced");
-        }
-        if decision == message_ctx::DEDUP_OUT_OF_ORDER {
-            let _ = kboot_orm::db_rollback(db);
-            return identity_ctx::err_iggy(identity_ctx::ERR_INVALID_OFFSET, "out-of-order producer sequence");
-        }
-        if decision == message_ctx::DEDUP_DUPLICATE {
-            let _ = kboot_orm::db_rollback(db);
-            res_out = SendResult {
-                partition_id: pid,
-                base_offset: ps.last_base_offset,
-                timestamp: now_us,
-                count: ps.last_msg_count,
-                deduplicated: true,
-            };
-            return kboot_ddd::ok_err();
-        }
+        var ierr = kboot_ddd::ok_err();
+        let ic = check_idemp_producer(db, t.stream_id, t.topic_id, pid, producer_id,
+            epoch, base_seq, now_us, res_out, ierr);
+        if ic < 0 { return ierr; }
+        if ic > 0 { return kboot_ddd::ok_err(); }
     }
 
-    // Load partition current_offset & has_messages inside BEGIN IMMEDIATE
-    let qpart, _ = kboot_orm::db_prepare(db,
-        "SELECT current_offset, has_messages, size_bytes, messages_count FROM kmq_partitions WHERE stream_id = ? AND topic_id = ? AND partition_id = ?");
-    let _ = kboot_orm::sqlite_bind_int(qpart, 1, t.stream_id);
-    let _ = kboot_orm::sqlite_bind_int(qpart, 2, t.topic_id);
-    let _ = kboot_orm::sqlite_bind_int(qpart, 3, pid);
-    if kboot_orm::sqlite_step(qpart) != kboot_orm::SQLITE_ROW {
-        kboot_orm::sqlite_finalize(qpart);
-        let _ = kboot_orm::db_rollback(db);
+    let slot = hot_engine::load_or_get_partition(db, data_dir, t, pid);
+    if slot < 0 {
         return identity_ctx::err_iggy(identity_ctx::ERR_PARTITION_NOT_FOUND, "partition not found");
     }
-    let cur_off = kboot_orm::sqlite_col_int(qpart, 0) as! u64;
-    let has_msgs = kboot_orm::sqlite_col_int(qpart, 1) != 0;
-    kboot_orm::sqlite_finalize(qpart);
-
-    let base_offset: u64 = if has_msgs { cur_off + 1 } else { 0 };
+    let base_offset = hot_engine::slot_next_base_offset(slot);
     let msg_cnt: u32 = msgs.metas.len as! u32;
-    let end_offset: u64 = base_offset + msg_cnt - 1;
 
     var batch_bytes: u8[>..] = [];
     let berr = message_ctx::build_canonical_batch(pid, base_offset, now_us, producer_id, epoch, base_seq, flags, msgs, batch_bytes);
-    if kboot_ddd::is_err(berr) { let _ = kboot_orm::db_rollback(db); return berr; }
-
-    // Enforce max_topic_size if configured
-    if t.max_topic_size > 0 && (t.size_bytes + (batch_bytes.len as u64)) > t.max_topic_size {
-        let _ = kboot_orm::db_rollback(db);
-        return identity_ctx::err_iggy(identity_ctx::ERR_MAX_TOPIC_SIZE_EXCEEDED, "max_topic_size exceeded");
-    }
-
-    // Load active (unsealed) segment for this partition
-    let qseg, _ = kboot_orm::db_prepare(db,
-        "SELECT start_offset, size_bytes FROM kmq_segments WHERE stream_id = ? AND topic_id = ? AND partition_id = ? AND sealed = 0 ORDER BY start_offset DESC LIMIT 1");
-    let _ = kboot_orm::sqlite_bind_int(qseg, 1, t.stream_id);
-    let _ = kboot_orm::sqlite_bind_int(qseg, 2, t.topic_id);
-    let _ = kboot_orm::sqlite_bind_int(qseg, 3, pid);
-    var seg_start: u64 = base_offset;
-    var seg_size: u64 = 0;
-    var has_seg = false;
-    if kboot_orm::sqlite_step(qseg) == kboot_orm::SQLITE_ROW {
-        has_seg = true;
-        seg_start = kboot_orm::sqlite_col_int(qseg, 0) as! u64;
-        seg_size = kboot_orm::sqlite_col_int(qseg, 1) as! u64;
-    }
-    kboot_orm::sqlite_finalize(qseg);
-
-    var rolled = false;
-    if !has_seg {
-        let ins, _ = kboot_orm::db_prepare(db,
-            "INSERT INTO kmq_segments (stream_id, topic_id, partition_id, start_offset, end_offset, size_bytes, messages_count, sealed, last_timestamp_us) VALUES (?, ?, ?, ?, ?, 0, 0, 0, ?)");
-        let _ = kboot_orm::sqlite_bind_int(ins, 1, t.stream_id);
-        let _ = kboot_orm::sqlite_bind_int(ins, 2, t.topic_id);
-        let _ = kboot_orm::sqlite_bind_int(ins, 3, pid);
-        let _ = kboot_orm::sqlite_bind_int(ins, 4, base_offset as! i64);
-        let _ = kboot_orm::sqlite_bind_int(ins, 5, base_offset as! i64);
-        let _ = kboot_orm::sqlite_bind_int(ins, 6, now_us as! i64);
-        let _ = kboot_orm::sqlite_step(ins);
-        kboot_orm::sqlite_finalize(ins);
-        seg_start = base_offset;
-        seg_size = 0;
-    } else if stream_ctx::should_roll_segment(seg_size, batch_bytes.len as u64, t.segment_max_bytes) {
-        // Seal old active segment & open a fresh active segment starting at base_offset
-        let seal_st, _ = kboot_orm::db_prepare(db,
-            "UPDATE kmq_segments SET sealed = 1 WHERE stream_id = ? AND topic_id = ? AND partition_id = ? AND start_offset = ?");
-        let _ = kboot_orm::sqlite_bind_int(seal_st, 1, t.stream_id);
-        let _ = kboot_orm::sqlite_bind_int(seal_st, 2, t.topic_id);
-        let _ = kboot_orm::sqlite_bind_int(seal_st, 3, pid);
-        let _ = kboot_orm::sqlite_bind_int(seal_st, 4, seg_start as! i64);
-        let _ = kboot_orm::sqlite_step(seal_st);
-        kboot_orm::sqlite_finalize(seal_st);
-
-        let new_st, _ = kboot_orm::db_prepare(db,
-            "INSERT INTO kmq_segments (stream_id, topic_id, partition_id, start_offset, end_offset, size_bytes, messages_count, sealed, last_timestamp_us) VALUES (?, ?, ?, ?, ?, 0, 0, 0, ?)");
-        let _ = kboot_orm::sqlite_bind_int(new_st, 1, t.stream_id);
-        let _ = kboot_orm::sqlite_bind_int(new_st, 2, t.topic_id);
-        let _ = kboot_orm::sqlite_bind_int(new_st, 3, pid);
-        let _ = kboot_orm::sqlite_bind_int(new_st, 4, base_offset as! i64);
-        let _ = kboot_orm::sqlite_bind_int(new_st, 5, base_offset as! i64);
-        let _ = kboot_orm::sqlite_bind_int(new_st, 6, now_us as! i64);
-        let _ = kboot_orm::sqlite_step(new_st);
-        kboot_orm::sqlite_finalize(new_st);
-
-        seg_start = base_offset;
-        seg_size = 0;
-        rolled = true;
-    }
+    if kboot_ddd::is_err(berr) { return berr; }
 
     var written: u64 = 0;
-    let aerr = segment_store::append_batch(data_dir, t.stream_id, t.topic_id, pid,
-        seg_start, seg_size, base_offset, now_us, batch_bytes[..], enc, fsync_durable, written);
-    if kboot_ddd::is_err(aerr) { let _ = kboot_orm::db_rollback(db); return aerr; }
-
-    // Update segment & partition accounting atomically
-    let useg, _ = kboot_orm::db_prepare(db,
-        "UPDATE kmq_segments SET end_offset = ?, size_bytes = size_bytes + ?, messages_count = messages_count + ?, last_timestamp_us = ? WHERE stream_id = ? AND topic_id = ? AND partition_id = ? AND start_offset = ?");
-    let _ = kboot_orm::sqlite_bind_int(useg, 1, end_offset as! i64);
-    let _ = kboot_orm::sqlite_bind_int(useg, 2, written as! i64);
-    let _ = kboot_orm::sqlite_bind_int(useg, 3, msg_cnt);
-    let _ = kboot_orm::sqlite_bind_int(useg, 4, now_us as! i64);
-    let _ = kboot_orm::sqlite_bind_int(useg, 5, t.stream_id);
-    let _ = kboot_orm::sqlite_bind_int(useg, 6, t.topic_id);
-    let _ = kboot_orm::sqlite_bind_int(useg, 7, pid);
-    let _ = kboot_orm::sqlite_bind_int(useg, 8, seg_start as! i64);
-    let _ = kboot_orm::sqlite_step(useg);
-    kboot_orm::sqlite_finalize(useg);
-
-    let upart, _ = kboot_orm::db_prepare(db,
-        "UPDATE kmq_partitions SET current_offset = ?, has_messages = 1, size_bytes = size_bytes + ?, messages_count = messages_count + ?, segments_count = segments_count + ? WHERE stream_id = ? AND topic_id = ? AND partition_id = ?");
-    let _ = kboot_orm::sqlite_bind_int(upart, 1, end_offset as! i64);
-    let _ = kboot_orm::sqlite_bind_int(upart, 2, written as! i64);
-    let _ = kboot_orm::sqlite_bind_int(upart, 3, msg_cnt);
-    let _ = kboot_orm::sqlite_bind_int(upart, 4, if rolled { 1 } else { 0 });
-    let _ = kboot_orm::sqlite_bind_int(upart, 5, t.stream_id);
-    let _ = kboot_orm::sqlite_bind_int(upart, 6, t.topic_id);
-    let _ = kboot_orm::sqlite_bind_int(upart, 7, pid);
-    let _ = kboot_orm::sqlite_step(upart);
-    kboot_orm::sqlite_finalize(upart);
+    let aerr = hot_engine::append_placed_batch(db, data_dir, slot, base_offset,
+        msg_cnt, now_us, batch_bytes[..], enc, written);
+    if kboot_ddd::is_err(aerr) { return aerr; }
 
     if is_idemp {
-        let ups, _ = kboot_orm::db_prepare(db,
-            "INSERT OR REPLACE INTO kmq_producer_state (stream_id, topic_id, partition_id, producer_id, epoch, last_sequence, last_base_offset, last_msg_count) VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
-        let _ = kboot_orm::sqlite_bind_int(ups, 1, t.stream_id);
-        let _ = kboot_orm::sqlite_bind_int(ups, 2, t.topic_id);
-        let _ = kboot_orm::sqlite_bind_int(ups, 3, pid);
-        let _ = kboot_orm::sqlite_bind_int(ups, 4, producer_id as! i64);
-        let _ = kboot_orm::sqlite_bind_int(ups, 5, epoch);
-        let _ = kboot_orm::sqlite_bind_int(ups, 6, base_seq);
-        let _ = kboot_orm::sqlite_bind_int(ups, 7, base_offset as! i64);
-        let _ = kboot_orm::sqlite_bind_int(ups, 8, msg_cnt);
-        let _ = kboot_orm::sqlite_step(ups);
-        kboot_orm::sqlite_finalize(ups);
+        store_idemp_producer(db, t.stream_id, t.topic_id, pid, producer_id, epoch, base_seq, base_offset, msg_cnt);
     }
-
-    var evs = kboot_ddd::EventCollector { .. };
-    let _ = kboot_ddd::uow_mark_dirty(uow);
-    let ec = schema::commit_uow(db, uow, evs);
-    if kboot_ddd::is_err(ec) { return ec; }
 
     bump_partition_notify();
     res_out = SendResult {
@@ -420,24 +393,15 @@ fn cmd_store_consumer_offset(db: const kboot_orm::Db&, consumer: const message_c
                              has_part_id: bool, partition_id: u32, offset: u64,
                              now_us: u64) -> kboot_ddd::DomainError {
     var t = stream_ctx::TopicAggregate { .. };
-    let terr = topology_service::qry_get_topic(db, stream_id, topic_id, t);
+    let terr = topology_service::qry_get_topic_fast(db, stream_id, topic_id, t);
     if kboot_ddd::is_err(terr) { return terr; }
 
     var pid: u32 = 0; var ckey: u8[>..] = [];
     let rerr = resolve_consumer_and_partition(db, t, consumer, client_id, claimed_gen, has_part_id, partition_id, pid, ckey);
     if kboot_ddd::is_err(rerr) { return rerr; }
 
-    let qpart, _ = kboot_orm::db_prepare(db,
-        "SELECT current_offset, has_messages FROM kmq_partitions WHERE stream_id = ? AND topic_id = ? AND partition_id = ?");
-    let _ = kboot_orm::sqlite_bind_int(qpart, 1, t.stream_id);
-    let _ = kboot_orm::sqlite_bind_int(qpart, 2, t.topic_id);
-    let _ = kboot_orm::sqlite_bind_int(qpart, 3, pid);
-    var cur_off: u64 = 0; var has_msgs = false;
-    if kboot_orm::sqlite_step(qpart) == kboot_orm::SQLITE_ROW {
-        cur_off = kboot_orm::sqlite_col_int(qpart, 0) as! u64;
-        has_msgs = kboot_orm::sqlite_col_int(qpart, 1) != 0;
-    }
-    kboot_orm::sqlite_finalize(qpart);
+    var cur_off: u64 = 0; var has_msgs = false; var inc_tmp: u64 = 0; var ogen_tmp: u64 = 0;
+    let _ = hot_engine::get_live_partition_head(db, t.stream_id, t.topic_id, pid, cur_off, has_msgs, inc_tmp, ogen_tmp);
 
     let verr = consumer_group_ctx::validate_consumer_offset_store(has_msgs, cur_off, offset);
     if kboot_ddd::is_err(verr) { return verr; }
@@ -465,23 +429,15 @@ fn qry_get_consumer_offset(db: const kboot_orm::Db&, consumer: const message_ctx
                            found_out: bool&, info_out: consumer_group_ctx::ConsumerOffsetInfo&) -> kboot_ddd::DomainError {
     found_out = false;
     var t = stream_ctx::TopicAggregate { .. };
-    let terr = topology_service::qry_get_topic(db, stream_id, topic_id, t);
+    let terr = topology_service::qry_get_topic_fast(db, stream_id, topic_id, t);
     if kboot_ddd::is_err(terr) { return terr; }
 
     var pid: u32 = 0; var ckey: u8[>..] = [];
     let rerr = resolve_consumer_and_partition(db, t, consumer, client_id, 0, has_part_id, partition_id, pid, ckey);
     if kboot_ddd::is_err(rerr) { return rerr; }
 
-    let qpart, _ = kboot_orm::db_prepare(db,
-        "SELECT current_offset FROM kmq_partitions WHERE stream_id = ? AND topic_id = ? AND partition_id = ?");
-    let _ = kboot_orm::sqlite_bind_int(qpart, 1, t.stream_id);
-    let _ = kboot_orm::sqlite_bind_int(qpart, 2, t.topic_id);
-    let _ = kboot_orm::sqlite_bind_int(qpart, 3, pid);
-    var cur_off: u64 = 0;
-    if kboot_orm::sqlite_step(qpart) == kboot_orm::SQLITE_ROW {
-        cur_off = kboot_orm::sqlite_col_int(qpart, 0) as! u64;
-    }
-    kboot_orm::sqlite_finalize(qpart);
+    var cur_off: u64 = 0; var has_m_tmp = false; var inc_tmp: u64 = 0; var ogen_tmp: u64 = 0;
+    let _ = hot_engine::get_live_partition_head(db, t.stream_id, t.topic_id, pid, cur_off, has_m_tmp, inc_tmp, ogen_tmp);
 
     let st, perr = kboot_orm::db_prepare(db,
         "SELECT stored_offset FROM kmq_consumer_offsets WHERE stream_id = ? AND topic_id = ? AND partition_id = ? AND consumer_kind = ? AND consumer_key = ?");
@@ -533,6 +489,83 @@ fn cmd_delete_consumer_offset(db: const kboot_orm::Db&, consumer: const message_
 // PollMessages & FetchMessages (All 7 Polling Strategies + Auto-Commit)
 // ---------------------------------------------------------------------------
 
+// Zero-copy TCP hot poll: tries to serve exact canonical batch straight from hot slab into `raw_batch_out`!
+// Returns 1 on direct zero-copy hit (0 decode, 0 re-encode, 0 re-hash!), 0 on miss (caller runs qry_poll_messages).
+fn try_poll_raw_fast(db: const kboot_orm::Db&, enc: const crypto_kmq::EncryptionConfig&,
+                     t: const stream_ctx::TopicAggregate&, consumer: const message_ctx::ConsumerRef&,
+                     has_part_id: bool, partition_id: u32,
+                     strategy: const message_ctx::PollingStrategy&, count: u32,
+                     auto_commit: bool, now_us: u64,
+                     res_out: PollResult&, raw_batch_out: u8[>..]&) -> i32 {
+    if enc.enabled || consumer.kind == message_ctx::CONSUMER_GROUP { return 0; }
+    if strategy.kind == message_ctx::POLL_TIMESTAMP || strategy.kind == message_ctx::POLL_NEXT { return 0; }
+    let pid = if has_part_id { partition_id } else { 0 };
+    if pid >= t.partitions_count { return 0; }
+    var cur_off: u64 = 0; var has_msgs = false; var inc: u64 = 0; var ogen: u64 = 0;
+    if !hot_engine::get_live_partition_head(db, t.stream_id, t.topic_id, pid, cur_off, has_msgs, inc, ogen) {
+        return 0;
+    }
+    if !has_msgs { return 0; }
+    let start_off, has_any = message_ctx::resolve_poll_start_offset(strategy, has_msgs, cur_off, false, 0, count);
+    if !has_any { return 0; }
+    let max_c: u32 = if count == 0 { 1000 } else { count };
+    var c_off: u64 = 0; var c_inc: u64 = 0; var c_ogen: u64 = 0; var mcnt: u32 = 0; var cnext: u64 = 0;
+    if hot_engine::try_poll_hot_raw_batch(db, t.stream_id, t.topic_id, pid, start_off, max_c, enc,
+            c_off, c_inc, c_ogen, mcnt, cnext, raw_batch_out) != 1 {
+        return 0;
+    }
+    var m_view: u32 = 0; var m_op: u64 = 0; var m_cm: u64 = 0;
+    schema::read_meta_view_op(db, m_view, m_op, m_cm);
+    res_out = PollResult {
+        ctx: message_ctx::PartitionContext { incarnation: c_inc, owner_generation: c_ogen, metadata_op: m_op },
+        partition_id: pid,
+        current_offset: c_off,
+        count: mcnt,
+        chain_next_offset: cnext,
+    };
+    if auto_commit && mcnt > 0 {
+        var ckey: u8[>..] = [];
+        consumer_key_str(consumer, 0, ckey);
+        let last_off = cnext - 1;
+        let st, _ = kboot_orm::db_prepare(db,
+            "INSERT OR REPLACE INTO kmq_consumer_offsets (stream_id, topic_id, partition_id, consumer_kind, consumer_key, stored_offset, updated_at_us) VALUES (?, ?, ?, ?, ?, ?, ?)");
+        let _ = kboot_orm::sqlite_bind_int(st, 1, t.stream_id);
+        let _ = kboot_orm::sqlite_bind_int(st, 2, t.topic_id);
+        let _ = kboot_orm::sqlite_bind_int(st, 3, pid);
+        let _ = kboot_orm::sqlite_bind_int(st, 4, consumer.kind);
+        let _ = kboot_orm::sqlite_bind_text(st, 5, ckey[..]);
+        let _ = kboot_orm::sqlite_bind_int(st, 6, last_off as! i64);
+        let _ = kboot_orm::sqlite_bind_int(st, 7, now_us as! i64);
+        let _ = kboot_orm::sqlite_step(st);
+        kboot_orm::sqlite_finalize(st);
+    }
+    return 1;
+}
+
+// Fast HTTP JSON hot poll: formats JSON + SIMD Base64 directly from hot slab with ZERO MessageList copy!
+// Returns 1 on hit (out_json populated), 0 on miss.
+fn try_poll_http_json_fast(db: const kboot_orm::Db&, enc: const crypto_kmq::EncryptionConfig&,
+                           t: const stream_ctx::TopicAggregate&,
+                           has_part_id: bool, partition_id: u32,
+                           strategy: const message_ctx::PollingStrategy&, count: u32,
+                           out_json: u8[>..]&) -> i32 {
+    if enc.enabled { return 0; }
+    if strategy.kind == message_ctx::POLL_TIMESTAMP || strategy.kind == message_ctx::POLL_NEXT { return 0; }
+    let pid = if has_part_id { partition_id } else { 0 };
+    if pid >= t.partitions_count { return 0; }
+    var cur_off: u64 = 0; var has_msgs = false; var inc: u64 = 0; var ogen: u64 = 0;
+    if !hot_engine::get_live_partition_head(db, t.stream_id, t.topic_id, pid, cur_off, has_msgs, inc, ogen) {
+        return 0;
+    }
+    if !has_msgs { return 0; }
+    let start_off, has_any = message_ctx::resolve_poll_start_offset(strategy, has_msgs, cur_off, false, 0, count);
+    if !has_any { return 0; }
+    let max_c: u32 = if count == 0 { 1000 } else { count };
+    var m_view: u32 = 0; var m_op: u64 = 0; var m_cm: u64 = 0;
+    schema::read_meta_view_op(db, m_view, m_op, m_cm);
+    return hot_engine::try_poll_hot_http_json(db, t.stream_id, t.topic_id, pid, start_off, max_c, m_op, enc, out_json);
+}
+
 @kboot_ddd::QueryHandler("PollMessages")
 fn qry_poll_messages(db: const kboot_orm::Db&, data_dir: const u8[:],
                      enc: const crypto_kmq::EncryptionConfig&,
@@ -546,27 +579,17 @@ fn qry_poll_messages(db: const kboot_orm::Db&, data_dir: const u8[:],
                      res_out: PollResult&, msgs_out: message_ctx::MessageList&) -> kboot_ddd::DomainError {
     message_ctx::msg_list_clear(msgs_out);
     var t = stream_ctx::TopicAggregate { .. };
-    let terr = topology_service::qry_get_topic(db, stream_id, topic_id, t);
+    let terr = topology_service::qry_get_topic_fast(db, stream_id, topic_id, t);
     if kboot_ddd::is_err(terr) { return terr; }
 
     var pid: u32 = 0; var ckey: u8[>..] = [];
     let rerr = resolve_consumer_and_partition(db, t, consumer, client_id, claimed_gen, has_part_id, partition_id, pid, ckey);
     if kboot_ddd::is_err(rerr) { return rerr; }
 
-    let qpart, _ = kboot_orm::db_prepare(db,
-        "SELECT current_offset, has_messages, incarnation, owner_generation FROM kmq_partitions WHERE stream_id = ? AND topic_id = ? AND partition_id = ?");
-    let _ = kboot_orm::sqlite_bind_int(qpart, 1, t.stream_id);
-    let _ = kboot_orm::sqlite_bind_int(qpart, 2, t.topic_id);
-    let _ = kboot_orm::sqlite_bind_int(qpart, 3, pid);
-    if kboot_orm::sqlite_step(qpart) != kboot_orm::SQLITE_ROW {
-        kboot_orm::sqlite_finalize(qpart);
+    var cur_off: u64 = 0; var has_msgs = false; var inc: u64 = 0; var ogen: u64 = 0;
+    if !hot_engine::get_live_partition_head(db, t.stream_id, t.topic_id, pid, cur_off, has_msgs, inc, ogen) {
         return identity_ctx::err_iggy(identity_ctx::ERR_PARTITION_NOT_FOUND, "partition not found");
     }
-    let cur_off = kboot_orm::sqlite_col_int(qpart, 0) as! u64;
-    let has_msgs = kboot_orm::sqlite_col_int(qpart, 1) != 0;
-    let inc = kboot_orm::sqlite_col_int(qpart, 2) as! u64;
-    let ogen = kboot_orm::sqlite_col_int(qpart, 3) as! u64;
-    kboot_orm::sqlite_finalize(qpart);
 
     var m_view: u32 = 0; var m_op: u64 = 0; var m_cm: u64 = 0;
     schema::read_meta_view_op(db, m_view, m_op, m_cm);
@@ -604,28 +627,38 @@ fn qry_poll_messages(db: const kboot_orm::Db&, data_dir: const u8[:],
         start_off = so;
     }
 
-    // List candidate segments in order
-    let qsegs, _ = kboot_orm::db_prepare(db,
-        "SELECT start_offset, end_offset FROM kmq_segments WHERE stream_id = ? AND topic_id = ? AND partition_id = ? ORDER BY start_offset ASC");
-    let _ = kboot_orm::sqlite_bind_int(qsegs, 1, t.stream_id);
-    let _ = kboot_orm::sqlite_bind_int(qsegs, 2, t.topic_id);
-    let _ = kboot_orm::sqlite_bind_int(qsegs, 3, pid);
-    var seg_starts: u64[>..] = [];
-    var seg_ends: u64[>..] = [];
-    while kboot_orm::sqlite_step(qsegs) == kboot_orm::SQLITE_ROW {
-        seg_starts.push(kboot_orm::sqlite_col_int(qsegs, 0) as! u64);
-        seg_ends.push(kboot_orm::sqlite_col_int(qsegs, 1) as! u64);
-    }
-    kboot_orm::sqlite_finalize(qsegs);
-
     let max_c: u32 = if count == 0 { 1000 } else { count };
-    for i in seg_starts.len {
-        if (msgs_out.metas.len as! u32) >= max_c { break; }
-        if !use_ts && seg_ends[i] < start_off && i + 1 < seg_starts.len { continue; }
-        let rem = max_c - (msgs_out.metas.len as! u32);
-        let rseg_err = segment_store::read_segment_messages(data_dir, t.stream_id, t.topic_id, pid,
-            seg_starts[i], start_off, use_ts, strategy.value, rem, enc, msgs_out);
-        if kboot_ddd::is_err(rseg_err) { return rseg_err; }
+    var served_hot = false;
+    if !use_ts {
+        if hot_engine::try_poll_hot_messages(db, t.stream_id, t.topic_id, pid, start_off, max_c, enc, msgs_out) == 1 {
+            served_hot = true;
+        }
+    }
+
+    if !served_hot {
+        hot_engine::flush_partition(db, t.stream_id, t.topic_id, pid);
+        // List candidate segments in order
+        let qsegs, _ = kboot_orm::db_prepare(db,
+            "SELECT start_offset, end_offset FROM kmq_segments WHERE stream_id = ? AND topic_id = ? AND partition_id = ? ORDER BY start_offset ASC");
+        let _ = kboot_orm::sqlite_bind_int(qsegs, 1, t.stream_id);
+        let _ = kboot_orm::sqlite_bind_int(qsegs, 2, t.topic_id);
+        let _ = kboot_orm::sqlite_bind_int(qsegs, 3, pid);
+        var seg_starts: u64[>..] = [];
+        var seg_ends: u64[>..] = [];
+        while kboot_orm::sqlite_step(qsegs) == kboot_orm::SQLITE_ROW {
+            seg_starts.push(kboot_orm::sqlite_col_int(qsegs, 0) as! u64);
+            seg_ends.push(kboot_orm::sqlite_col_int(qsegs, 1) as! u64);
+        }
+        kboot_orm::sqlite_finalize(qsegs);
+
+        for i in seg_starts.len {
+            if (msgs_out.metas.len as! u32) >= max_c { break; }
+            if !use_ts && seg_ends[i] < start_off && i + 1 < seg_starts.len { continue; }
+            let rem = max_c - (msgs_out.metas.len as! u32);
+            let rseg_err = segment_store::read_segment_messages(data_dir, t.stream_id, t.topic_id, pid,
+                seg_starts[i], start_off, use_ts, strategy.value, rem, enc, msgs_out);
+            if kboot_ddd::is_err(rseg_err) { return rseg_err; }
+        }
     }
 
     res_out.count = msgs_out.metas.len as! u32;

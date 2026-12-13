@@ -13,6 +13,7 @@ import src.domain.cluster_ctx;
 import src.domain.wire_ctx;
 import src.infrastructure.crypto_kmq;
 import src.infrastructure.schema;
+import src.infrastructure.hot_engine;
 
 fn col_str(stmt: u64, col: i32, out: u8[>..]&) {
     out.clear();
@@ -68,6 +69,9 @@ let USER_COLS: const u8[:] = "user_id, agg_id, username, password_hash, status, 
 @kboot_ddd::QueryHandler("GetUserById")
 fn qry_get_user_by_id(db: const kboot_orm::Db&, user_id: u32,
                       out: identity_ctx::UserAggregate&) -> bool, kboot_ddd::DomainError {
+    if hot_engine::lookup_user_cache(db, user_id, out) {
+        return true, kboot_ddd::ok_err();
+    }
     var sql: u8[>..] = [];
     format(sql, "SELECT ", USER_COLS, " FROM kmq_users WHERE user_id = ?");
     let st, err = kboot_orm::db_prepare(db, sql[..]);
@@ -79,6 +83,7 @@ fn qry_get_user_by_id(db: const kboot_orm::Db&, user_id: u32,
     }
     out = read_user_row(st);
     kboot_orm::sqlite_finalize(st);
+    hot_engine::put_user_cache(db, out);
     return true, kboot_ddd::ok_err();
 }
 
@@ -266,6 +271,7 @@ fn cmd_create_user(db: const kboot_orm::Db&, username: const u8[:], password: co
     let _ = kboot_ddd::uow_mark_dirty(uow);
     let ec = schema::commit_uow(db, uow, evs);
     if kboot_ddd::is_err(ec) { return ec; }
+    hot_engine::invalidate_auth_cache();
     out = u;
     return kboot_ddd::ok_err();
 }
@@ -299,7 +305,9 @@ fn cmd_delete_user(db: const kboot_orm::Db&, id: const stream_ctx::Identifier&,
     var evs = kboot_ddd::EventCollector { .. };
     let _ = kboot_ddd::collector_record(evs, "identity.user_deleted", "User", u.meta, corr, "{}");
     let _ = kboot_ddd::uow_mark_dirty(uow);
-    return schema::commit_uow(db, uow, evs);
+    let ec = schema::commit_uow(db, uow, evs);
+    if !kboot_ddd::is_err(ec) { hot_engine::invalidate_auth_cache(); }
+    return ec;
 }
 
 @kboot_ddd::CommandHandler("UpdateUser")
@@ -345,7 +353,9 @@ fn cmd_update_user(db: const kboot_orm::Db&, id: const stream_ctx::Identifier&,
     var evs = kboot_ddd::EventCollector { .. };
     let _ = kboot_ddd::collector_record(evs, "identity.user_updated", "User", u.meta, corr, "{}");
     let _ = kboot_ddd::uow_mark_dirty(uow);
-    return schema::commit_uow(db, uow, evs);
+    let ec = schema::commit_uow(db, uow, evs);
+    if !kboot_ddd::is_err(ec) { hot_engine::invalidate_auth_cache(); }
+    return ec;
 }
 
 @kboot_ddd::CommandHandler("UpdatePermissions")
@@ -377,7 +387,9 @@ fn cmd_update_permissions(db: const kboot_orm::Db&, id: const stream_ctx::Identi
     if kboot_ddd::is_err(eop) { let _ = kboot_orm::db_rollback(db); return eop; }
     var evs = kboot_ddd::EventCollector { .. };
     let _ = kboot_ddd::uow_mark_dirty(uow);
-    return schema::commit_uow(db, uow, evs);
+    let ec = schema::commit_uow(db, uow, evs);
+    if !kboot_ddd::is_err(ec) { hot_engine::invalidate_auth_cache(); }
+    return ec;
 }
 
 @kboot_ddd::CommandHandler("ChangePassword")
@@ -417,7 +429,9 @@ fn cmd_change_password(db: const kboot_orm::Db&, id: const stream_ctx::Identifie
     var evs = kboot_ddd::EventCollector { .. };
     let _ = kboot_ddd::collector_record(evs, "identity.password_changed", "User", u.meta, corr, "{}");
     let _ = kboot_ddd::uow_mark_dirty(uow);
-    return schema::commit_uow(db, uow, evs);
+    let ec = schema::commit_uow(db, uow, evs);
+    if !kboot_ddd::is_err(ec) { hot_engine::invalidate_auth_cache(); }
+    return ec;
 }
 
 // ---------------------------------------------------------------------------
@@ -452,9 +466,13 @@ fn is_jwt_revoked(db: const kboot_orm::Db&, jti: const u8[:]) -> bool {
 }
 
 // Anchored in AuthJwtPatAndRbacSafety.tla (`RevokedOrExpiredJwtNeverAuthenticates`, `InactiveUserNeverAuthenticates`).
+// Anchored in HotCacheCoherencyAndLogRecovery.tla (`AuthCacheInvalidatedOnRevocation`).
 @kboot_ddd::QueryHandler("AuthenticateJwt")
 fn qry_authenticate_jwt(db: const kboot_orm::Db&, token: const u8[:], jwt_secret: const u8[:],
                         now_sec: i64, user_out: identity_ctx::UserAggregate&) -> kboot_ddd::DomainError {
+    if hot_engine::lookup_jwt_cache(db, token, now_sec, user_out) {
+        return kboot_ddd::ok_err();
+    }
     var claims = crypto_kmq::JwtClaims { .. };
     let verr = crypto_kmq::jwt_verify(token, jwt_secret, now_sec, claims);
     if kboot_ddd::is_err(verr) { return verr; }
@@ -470,6 +488,7 @@ fn qry_authenticate_jwt(db: const kboot_orm::Db&, token: const u8[:], jwt_secret
     if claims.access_revision != u.access_revision {
         return identity_ctx::err_iggy(identity_ctx::ERR_INVALID_JWT, "jwt access revision invalidated");
     }
+    hot_engine::put_jwt_cache(db, token, claims.exp, u);
     user_out = u;
     return kboot_ddd::ok_err();
 }
@@ -486,6 +505,7 @@ fn cmd_logout_jwt(db: const kboot_orm::Db&, token: const u8[:], jwt_secret: cons
     let _ = kboot_orm::sqlite_bind_int(st, 2, claims.exp);
     let _ = kboot_orm::sqlite_step(st);
     kboot_orm::sqlite_finalize(st);
+    hot_engine::invalidate_auth_cache();
     return kboot_ddd::ok_err();
 }
 

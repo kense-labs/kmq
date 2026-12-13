@@ -23,6 +23,7 @@ import src.domain.wire_ctx;
 import src.infrastructure.crypto_kmq;
 import src.infrastructure.schema;
 import src.infrastructure.segment_store;
+import src.infrastructure.hot_engine;
 import src.infrastructure.net_transport;
 import src.infrastructure.vsr_replicator;
 import src.application.identity_service;
@@ -33,7 +34,7 @@ import src.interfaces.http_router;
 import src.interfaces.binary_router;
 import src.interfaces.client_sdk;
 
-let VERSION: const u8[:] = "v0.12.5-kmq (100% Pure-K Equivalent of Apache Iggy · 4-Layer KBoot DDD · Multi-Node VSR + TCP/WS + HTTP REST + Pure-K TLS 1.3 · 9 TLA+ Specs)";
+let VERSION: const u8[:] = "v0.12.5-kmq (100% Pure-K Equivalent of Apache Iggy · 4-Layer KBoot DDD · Hot Zero-Copy Engine · Multi-Node VSR + TCP/WS + HTTP REST + Pure-K TLS 1.3 · 11 TLA+ Specs)";
 
 // Command indices
 let CMD_ROOT: i64           = 0;
@@ -133,14 +134,49 @@ var g_defer_sess: binary_router::BinarySession[64] = [binary_router::BinarySessi
 // Async Multi-Protocol Workers (HTTP/1.1, TLS 1.3 HTTPS, TCP VSR, WebSocket VSR)
 // ---------------------------------------------------------------------------
 
+// Synchronous non-blocking read + 2ms kernel raw_poll fast-wait (0 coroutine alloc, 0 scheduler yield on hot bursts).
+// Returns >0 bytes read, 0 on EOF, -1 on error, -2 on idle (>2ms, caller should park in net::read_async).
+fn try_read_hot(fd: i64, out: u8[>..]&, max: i64) -> i64 {
+    let n0 = net::read_some(fd, out, max);
+    if n0 != -2 { return n0; }
+    var eintr: i32 = 0;
+    let r = net::raw_poll((fd - 1) as! u64, 1, 2, eintr);
+    if r > 0 {
+        return net::read_some(fd, out, max);
+    }
+    return -2;
+}
+
+// Synchronous optimistic write fast-path (0 coroutine alloc, 0 scheduler yield when socket buffer accepts full reply).
+// Returns bytes written >= 0 (caller finishes remainder via write_chunked_async if < data.len), or -1 on error.
+fn try_write_hot(fd: i64, data: const u8[:]) -> i64 {
+    var off: i64 = 0;
+    while off < data.len {
+        let nw = net::write_some(fd, data[off..]);
+        if nw > 0 {
+            off += nw;
+            continue;
+        }
+        if nw == -2 { return off; }
+        return -1;
+    }
+    return off;
+}
+
 async fn write_chunked_async(fd: i64, data: const u8[:], timeout_ms: i32) -> bool {
     var off: i64 = 0;
     while off < data.len {
-        let rem = data.len - off;
-        let take = if rem > 16384 { 16384 } else { rem };
-        let nw = await net::write_async(fd, data[off..off + take], timeout_ms);
-        if nw <= 0 { return false; }
-        off += nw;
+        let nw = net::write_some(fd, data[off..]);
+        if nw > 0 {
+            off += nw;
+            continue;
+        }
+        if nw == -2 {
+            let ready = await net::wait_writable_async(fd, timeout_ms);
+            if ready <= 0 { return false; }
+            continue;
+        }
+        return false;
     }
     return true;
 }
@@ -156,11 +192,14 @@ async fn tls_write_chunked_async(fd: i64, ch: crypto_tls::Channel&, data: const 
     return true;
 }
 
-fn process_http_frame(db: const kboot_orm::Db&, rbuf: u8[>..]&, wbuf: u8[>..]&, want_close: bool&) -> i32 {
-    var req = kboot_http::Request { .. };
+fn process_http_frame(db: const kboot_orm::Db&, rbuf: u8[>..]&, wbuf: u8[>..]&,
+                      req: kboot_http::Request&, resp: kboot_http::Response&, want_close: bool&) -> i32 {
     let parsed = net_transport::try_parse_http_request(rbuf, req, want_close);
     if parsed <= 0 { return parsed; }
-    var resp = kboot_http::Response { .. };
+    resp.status = 200;
+    resp.content_type = "";
+    resp.headers.clear();
+    resp.body.clear();
     http_router::dispatch(g_srv_ctx, db, req, resp);
     let ka = !want_close && !is_cancelled();
     net_transport::format_http_response(req.method[..] == "HEAD", resp, ka, wbuf);
@@ -169,22 +208,32 @@ fn process_http_frame(db: const kboot_orm::Db&, rbuf: u8[>..]&, wbuf: u8[>..]&, 
 
 async fn handle_http_conn(fd: i64, db: kboot_orm::Db) {
     defer net::close(fd);
+    let _ = net::raw_set_nodelay((fd - 1) as! u64, true);
     let _ = net::raw_set_nonblock((fd - 1) as! u64, true);
     var rbuf: u8[>..] = [];
     var wbuf: u8[>..] = [];
+    var req = kboot_http::Request { .. };
+    var resp = kboot_http::Response { .. };
     while !is_cancelled() {
         var want_close = false;
-        var parsed = process_http_frame(db, rbuf, wbuf, want_close);
+        var parsed = process_http_frame(db, rbuf, wbuf, req, resp, want_close);
         while parsed == 0 {
-            let n = await net::read_async(fd, rbuf, 65536, 30000);
+            var n = try_read_hot(fd, rbuf, 1048576);
+            if n == -2 {
+                n = await net::read_async(fd, rbuf, 1048576, 30000);
+            }
             if n <= 0 { return; }
-            parsed = process_http_frame(db, rbuf, wbuf, want_close);
+            parsed = process_http_frame(db, rbuf, wbuf, req, resp, want_close);
         }
         if parsed < 0 {
             let _ = await net::write_async(fd, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", 5000);
             return;
         }
-        if !(await write_chunked_async(fd, wbuf[..], 30000)) { return; }
+        let sent = try_write_hot(fd, wbuf[..]);
+        if sent < 0 { return; }
+        if sent < wbuf.len {
+            if !(await write_chunked_async(fd, wbuf[sent..], 30000)) { return; }
+        }
         if want_close || is_cancelled() { return; }
     }
 }
@@ -192,6 +241,7 @@ async fn handle_http_conn(fd: i64, db: kboot_orm::Db) {
 async fn handle_tls_conn(fd: i64, db: kboot_orm::Db,
                          srv_der: const u8[:], srv_key: const u8[:], ca_der: const u8[:]) {
     defer net::close(fd);
+    let _ = net::raw_set_nodelay((fd - 1) as! u64, true);
     let _ = net::raw_set_nonblock((fd - 1) as! u64, true);
     var ch = crypto_tls::Channel { .. };
     var cli_cn: u8[>..] = []; var cli_org: u8[>..] = [];
@@ -199,12 +249,14 @@ async fn handle_tls_conn(fd: i64, db: kboot_orm::Db,
         return;
     }
     var rbuf: u8[>..] = []; var wbuf: u8[>..] = [];
+    var req = kboot_http::Request { .. };
+    var resp = kboot_http::Response { .. };
     while !is_cancelled() {
         var want_close = false;
-        var parsed = process_http_frame(db, rbuf, wbuf, want_close);
+        var parsed = process_http_frame(db, rbuf, wbuf, req, resp, want_close);
         while parsed == 0 {
             if !(await crypto_tls::receive_app_async(fd, ch, rbuf, 30000)) { return; }
-            parsed = process_http_frame(db, rbuf, wbuf, want_close);
+            parsed = process_http_frame(db, rbuf, wbuf, req, resp, want_close);
         }
         if parsed < 0 { break; }
         if !(await tls_write_chunked_async(fd, ch, wbuf[..])) { break; }
@@ -263,15 +315,16 @@ fn finish_deferred_slot(db: const kboot_orm::Db&, slot: i64, cancelled: bool, ou
 }
 
 fn dispatch_vsr_step(db: const kboot_orm::Db&, sess: binary_router::BinarySession&,
-                     rbuf: u8[>..]&, wbuf: u8[>..]&, defer_slot: i64&, defer_wait_ms: i64&) -> i32 {
+                     rbuf: u8[>..]&, rpos: i64&, wbuf: u8[>..]&, defer_slot: i64&, defer_wait_ms: i64&) -> i32 {
     defer_slot = -1;
     defer_wait_ms = 0;
     var hdr = wire_ctx::VsrRequestHeader { .. };
-    var body: u8[>..] = [];
-    let got = net_transport::try_extract_vsr_frame(rbuf, hdr, body);
+    var bstart: i64 = 0; var bend: i64 = 0;
+    let got = net_transport::try_peek_vsr_frame(rbuf[..], rpos, hdr, bstart, bend);
     if got <= 0 { return got; }
     var dspec = binary_router::DeferredPollSpec { .. };
-    binary_router::dispatch(g_srv_ctx, db, sess, hdr, body[..], wbuf, dspec);
+    binary_router::dispatch_mut(g_srv_ctx, db, sess, hdr, rbuf[bstart..bend], wbuf, dspec);
+    net_transport::consume_buf_cursor(rbuf, rpos, bend);
     if dspec.active && dspec.slot >= 0 && dspec.slot < 64 {
         g_defer_specs[dspec.slot] = dspec;
         g_defer_sess[dspec.slot] = sess;
@@ -283,20 +336,25 @@ fn dispatch_vsr_step(db: const kboot_orm::Db&, sess: binary_router::BinarySessio
 
 async fn handle_tcp_vsr_conn(fd: i64, db: kboot_orm::Db) {
     defer net::close(fd);
+    let _ = net::raw_set_nodelay((fd - 1) as! u64, true);
     let _ = net::raw_set_nonblock((fd - 1) as! u64, true);
     var sess = binary_router::BinarySession { transport: cluster_ctx::TRANSPORT_TCP, .. };
     defer if sess.client_id > 0 {
         system_service::cmd_disconnect_client(db, sess.client_id, (kboot_ddd::now_ms() as! u64) * 1000);
     };
     var rbuf: u8[>..] = [];
+    var rpos: i64 = 0;
     var wbuf: u8[>..] = [];
     while !is_cancelled() {
         var dslot: i64 = -1; var dwait: i64 = 0;
-        var rc = dispatch_vsr_step(db, sess, rbuf, wbuf, dslot, dwait);
+        var rc = dispatch_vsr_step(db, sess, rbuf, rpos, wbuf, dslot, dwait);
         while rc == 0 {
-            let n = await net::read_async(fd, rbuf, 65536, 60000);
+            var n = try_read_hot(fd, rbuf, 1048576);
+            if n == -2 {
+                n = await net::read_async(fd, rbuf, 1048576, 60000);
+            }
             if n <= 0 { return; }
-            rc = dispatch_vsr_step(db, sess, rbuf, wbuf, dslot, dwait);
+            rc = dispatch_vsr_step(db, sess, rbuf, rpos, wbuf, dslot, dwait);
         }
         if rc < 0 { return; }
         if dslot >= 0 {
@@ -304,7 +362,11 @@ async fn handle_tcp_vsr_conn(fd: i64, db: kboot_orm::Db) {
             finish_deferred_slot(db, dslot, cancelled, wbuf);
         }
         if wbuf.len > 0 {
-            if !(await write_chunked_async(fd, wbuf[..], 30000)) { return; }
+            let sent = try_write_hot(fd, wbuf[..]);
+            if sent < 0 { return; }
+            if sent < wbuf.len {
+                if !(await write_chunked_async(fd, wbuf[sent..], 30000)) { return; }
+            }
         }
         if sess.evicted { return; }
     }
@@ -312,6 +374,7 @@ async fn handle_tcp_vsr_conn(fd: i64, db: kboot_orm::Db) {
 
 async fn handle_ws_vsr_conn(fd: i64, db: kboot_orm::Db) {
     defer net::close(fd);
+    let _ = net::raw_set_nodelay((fd - 1) as! u64, true);
     let _ = net::raw_set_nonblock((fd - 1) as! u64, true);
     var rbuf: u8[>..] = [];
     var hs_resp: u8[>..] = [];
@@ -352,8 +415,8 @@ async fn handle_ws_vsr_conn(fd: i64, db: kboot_orm::Db) {
             continue;
         }
         if op == net_transport::WS_OP_BINARY && payload.len >= wire_ctx::VSR_HEADER_SIZE {
-            var dslot: i64 = -1; var dwait: i64 = 0;
-            let rc = dispatch_vsr_step(db, sess, payload, reply_raw, dslot, dwait);
+            var dslot: i64 = -1; var dwait: i64 = 0; var ws_rpos: i64 = 0;
+            let rc = dispatch_vsr_step(db, sess, payload, ws_rpos, reply_raw, dslot, dwait);
             if rc != 1 { return; }
             if dslot >= 0 {
                 let cancelled = await wait_deferred_slot_async(db, dslot, dwait);
@@ -417,13 +480,23 @@ async fn ws_vsr_worker(ch: channel::Channel<i64>, db: kboot_orm::Db) {
 }
 
 async fn bg_cleaner_task(db: kboot_orm::Db) {
+    var tick: i64 = 0;
     while !is_cancelled() {
-        let _ = await delay_ms(5000);
+        let _ = await delay_ms(50);
         if is_cancelled() { break; }
-        let now_us: u64 = (kboot_ddd::now_ms() as! u64) * 1000;
-        let _ = identity_service::cmd_sweep_expired_pats(db, now_us);
-        let _ = topology_service::cmd_sweep_retention(db, g_srv_ctx.data_dir[..], now_us);
+        let _ = hot_engine::flush_log_buf();
+        tick += 1;
+        if tick % 40 == 0 {
+            hot_engine::flush_all(db);
+        }
+        if tick >= 100 {
+            tick = 0;
+            let now_us: u64 = (kboot_ddd::now_ms() as! u64) * 1000;
+            let _ = identity_service::cmd_sweep_expired_pats(db, now_us);
+            let _ = topology_service::cmd_sweep_retention(db, g_srv_ctx.data_dir[..], now_us);
+        }
     }
+    hot_engine::flush_all(db);
 }
 
 // Synchronous one-tick cluster heartbeat probe, step-down, catch-up sync, and deterministic auto-election.
@@ -751,6 +824,7 @@ fn cmd_server(app: cordis_cli::App&, inv: cordis_cli::Invocation&) -> i64 {
     ) { scope =>
         scope.join();
     }
+    hot_engine::flush_all(db);
     return 0;
 }
 

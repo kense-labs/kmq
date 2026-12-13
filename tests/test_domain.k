@@ -148,6 +148,24 @@ fn test_canonical_batch_checksums_and_idempotent_producer() {
     assert(kboot_ddd::is_err(corrupt_err));
     assert(identity_ctx::domain_err_code(corrupt_err) == identity_ctx::ERR_INVALID_MESSAGE_CHECKSUM);
 
+    // In-place client batch stamping (zero-copy TCP hot path)
+    var raw_batch: u8[>..] = [];
+    assert(!kboot_ddd::is_err(message_ctx::build_canonical_batch(0, 0, 0, 0, 0, 0, 0, recs, raw_batch)));
+    // Zero out message checksums & partition/base_offset to simulate unplaced client batch
+    message_ctx::write_u64le_at(raw_batch[..], 0, 0);
+    message_ctx::write_u64le_at(raw_batch[..], 8, 0);
+    message_ctx::write_u64le_at(raw_batch[..], 40, 0);
+    message_ctx::write_u64le_at(raw_batch[..], message_ctx::BATCH_HEADER_SIZE, 0);
+    var st_hdr = message_ctx::BatchHeader { .. };
+    assert(!kboot_ddd::is_err(message_ctx::stamp_client_batch_in_place(raw_batch[..], 5, 250, 9999, st_hdr)));
+    assert(st_hdr.partition_id == 5 && st_hdr.base_offset == 250 && st_hdr.message_count == 2);
+    var dec_ip = message_ctx::MessageList { .. };
+    assert(!kboot_ddd::is_err(message_ctx::verify_and_decode_batch(raw_batch[..], hdr, dec_ip)));
+    assert(dec_ip.metas.len == 2 && dec_ip.metas[0].offset == 250 && dec_ip.metas[1].offset == 251);
+    assert(message_ctx::can_serve_batch_directly(250, 2, 250, 10));
+    assert(!message_ctx::can_serve_batch_directly(250, 2, 251, 10));
+    assert(!message_ctx::can_serve_batch_directly(250, 2, 250, 1));
+
     // Idempotent producer epoch fencing & sequence dedup
     let st = message_ctx::ProducerEpochState { producer_id: 77, epoch: 2, last_sequence: 5, .. };
     assert(message_ctx::check_producer_sequence(st, true, 1, 0) == message_ctx::DEDUP_ZOMBIE_EPOCH);

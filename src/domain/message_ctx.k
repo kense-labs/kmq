@@ -253,36 +253,20 @@ fn compute_batch_checksum(batch_bytes: const u8[:]) -> u64 {
 }
 
 // Build a canonical placed batch from message list, stamping offsets, timestamps, and XxHash3_64 checksums.
+// Writes directly into `out` in a single pass (zero intermediate body buffer copy).
 fn build_canonical_batch(partition_id: u64, base_offset: u64, base_ts: u64,
                          producer_id: u64, epoch: u16, base_seq: u32, flags: u8,
                          msgs: const MessageList&, out: u8[>..]&) -> kboot_ddd::DomainError {
     if msgs.metas.len == 0 {
         return identity_ctx::err_iggy(identity_ctx::ERR_INVALID_MESSAGES_COUNT, "batch must contain at least one message");
     }
-    var body: u8[>..] = [];
-    for i in msgs.metas.len {
-        let m = msgs.metas[i];
-        if m.payload_len > MAX_PAYLOAD_SIZE {
-            return identity_ctx::err_iggy(identity_ctx::ERR_TOO_BIG_MESSAGE_PAYLOAD, "message payload exceeds 64MB limit");
-        }
-        if m.headers_len > MAX_USER_HEADERS_SIZE {
-            return identity_ctx::err_iggy(identity_ctx::ERR_INVALID_KEY_VALUE_LENGTH, "user headers exceed 100KB limit");
-        }
-        let ts_delta: u32 = if m.timestamp >= base_ts && (m.timestamp - base_ts) <= 4294967295 {
-            (m.timestamp - base_ts) as! u32
-        } else { 0 };
-        let pl = msgs.arena[m.payload_off..m.payload_off + m.payload_len];
-        let uh = msgs.arena[m.headers_off..m.headers_off + m.headers_len];
-        encode_msg_frame(m.id_lo, m.id_hi, i as! u32, ts_delta, pl, uh, body);
-    }
-    let total_len: u64 = (BATCH_HEADER_SIZE + body.len) as u64;
     let start = out.len;
     let hdr = BatchHeader {
         partition_id: partition_id,
         base_offset: base_offset,
         base_timestamp: base_ts,
         origin_timestamp: base_ts,
-        batch_length: total_len,
+        batch_length: 0,
         batch_checksum: 0,
         message_count: msgs.metas.len as! u32,
         flags: flags | BATCH_FLAG_PLACED,
@@ -292,11 +276,27 @@ fn build_canonical_batch(partition_id: u64, base_offset: u64, base_ts: u64,
         gap_start: 0,
     };
     encode_batch_header(hdr, out);
-    out.append(body[..]);
-    let bcsum = compute_batch_checksum(out[start..]);
-    for i in 8 {
-        out[start + 40 + i] = ((bcsum >> ((i * 8) as u64)) & 0xFF) as! u8;
+    for i in msgs.metas.len {
+        let m = msgs.metas[i];
+        if m.payload_len > MAX_PAYLOAD_SIZE {
+            out.resize(start);
+            return identity_ctx::err_iggy(identity_ctx::ERR_TOO_BIG_MESSAGE_PAYLOAD, "message payload exceeds 64MB limit");
+        }
+        if m.headers_len > MAX_USER_HEADERS_SIZE {
+            out.resize(start);
+            return identity_ctx::err_iggy(identity_ctx::ERR_INVALID_KEY_VALUE_LENGTH, "user headers exceed 100KB limit");
+        }
+        let ts_delta: u32 = if m.timestamp >= base_ts && (m.timestamp - base_ts) <= 4294967295 {
+            (m.timestamp - base_ts) as! u32
+        } else { 0 };
+        let pl = msgs.arena[m.payload_off..m.payload_off + m.payload_len];
+        let uh = msgs.arena[m.headers_off..m.headers_off + m.headers_len];
+        encode_msg_frame(m.id_lo, m.id_hi, i as! u32, ts_delta, pl, uh, out);
     }
+    let total_len: u64 = (out.len - start) as u64;
+    write_u64le_at(out[start..], 32, total_len);
+    let bcsum = compute_batch_checksum(out[start..]);
+    write_u64le_at(out[start..], 40, bcsum);
     return kboot_ddd::ok_err();
 }
 
@@ -339,6 +339,121 @@ fn verify_and_decode_batch(batch_bytes: const u8[:], hdr_out: BatchHeader&,
     }
     if pos != batch_bytes.len {
         return identity_ctx::err_iggy(identity_ctx::ERR_INVALID_FORMAT, "trailing garbage in batch");
+    }
+    hdr_out = hdr;
+    return kboot_ddd::ok_err();
+}
+
+fn write_u32le_at(buf: u8[:], at: i64, v: u32) {
+    buf[at + 0] = (v & 0xFF) as! u8;
+    buf[at + 1] = ((v >> 8) & 0xFF) as! u8;
+    buf[at + 2] = ((v >> 16) & 0xFF) as! u8;
+    buf[at + 3] = ((v >> 24) & 0xFF) as! u8;
+}
+
+fn write_u64le_at(buf: u8[:], at: i64, v: u64) {
+    buf[at + 0] = (v & 0xFF) as! u8;
+    buf[at + 1] = ((v >> 8) & 0xFF) as! u8;
+    buf[at + 2] = ((v >> 16) & 0xFF) as! u8;
+    buf[at + 3] = ((v >> 24) & 0xFF) as! u8;
+    buf[at + 4] = ((v >> 32) & 0xFF) as! u8;
+    buf[at + 5] = ((v >> 40) & 0xFF) as! u8;
+    buf[at + 6] = ((v >> 48) & 0xFF) as! u8;
+    buf[at + 7] = ((v >> 56) & 0xFF) as! u8;
+}
+
+// Validate & stamp an incoming client canonical batch directly in-place (ZERO MessageList copy).
+// Preserves exact Apache Iggy 256B BatchHeader + 48B BatchMessageHeader + XxHash3_64 semantics.
+fn stamp_client_batch_in_place(batch_mut: u8[:], partition_id: u64, base_offset: u64, base_ts: u64,
+                               hdr_out: BatchHeader&) -> kboot_ddd::DomainError {
+    let hdr, ok = decode_batch_header(batch_mut, 0);
+    if !ok || hdr.message_count == 0 {
+        return identity_ctx::err_iggy(identity_ctx::ERR_INVALID_FORMAT, "invalid incoming batch header");
+    }
+    if (hdr.batch_length as i64) != batch_mut.len {
+        return identity_ctx::err_iggy(identity_ctx::ERR_INVALID_FORMAT, "incoming batch_length mismatch");
+    }
+    var pos: i64 = BATCH_HEADER_SIZE;
+    for i in hdr.message_count as i64 {
+        let mh, mok = decode_msg_header(batch_mut, pos);
+        if !mok {
+            return identity_ctx::err_iggy(identity_ctx::ERR_INVALID_FORMAT, "truncated incoming message header");
+        }
+        let plen = mh.payload_length as i64;
+        let hlen = mh.user_headers_length as i64;
+        if plen > MAX_PAYLOAD_SIZE {
+            return identity_ctx::err_iggy(identity_ctx::ERR_TOO_BIG_MESSAGE_PAYLOAD, "payload too big");
+        }
+        if hlen > MAX_USER_HEADERS_SIZE {
+            return identity_ctx::err_iggy(identity_ctx::ERR_INVALID_KEY_VALUE_LENGTH, "user headers exceed 100KB limit");
+        }
+        let frame_end = pos + BATCH_MSG_HEADER_SIZE + plen + hlen;
+        if frame_end > batch_mut.len {
+            return identity_ctx::err_iggy(identity_ctx::ERR_INVALID_FORMAT, "truncated incoming message body");
+        }
+        let orig_csum = mh.checksum;
+        if orig_csum != 0 {
+            let exp = stream_ctx::xxhash3_64(batch_mut[pos + 8..frame_end]);
+            if orig_csum != exp {
+                return identity_ctx::err_iggy(identity_ctx::ERR_INVALID_MESSAGE_CHECKSUM, "client message checksum mismatch");
+            }
+        }
+        let want_delta = i as! u32;
+        if mh.offset_delta != want_delta {
+            write_u32le_at(batch_mut, pos + 24, want_delta);
+            let new_csum = stream_ctx::xxhash3_64(batch_mut[pos + 8..frame_end]);
+            write_u64le_at(batch_mut, pos, new_csum);
+        } else if orig_csum == 0 {
+            let new_csum = stream_ctx::xxhash3_64(batch_mut[pos + 8..frame_end]);
+            write_u64le_at(batch_mut, pos, new_csum);
+        }
+        pos = frame_end;
+    }
+    if pos != batch_mut.len {
+        return identity_ctx::err_iggy(identity_ctx::ERR_INVALID_FORMAT, "trailing garbage in incoming batch");
+    }
+
+    let origin_ts = if hdr.origin_timestamp > 0 { hdr.origin_timestamp } else { base_ts };
+    let placed_flags = hdr.flags | BATCH_FLAG_PLACED;
+    write_u64le_at(batch_mut, 0, partition_id);
+    write_u64le_at(batch_mut, 8, base_offset);
+    write_u64le_at(batch_mut, 16, base_ts);
+    write_u64le_at(batch_mut, 24, origin_ts);
+    batch_mut[52] = placed_flags;
+    let bcsum = compute_batch_checksum(batch_mut);
+    write_u64le_at(batch_mut, 40, bcsum);
+
+    hdr_out = BatchHeader {
+        partition_id: partition_id,
+        base_offset: base_offset,
+        base_timestamp: base_ts,
+        origin_timestamp: origin_ts,
+        batch_length: hdr.batch_length,
+        batch_checksum: bcsum,
+        message_count: hdr.message_count,
+        flags: placed_flags,
+        producer_id: hdr.producer_id,
+        epoch: hdr.epoch,
+        base_sequence: hdr.base_sequence,
+        gap_start: hdr.gap_start,
+    };
+    return kboot_ddd::ok_err();
+}
+
+// Pure predicate: can a cached placed canonical batch be served straight to TCP wire without re-encoding?
+fn can_serve_batch_directly(base_offset: u64, msg_count: u32, min_offset: u64, max_count: u32) -> bool {
+    if msg_count == 0 { return false; }
+    return base_offset >= min_offset && msg_count <= max_count;
+}
+
+// Pure validation of incoming batch header before partition placement (extracts producer metadata + count).
+fn peek_client_batch_header(batch_bytes: const u8[:], hdr_out: BatchHeader&) -> kboot_ddd::DomainError {
+    let hdr, ok = decode_batch_header(batch_bytes, 0);
+    if !ok || hdr.message_count == 0 {
+        return identity_ctx::err_iggy(identity_ctx::ERR_INVALID_FORMAT, "invalid incoming batch header");
+    }
+    if (hdr.batch_length as i64) != batch_bytes.len {
+        return identity_ctx::err_iggy(identity_ctx::ERR_INVALID_FORMAT, "incoming batch_length mismatch");
     }
     hdr_out = hdr;
     return kboot_ddd::ok_err();

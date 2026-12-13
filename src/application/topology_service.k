@@ -11,6 +11,7 @@ import src.domain.stream_ctx;
 import src.domain.cluster_ctx;
 import src.infrastructure.schema;
 import src.infrastructure.segment_store;
+import src.infrastructure.hot_engine;
 
 fn col_str(stmt: u64, col: i32, out: u8[>..]&) {
     out.clear();
@@ -18,6 +19,7 @@ fn col_str(stmt: u64, col: i32, out: u8[>..]&) {
 }
 
 fn fill_stream_totals(db: const kboot_orm::Db&, s: stream_ctx::StreamAggregate&) {
+    hot_engine::flush_all(db);
     let st1, e1 = kboot_orm::db_prepare(db, "SELECT COUNT(*) FROM kmq_topics WHERE stream_id = ?");
     if !kboot_ddd::is_err(e1) {
         let _ = kboot_orm::sqlite_bind_int(st1, 1, s.stream_id);
@@ -39,6 +41,7 @@ fn fill_stream_totals(db: const kboot_orm::Db&, s: stream_ctx::StreamAggregate&)
 }
 
 fn fill_topic_totals(db: const kboot_orm::Db&, t: stream_ctx::TopicAggregate&) {
+    hot_engine::flush_all(db);
     let st, err = kboot_orm::db_prepare(db,
         "SELECT COALESCE(SUM(size_bytes), 0), COALESCE(SUM(messages_count), 0), COUNT(*) FROM kmq_partitions WHERE stream_id = ? AND topic_id = ?");
     if !kboot_ddd::is_err(err) {
@@ -230,7 +233,9 @@ fn cmd_update_stream(db: const kboot_orm::Db&, id: const stream_ctx::Identifier&
     if kboot_ddd::is_err(eop) { let _ = kboot_orm::db_rollback(db); return eop; }
     var evs = kboot_ddd::EventCollector { .. };
     let _ = kboot_ddd::uow_mark_dirty(uow);
-    return schema::commit_uow(db, uow, evs);
+    let ec = schema::commit_uow(db, uow, evs);
+    if !kboot_ddd::is_err(ec) { hot_engine::invalidate_topology_cache(); }
+    return ec;
 }
 
 @kboot_ddd::CommandHandler("DeleteStream")
@@ -267,6 +272,8 @@ fn cmd_delete_stream(db: const kboot_orm::Db&, data_dir: const u8[:], id: const 
     let _ = kboot_ddd::uow_mark_dirty(uow);
     let ec = schema::commit_uow(db, uow, evs);
     if kboot_ddd::is_err(ec) { return ec; }
+    hot_engine::invalidate_stream(s.stream_id);
+    hot_engine::invalidate_topology_cache();
     segment_store::delete_stream_dir(data_dir, s.stream_id);
     return kboot_ddd::ok_err();
 }
@@ -298,6 +305,71 @@ fn read_topic_row(stmt: u64) -> stream_ctx::TopicAggregate {
 }
 
 let TOPIC_COLS: const u8[:] = "stream_id, topic_id, agg_id, name, created_at_us, partitions_count, compression, replication_factor, message_expiry_us, max_topic_size, segment_max_bytes, options_json";
+
+// Hot-path cached topic resolution for SEND/POLL (avoids SUM() totals & SQLite on cache hit).
+@kboot_ddd::QueryHandler("GetTopicFast")
+fn qry_get_topic_fast(db: const kboot_orm::Db&, stream_id: const stream_ctx::Identifier&,
+                      topic_id: const stream_ctx::Identifier&,
+                      out: stream_ctx::TopicAggregate&) -> kboot_ddd::DomainError {
+    if hot_engine::lookup_topic_cache(db, stream_id, topic_id, out) {
+        return kboot_ddd::ok_err();
+    }
+    // Resolve stream id & name without expensive SUM() totals
+    let ssql: const u8[:] = if stream_id.kind == stream_ctx::ID_KIND_NUMERIC {
+        "SELECT stream_id, name FROM kmq_streams WHERE stream_id = ?"
+    } else {
+        "SELECT stream_id, name FROM kmq_streams WHERE name = ?"
+    };
+    let sst, serr = kboot_orm::db_prepare(db, ssql);
+    if kboot_ddd::is_err(serr) { return serr; }
+    if stream_id.kind == stream_ctx::ID_KIND_NUMERIC {
+        let _ = kboot_orm::sqlite_bind_int(sst, 1, stream_id.num_id);
+    } else {
+        let _ = kboot_orm::sqlite_bind_text(sst, 1, stream_id.str_id[..]);
+    }
+    if kboot_orm::sqlite_step(sst) != kboot_orm::SQLITE_ROW {
+        kboot_orm::sqlite_finalize(sst);
+        let code = if stream_id.kind == stream_ctx::ID_KIND_NUMERIC {
+            identity_ctx::ERR_STREAM_ID_NOT_FOUND
+        } else {
+            identity_ctx::ERR_STREAM_NAME_NOT_FOUND
+        };
+        return identity_ctx::err_iggy(code, "stream not found");
+    }
+    let sid = kboot_orm::sqlite_col_int(sst, 0) as! u32;
+    var sname: u8[>..] = []; col_str(sst, 1, sname);
+    kboot_orm::sqlite_finalize(sst);
+
+    var sql: u8[>..] = [];
+    if topic_id.kind == stream_ctx::ID_KIND_NUMERIC {
+        format(sql, "SELECT ", TOPIC_COLS, ", rr_counter FROM kmq_topics WHERE stream_id = ? AND topic_id = ?");
+    } else {
+        format(sql, "SELECT ", TOPIC_COLS, ", rr_counter FROM kmq_topics WHERE stream_id = ? AND name = ?");
+    }
+    let st, err = kboot_orm::db_prepare(db, sql[..]);
+    if kboot_ddd::is_err(err) { return err; }
+    let _ = kboot_orm::sqlite_bind_int(st, 1, sid);
+    if topic_id.kind == stream_ctx::ID_KIND_NUMERIC {
+        let _ = kboot_orm::sqlite_bind_int(st, 2, topic_id.num_id);
+    } else {
+        let _ = kboot_orm::sqlite_bind_text(st, 2, topic_id.str_id[..]);
+    }
+    if kboot_orm::sqlite_step(st) != kboot_orm::SQLITE_ROW {
+        kboot_orm::sqlite_finalize(st);
+        let code = if topic_id.kind == stream_ctx::ID_KIND_NUMERIC {
+            identity_ctx::ERR_TOPIC_ID_NOT_FOUND
+        } else {
+            identity_ctx::ERR_TOPIC_NAME_NOT_FOUND
+        };
+        return identity_ctx::err_iggy(code, "topic not found");
+    }
+    let t = read_topic_row(st);
+    let rr = kboot_orm::sqlite_col_int(st, 12) as! u64;
+    kboot_orm::sqlite_finalize(st);
+    hot_engine::put_topic_cache(db, sname[..], t, rr);
+    out = t;
+    return kboot_ddd::ok_err();
+}
 
 @kboot_ddd::QueryHandler("GetTopic")
 fn qry_get_topic(db: const kboot_orm::Db&, stream_id: const stream_ctx::Identifier&,
@@ -470,6 +542,7 @@ fn cmd_create_topic(db: const kboot_orm::Db&, data_dir: const u8[:], stream_id: 
     let _ = kboot_ddd::uow_mark_dirty(uow);
     let ec = schema::commit_uow(db, uow, evs);
     if kboot_ddd::is_err(ec) { return ec; }
+    hot_engine::invalidate_topology_cache();
     out = t;
     return kboot_ddd::ok_err();
 }
@@ -522,7 +595,9 @@ fn cmd_update_topic(db: const kboot_orm::Db&, stream_id: const stream_ctx::Ident
     if kboot_ddd::is_err(eop) { let _ = kboot_orm::db_rollback(db); return eop; }
     var evs = kboot_ddd::EventCollector { .. };
     let _ = kboot_ddd::uow_mark_dirty(uow);
-    return schema::commit_uow(db, uow, evs);
+    let ec = schema::commit_uow(db, uow, evs);
+    if !kboot_ddd::is_err(ec) { hot_engine::invalidate_topology_cache(); }
+    return ec;
 }
 
 @kboot_ddd::CommandHandler("DeleteTopic")
@@ -560,6 +635,8 @@ fn cmd_delete_topic(db: const kboot_orm::Db&, data_dir: const u8[:], stream_id: 
     let _ = kboot_ddd::uow_mark_dirty(uow);
     let ec = schema::commit_uow(db, uow, evs);
     if kboot_ddd::is_err(ec) { return ec; }
+    hot_engine::invalidate_topic(t.stream_id, t.topic_id);
+    hot_engine::invalidate_topology_cache();
     segment_store::delete_topic_dir(data_dir, t.stream_id, t.topic_id);
     return kboot_ddd::ok_err();
 }
@@ -571,6 +648,7 @@ fn cmd_delete_topic(db: const kboot_orm::Db&, data_dir: const u8[:], stream_id: 
 @kboot_ddd::QueryHandler("ListPartitions")
 fn qry_list_partitions(db: const kboot_orm::Db&, stream_id: u32, topic_id: u32,
                        out: stream_ctx::PartitionEntity[>..]&) -> kboot_ddd::DomainError {
+    hot_engine::flush_all(db);
     let st, err = kboot_orm::db_prepare(db,
         "SELECT partition_id, created_at_us, segments_count, current_offset, has_messages, size_bytes, messages_count, incarnation, owner_generation FROM kmq_partitions WHERE stream_id = ? AND topic_id = ? ORDER BY partition_id ASC");
     if kboot_ddd::is_err(err) { return err; }
@@ -627,7 +705,9 @@ fn cmd_create_partitions(db: const kboot_orm::Db&, data_dir: const u8[:],
     if kboot_ddd::is_err(eop) { let _ = kboot_orm::db_rollback(db); return eop; }
     var evs = kboot_ddd::EventCollector { .. };
     let _ = kboot_ddd::uow_mark_dirty(uow);
-    return schema::commit_uow(db, uow, evs);
+    let ec = schema::commit_uow(db, uow, evs);
+    if !kboot_ddd::is_err(ec) { hot_engine::invalidate_topology_cache(); }
+    return ec;
 }
 
 @kboot_ddd::CommandHandler("DeletePartitions")
@@ -683,8 +763,10 @@ fn cmd_delete_partitions(db: const kboot_orm::Db&, data_dir: const u8[:],
     if kboot_ddd::is_err(ec) { return ec; }
 
     for pid in keep..t.partitions_count {
+        hot_engine::invalidate_partition(t.stream_id, t.topic_id, pid);
         segment_store::delete_partition_dir(data_dir, t.stream_id, t.topic_id, pid);
     }
+    hot_engine::invalidate_topology_cache();
     return kboot_ddd::ok_err();
 }
 
@@ -696,6 +778,7 @@ fn cmd_delete_segments(db: const kboot_orm::Db&, data_dir: const u8[:],
                        partition_id: u32, segments_count: u32, now_us: u64,
                        corr: const kboot_ddd::CorrelationContext&) -> kboot_ddd::DomainError {
     if segments_count == 0 { return kboot_ddd::ok_err(); }
+    hot_engine::flush_all(db);
     var t = stream_ctx::TopicAggregate { .. };
     let qerr = qry_get_topic(db, stream_id, topic_id, t);
     if kboot_ddd::is_err(qerr) { return qerr; }
@@ -765,11 +848,13 @@ fn cmd_delete_segments(db: const kboot_orm::Db&, data_dir: const u8[:],
     for i in to_del.len {
         segment_store::delete_segment_files(data_dir, t.stream_id, t.topic_id, partition_id, to_del[i]);
     }
+    hot_engine::invalidate_partition(t.stream_id, t.topic_id, partition_id);
     return kboot_ddd::ok_err();
 }
 
 @kboot_ddd::CommandHandler("SweepRetention")
 fn cmd_sweep_retention(db: const kboot_orm::Db&, data_dir: const u8[:], now_us: u64) -> i64 {
+    hot_engine::flush_all(db);
     var deleted_total: i64 = 0;
     let st, err = kboot_orm::db_prepare(db,
         "SELECT s.stream_id, s.topic_id, s.partition_id, s.start_offset, s.size_bytes, s.messages_count, s.last_timestamp_us, t.message_expiry_us FROM kmq_segments s JOIN kmq_topics t ON s.stream_id = t.stream_id AND s.topic_id = t.topic_id WHERE s.sealed = 1 AND t.message_expiry_us > 0");

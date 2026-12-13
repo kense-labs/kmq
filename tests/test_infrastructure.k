@@ -15,6 +15,7 @@ import kmq.src.domain.wire_ctx;
 import kmq.src.infrastructure.crypto_kmq;
 import kmq.src.infrastructure.schema;
 import kmq.src.infrastructure.segment_store;
+import kmq.src.infrastructure.hot_engine;
 import kmq.src.infrastructure.net_transport;
 
 fn test_crypto_jwt_pat_and_encryption() {
@@ -170,4 +171,62 @@ fn test_schema_and_ws_vsr_framing() {
     var dh = wire_ctx::VsrRequestHeader { .. }; var dbod: u8[>..] = [];
     assert(net_transport::try_extract_vsr_frame(pay_out, dh, dbod) == 1);
     assert(dh.command_code == wire_ctx::CMD_PING);
+}
+
+fn test_hot_engine_coherency_bitrot_invalidation_and_auth_cache() {
+    var uid: u8[>..] = [];
+    kboot_ddd::uuid_v4(uid);
+    var tmp: u8[>..] = [];
+    format(tmp, "/tmp/kmq-hot-test-", uid[..]);
+    assert(os::make_dir_all(tmp[..]));
+    defer os::remove_dir_all(tmp[..]);
+
+    var db, oerr = kboot_orm::db_open_sqlite(":memory:");
+    assert(!kboot_ddd::is_err(oerr));
+    defer kboot_orm::db_close(db);
+    assert(!kboot_ddd::is_err(schema::migrate_all(db)));
+
+    // Create partition & active segment row
+    assert(!kboot_ddd::is_err(kboot_orm::db_exec(db,
+        "INSERT INTO kmq_partitions (stream_id, topic_id, partition_id, created_at_us, segments_count, current_offset, has_messages, size_bytes, messages_count, incarnation, owner_generation) VALUES (1, 1, 0, 1000, 1, 0, 0, 0, 0, 1, 1)")));
+    assert(!kboot_ddd::is_err(kboot_orm::db_exec(db,
+        "INSERT INTO kmq_segments (stream_id, topic_id, partition_id, start_offset, end_offset, size_bytes, messages_count, sealed, last_timestamp_us) VALUES (1, 1, 0, 0, 0, 0, 0, 0, 0)")));
+    assert(segment_store::init_segment_files(tmp[..], 1, 1, 0, 0));
+
+    let t = stream_ctx::TopicAggregate { stream_id: 1, topic_id: 1, partitions_count: 1, segment_max_bytes: 1048576, .. };
+    let no_enc = crypto_kmq::EncryptionConfig { enabled: false, .. };
+    let slot = hot_engine::load_or_get_partition(db, tmp[..], t, 0);
+    assert(slot >= 0);
+
+    // Append batch 0 (first batch flushes immediately to .log)
+    var ml = message_ctx::MessageList { .. };
+    message_ctx::msg_list_push(ml, 0, 1000, 1000, 0, 1, 0, "hot-msg-0", "");
+    var b0: u8[>..] = [];
+    assert(!kboot_ddd::is_err(message_ctx::build_canonical_batch(0, 0, 1000, 0, 0, 0, 0, ml, b0)));
+    var w0: u64 = 0;
+    assert(!kboot_ddd::is_err(hot_engine::append_placed_batch(db, tmp[..], slot, 0, 1, 1000, b0[..], no_enc, w0)));
+    assert(w0 == (b0.len as u64));
+
+    // Hot raw poll hits slab directly (zero decode/re-encode!)
+    var co: u64 = 0; var inc: u64 = 0; var ogen: u64 = 0; var mc: u32 = 0; var cn: u64 = 0;
+    var raw_out: u8[>..] = [];
+    assert(hot_engine::try_poll_hot_raw_batch(db, 1, 1, 0, 0, 10, no_enc, co, inc, ogen, mc, cn, raw_out) == 1);
+    assert(mc == 1 && raw_out[..] == b0[..]);
+
+    // External torn-tail corruption on disk MUST invalidate hot cache!
+    var lp: u8[>..] = []; var ip: u8[>..] = [];
+    segment_store::segment_paths(tmp[..], 1, 1, 0, 0, lp, ip);
+    assert(append_file(lp[..], "EXTERNAL_CORRUPT_TAIL"));
+    raw_out.clear();
+    assert(hot_engine::try_poll_hot_raw_batch(db, 1, 1, 0, 0, 10, no_enc, co, inc, ogen, mc, cn, raw_out) == 0);
+
+    // JWT auth cache hit & immediate invalidation on revocation
+    let root_u = identity_ctx::UserAggregate { user_id: 0, status: identity_ctx::USER_STATUS_ACTIVE, permissions: identity_ctx::root_permissions(), .. };
+    hot_engine::put_jwt_cache(db, "tok-abc", 2000, root_u);
+    assert(hot_engine::check_jwt_cache_msg_perm(db, "tok-abc", 1500, true, 1, 1) == 1);
+    assert(hot_engine::check_jwt_cache_msg_perm(db, "tok-abc", 2001, true, 1, 1) == 0); // expired!
+    hot_engine::put_jwt_cache(db, "tok-def", 3000, root_u);
+    assert(hot_engine::check_jwt_cache_msg_perm(db, "tok-def", 1500, true, 1, 1) == 1);
+    hot_engine::invalidate_auth_cache();
+    assert(hot_engine::check_jwt_cache_msg_perm(db, "tok-def", 1500, true, 1, 1) == 0); // invalidated!
 }

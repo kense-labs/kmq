@@ -19,6 +19,7 @@ import src.domain.wire_ctx;
 import src.infrastructure.crypto_kmq;
 import src.infrastructure.schema;
 import src.infrastructure.segment_store;
+import src.infrastructure.hot_engine;
 import src.infrastructure.vsr_replicator;
 import src.application.identity_service;
 import src.application.topology_service;
@@ -158,6 +159,67 @@ fn encode_client_resp(c: const cluster_ctx::ClientSessionEntity&, out: u8[>..]&)
     binary::write_u32le(out, 0); // consumer groups count
 }
 
+// Direct zero-copy poll reply writer: writes 256B VSR reply header + 40B poll prefix + canonical batch
+// directly into `out_frame` (eliminating 3 intermediate 100KB-1MB copies!).
+fn write_reply_poll_raw_direct(db: const kboot_orm::Db&, req_h: const wire_ctx::VsrRequestHeader&,
+                               pr: const messaging_service::PollResult&, raw_batch: const u8[:],
+                               with_chain_next: bool, now_us: u64, out: u8[>..]&) {
+    out.clear();
+    var view: u32 = 0; var op: u64 = 0; var cm: u64 = 0;
+    schema::read_meta_view_op(db, view, op, cm);
+    let prefix_len: i64 = 40 + (if with_chain_next { 8 } else { 0 });
+    let body_len: i64 = prefix_len + raw_batch.len;
+    let rh = wire_ctx::VsrReplyHeader {
+        view: view,
+        request_checksum_lo: req_h.request_checksum_lo,
+        request_checksum_hi: req_h.request_checksum_hi,
+        client_lo: req_h.client_lo,
+        client_hi: req_h.client_hi,
+        op: op,
+        commit: cm,
+        timestamp: now_us,
+        request: req_h.request,
+        operation: req_h.operation,
+        status: identity_ctx::ERR_OK,
+        committed_result: 1,
+        partition_incarnation: req_h.partition_incarnation,
+        ..
+    };
+    wire_ctx::encode_vsr_reply_frame(rh, "", out);
+    // Patch total frame size at offset 48..52 to include prefix + raw_batch
+    let total_sz: u32 = (wire_ctx::VSR_HEADER_SIZE + body_len) as! u32;
+    message_ctx::write_u32le_at(out[..], 48, total_sz);
+    message_ctx::encode_partition_context(pr.ctx, out);
+    binary::write_u32le(out, pr.partition_id);
+    binary::write_u64le(out, pr.current_offset);
+    binary::write_u32le(out, pr.count);
+    if with_chain_next {
+        binary::write_u64le(out, pr.chain_next_offset);
+    }
+    if raw_batch.len > 0 {
+        out.append(raw_batch);
+    }
+}
+
+fn encode_poll_response_raw(pr: const messaging_service::PollResult&,
+                            raw_batch: const u8[:],
+                            with_deferred_flag: bool, with_chain_next: bool,
+                            out: u8[>..]&) {
+    message_ctx::encode_partition_context(pr.ctx, out);
+    binary::write_u32le(out, pr.partition_id);
+    binary::write_u64le(out, pr.current_offset);
+    binary::write_u32le(out, pr.count);
+    if with_chain_next {
+        binary::write_u64le(out, pr.chain_next_offset);
+    }
+    if with_deferred_flag {
+        out.push(0); // flags
+    }
+    if raw_batch.len > 0 {
+        out.append(raw_batch);
+    }
+}
+
 fn encode_poll_response_body(pr: const messaging_service::PollResult&,
                              msgs: const message_ctx::MessageList&,
                              with_deferred_flag: bool, with_chain_next: bool,
@@ -252,6 +314,157 @@ fn finish_deferred_poll(ctx: const http_router::ServerCtx&, db: const kboot_orm:
 // ---------------------------------------------------------------------------
 // Main VSR Binary Protocol Dispatcher
 // ---------------------------------------------------------------------------
+
+// Zero-copy mutable dispatch: handles CMD_SEND_MESSAGES in-place on `body_mut` AND CMD_POLL_MESSAGES directly
+// when single-node (ZERO 6 KB UserAggregate copy, ZERO 1.5 KB TopicAggregate copy, ZERO body copy!).
+fn dispatch_mut(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
+                sess: BinarySession&, req_h: const wire_ctx::VsrRequestHeader&,
+                body_mut: u8[:], out_frame: u8[>..]&, defer_out: DeferredPollSpec&) {
+    let code = wire_ctx::resolve_command_code(req_h.operation, req_h.command_code);
+    if (code == wire_ctx::CMD_SEND_MESSAGES || code == wire_ctx::CMD_POLL_MESSAGES) &&
+       ctx.cluster.peer_count == 0 && sess.authenticated && !sess.evicted {
+        out_frame.clear();
+        defer_out = DeferredPollSpec { .. };
+        let now_us: u64 = (kboot_ddd::now_ms() as! u64) * 1000;
+        let is_rep = req_h.operation != wire_ctx::VSR_OP_NON_REPLICATED;
+        if req_h.session != sess.session_id || (is_rep && req_h.request <= sess.last_request) {
+            dispatch(ctx, db, sess, req_h, body_mut, out_frame, defer_out);
+            return;
+        }
+        if code == wire_ctx::CMD_SEND_MESSAGES {
+            var r = binary::reader(body_mut);
+            let mlen, o0 = binary::read_u32le(r);
+            if !o0 || r.pos + mlen > body_mut.len {
+                write_reply(db, req_h, identity_ctx::ERR_INVALID_FORMAT, "", now_us, out_frame); return;
+            }
+            let meta_end = r.pos + mlen;
+            let sid, o1 = wire_ctx::read_wire_identifier(r);
+            let tid, o2 = wire_ctx::read_wire_identifier(r);
+            let part, o3 = wire_ctx::read_wire_partitioning(r);
+            let _mcnt, o4 = binary::read_u32le(r);
+            if !(o1 && o2 && o3 && o4) { write_reply(db, req_h, identity_ctx::ERR_INVALID_FORMAT, "", now_us, out_frame); return; }
+            var ack_none = false;
+            if r.pos < meta_end {
+                let ack_b, oa = binary::read_u8(r);
+                if oa && ack_b == 0 { ack_none = true; }
+            }
+            var s_num: u32 = 0; var t_num: u32 = 0; var pcnt: u32 = 0; var smb: u64 = 0; var mts: u64 = 0;
+            if hot_engine::find_topic_cache_slot(db, sid, tid, s_num, t_num, pcnt, smb, mts) < 0 {
+                dispatch(ctx, db, sess, req_h, body_mut, out_frame, defer_out);
+                return;
+            }
+            let prc = hot_engine::check_user_cache_msg_perm(db, sess.user_id, true, s_num, t_num);
+            if prc == 0 {
+                dispatch(ctx, db, sess, req_h, body_mut, out_frame, defer_out);
+                return;
+            }
+            if prc == -2 {
+                sess.evicted = true;
+                wire_ctx::encode_vsr_eviction_frame(req_h.client_lo, req_h.client_hi, cluster_ctx::EVICT_USER_INACTIVE, out_frame);
+                return;
+            }
+            if is_rep { sess.last_request = req_h.request; }
+            if prc < 0 {
+                write_reply(db, req_h, identity_ctx::ERR_UNAUTHORIZED, "", now_us, out_frame);
+                return;
+            }
+            if is_rep {
+                let werr = cluster_ctx::can_accept_write(http_router::local_node_role(db, ctx.cluster), false);
+                if kboot_ddd::is_err(werr) {
+                    write_reply(db, req_h, identity_ctx::domain_err_code(werr), "", now_us, out_frame);
+                    return;
+                }
+            }
+            var peek_h = message_ctx::BatchHeader { .. };
+            let pk_err = message_ctx::peek_client_batch_header(body_mut[meta_end..], peek_h);
+            if kboot_ddd::is_err(pk_err) { write_reply(db, req_h, identity_ctx::domain_err_code(pk_err), "", now_us, out_frame); return; }
+            if (peek_h.flags & message_ctx::BATCH_FLAG_PRODUCER) != 0 && peek_h.producer_id > 0 {
+                // Idempotent producer fallback via cmd_send_client_batch_in_place
+                var t = stream_ctx::TopicAggregate { .. };
+                let _ = topology_service::qry_get_topic_fast(db, sid, tid, t);
+                var sr = messaging_service::SendResult { .. };
+                let serr = messaging_service::cmd_send_client_batch_in_place(db, ctx.data_dir[..], ctx.enc, t, part, body_mut[meta_end..], now_us, sr);
+                if kboot_ddd::is_err(serr) { write_reply(db, req_h, identity_ctx::domain_err_code(serr), "", now_us, out_frame); return; }
+                var pay: u8[>..] = [];
+                if !ack_none {
+                    binary::write_u32le(pay, sr.partition_id); binary::write_u64le(pay, sr.base_offset);
+                    binary::write_u64le(pay, sr.timestamp); binary::write_u32le(pay, sr.count);
+                }
+                write_reply(db, req_h, identity_ctx::ERR_OK, pay[..], now_us, out_frame);
+                return;
+            }
+            var rr_val: u64 = 0;
+            if part.kind == stream_ctx::PART_KIND_BALANCED {
+                rr_val = messaging_service::resolve_rr_counter(db, s_num, t_num);
+            }
+            let pid, perr = stream_ctx::select_partition(part, pcnt, rr_val);
+            if kboot_ddd::is_err(perr) { write_reply(db, req_h, identity_ctx::domain_err_code(perr), "", now_us, out_frame); return; }
+            let slot = hot_engine::load_or_get_partition_ids(db, ctx.data_dir[..], s_num, t_num, pid, smb, mts);
+            if slot < 0 { write_reply(db, req_h, identity_ctx::ERR_PARTITION_NOT_FOUND, "", now_us, out_frame); return; }
+            let base_offset = hot_engine::slot_next_base_offset(slot);
+            var stamped_h = message_ctx::BatchHeader { .. };
+            let st_err = message_ctx::stamp_client_batch_in_place(body_mut[meta_end..], pid, base_offset, now_us, stamped_h);
+            if kboot_ddd::is_err(st_err) { write_reply(db, req_h, identity_ctx::domain_err_code(st_err), "", now_us, out_frame); return; }
+            var written: u64 = 0;
+            let aerr = hot_engine::append_placed_batch(db, ctx.data_dir[..], slot, base_offset,
+                stamped_h.message_count, now_us, body_mut[meta_end..], ctx.enc, written);
+            if kboot_ddd::is_err(aerr) { write_reply(db, req_h, identity_ctx::domain_err_code(aerr), "", now_us, out_frame); return; }
+            messaging_service::bump_partition_notify();
+            var pay: u8[>..] = [];
+            if !ack_none {
+                binary::write_u32le(pay, pid);
+                binary::write_u64le(pay, base_offset);
+                binary::write_u64le(pay, now_us);
+                binary::write_u32le(pay, stamped_h.message_count);
+            }
+            write_reply(db, req_h, identity_ctx::ERR_OK, pay[..], now_us, out_frame);
+            return;
+        }
+
+        // Fast zero-copy CMD_POLL_MESSAGES path (0 UserAggregate copy, 0 TopicAggregate copy!)
+        var r = binary::reader(body_mut);
+        let cref, o1 = wire_ctx::read_wire_consumer(r);
+        let sid, o2 = wire_ctx::read_wire_identifier(r);
+        let tid, o3 = wire_ctx::read_wire_identifier(r);
+        let raw_pid, o4 = binary::read_u32le(r);
+        let strat, o5 = wire_ctx::read_wire_polling_strategy(r);
+        let cnt, o6 = binary::read_u32le(r);
+        let ac_b, o7 = binary::read_u8(r);
+        if (o1 && o2 && o3 && o4 && o5 && o6 && o7) && ac_b == 0 && cref.kind != message_ctx::CONSUMER_GROUP &&
+           strat.kind != message_ctx::POLL_TIMESTAMP && strat.kind != message_ctx::POLL_NEXT && !ctx.enc.enabled {
+            var s_num: u32 = 0; var t_num: u32 = 0; var pcnt: u32 = 0; var smb: u64 = 0; var mts: u64 = 0;
+            if hot_engine::find_topic_cache_slot(db, sid, tid, s_num, t_num, pcnt, smb, mts) >= 0 {
+                let prc = hot_engine::check_user_cache_msg_perm(db, sess.user_id, false, s_num, t_num);
+                if prc == 1 {
+                    let pid = if raw_pid != 0xFFFFFFFF { raw_pid } else { 0 };
+                    if pid < pcnt {
+                        var cur_off: u64 = 0; var has_msgs = false; var inc: u64 = 0; var ogen: u64 = 0;
+                        if hot_engine::get_live_partition_head(db, s_num, t_num, pid, cur_off, has_msgs, inc, ogen) && has_msgs {
+                            let start_off, has_any = message_ctx::resolve_poll_start_offset(strat, has_msgs, cur_off, false, 0, cnt);
+                            let max_c: u32 = if cnt == 0 { 1000 } else { cnt };
+                            if has_any {
+                                var c_off: u64 = 0; var c_inc: u64 = 0; var c_ogen: u64 = 0; var mcnt: u32 = 0; var cnext: u64 = 0;
+                                var raw_batch: u8[>..] = [];
+                                if hot_engine::try_poll_hot_raw_batch(db, s_num, t_num, pid, start_off, max_c, ctx.enc,
+                                        c_off, c_inc, c_ogen, mcnt, cnext, raw_batch) == 1 {
+                                    var m_view: u32 = 0; var m_op: u64 = 0; var m_cm: u64 = 0;
+                                    schema::read_meta_view_op(db, m_view, m_op, m_cm);
+                                    let pr = messaging_service::PollResult {
+                                        ctx: message_ctx::PartitionContext { incarnation: c_inc, owner_generation: c_ogen, metadata_op: m_op },
+                                        partition_id: pid, current_offset: c_off, count: mcnt, chain_next_offset: cnext,
+                                    };
+                                    write_reply_poll_raw_direct(db, req_h, pr, raw_batch[..], false, now_us, out_frame);
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    dispatch(ctx, db, sess, req_h, body_mut, out_frame, defer_out);
+}
 
 fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
             sess: BinarySession&, req_h: const wire_ctx::VsrRequestHeader&,
@@ -602,6 +815,7 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
         if !identity_ctx::can_manage_servers(actor.user_id, actor.permissions) {
             write_reply(db, req_h, identity_ctx::ERR_UNAUTHORIZED, "", now_us, out_frame); return;
         }
+        hot_engine::flush_all(db);
         var snap: u8[>..] = [];
         let serr = segment_store::create_snapshot_bytes(ctx.db_path[..], snap);
         if kboot_ddd::is_err(serr) {
@@ -996,7 +1210,7 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
             if oa && ack_b == 0 { ack_none = true; }
         }
         var t = stream_ctx::TopicAggregate { .. };
-        let terr = topology_service::qry_get_topic(db, sid, tid, t);
+        let terr = topology_service::qry_get_topic_fast(db, sid, tid, t);
         if kboot_ddd::is_err(terr) { write_reply(db, req_h, identity_ctx::domain_err_code(terr), "", now_us, out_frame); return; }
         if !identity_ctx::can_send_messages(actor.user_id, actor.permissions, t.stream_id, t.topic_id) {
             write_reply(db, req_h, identity_ctx::ERR_UNAUTHORIZED, "", now_us, out_frame); return;
@@ -1060,15 +1274,24 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
         }
 
         var t = stream_ctx::TopicAggregate { .. };
-        let terr = topology_service::qry_get_topic(db, sid, tid, t);
+        let terr = topology_service::qry_get_topic_fast(db, sid, tid, t);
         if kboot_ddd::is_err(terr) { write_reply(db, req_h, identity_ctx::domain_err_code(terr), "", now_us, out_frame); return; }
         if !identity_ctx::can_poll_messages(actor.user_id, actor.permissions, t.stream_id, t.topic_id) {
             write_reply(db, req_h, identity_ctx::ERR_UNAUTHORIZED, "", now_us, out_frame); return;
         }
 
-        var pr = messaging_service::PollResult { .. };
-        var msgs = message_ctx::MessageList { .. };
         let do_commit = auto_commit || ack_on_read;
+        var pr = messaging_service::PollResult { .. };
+        // Zero-copy hot-slab TCP poll fast path (0 decode, 0 re-encode, 0 re-hash, direct reply frame!)
+        if code == wire_ctx::CMD_POLL_MESSAGES {
+            var raw_batch: u8[>..] = [];
+            if messaging_service::try_poll_raw_fast(db, ctx.enc, t, cref, has_pid, raw_pid,
+                    strat, cnt, do_commit, now_us, pr, raw_batch) == 1 {
+                write_reply_poll_raw_direct(db, req_h, pr, raw_batch[..], false, now_us, out_frame);
+                return;
+            }
+        }
+        var msgs = message_ctx::MessageList { .. };
         let perr = messaging_service::qry_poll_messages(db, ctx.data_dir[..], ctx.enc, cref,
             sess.client_id, req_h.owner_generation as! u32, sid, tid, has_pid, raw_pid,
             strat, cnt, do_commit, now_us, pr, msgs);
@@ -1118,7 +1341,15 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
         let strat, o4 = wire_ctx::read_wire_polling_strategy(r);
         if !(o1 && o2 && o3 && o4) { write_reply(db, req_h, identity_ctx::ERR_INVALID_FORMAT, "", now_us, out_frame); return; }
         let cref = message_ctx::ConsumerRef { kind: message_ctx::CONSUMER_INDIVIDUAL, id: stream_ctx::id_numeric(sess.client_id) };
+        var t = stream_ctx::TopicAggregate { .. };
+        let terr = topology_service::qry_get_topic_fast(db, sid, tid, t);
+        if kboot_ddd::is_err(terr) { write_reply(db, req_h, identity_ctx::domain_err_code(terr), "", now_us, out_frame); return; }
         var pr = messaging_service::PollResult { .. };
+        var raw_batch: u8[>..] = [];
+        if messaging_service::try_poll_raw_fast(db, ctx.enc, t, cref, true, pid, strat, 1000, false, now_us, pr, raw_batch) == 1 {
+            write_reply_poll_raw_direct(db, req_h, pr, raw_batch[..], true, now_us, out_frame);
+            return;
+        }
         var msgs = message_ctx::MessageList { .. };
         let perr = messaging_service::qry_poll_messages(db, ctx.data_dir[..], ctx.enc, cref,
             sess.client_id, 0, sid, tid, true, pid, strat, 1000, false, now_us, pr, msgs);

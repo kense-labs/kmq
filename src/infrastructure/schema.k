@@ -9,6 +9,7 @@ import std;
 import kboot;
 import kboot_ddd;
 import kboot_orm;
+import src.infrastructure.hot_engine;
 
 fn migrate_all(db: const kboot_orm::Db&) -> kboot_ddd::DomainError {
     let e0 = kboot::bootstrap_storage(db);
@@ -230,10 +231,12 @@ fn next_meta_op(db: const kboot_orm::Db&, kind: const u8[:], res_id: u32,
     let _ = kboot_orm::sqlite_bind_text(ins, 5, summary);
     let _ = kboot_orm::sqlite_step(ins);
     kboot_orm::sqlite_finalize(ins);
+    hot_engine::invalidate_meta_cache();
     return op, kboot_ddd::ok_err();
 }
 
 fn read_meta_view_op(db: const kboot_orm::Db&, view_out: u32&, op_out: u64&, commit_out: u64&) {
+    if hot_engine::get_meta_view_op(db, view_out, op_out, commit_out) { return; }
     view_out = 0; op_out = 0; commit_out = 0;
     let st, err = kboot_orm::db_prepare(db, "SELECT view, op, commit_op FROM kmq_meta_state WHERE id = 1");
     if kboot_ddd::is_err(err) { return; }
@@ -241,6 +244,7 @@ fn read_meta_view_op(db: const kboot_orm::Db&, view_out: u32&, op_out: u64&, com
         view_out = kboot_orm::sqlite_col_int(st, 0) as! u32;
         op_out = kboot_orm::sqlite_col_int(st, 1) as! u64;
         commit_out = kboot_orm::sqlite_col_int(st, 2) as! u64;
+        hot_engine::set_meta_view_op(db, view_out, op_out, commit_out);
     }
     kboot_orm::sqlite_finalize(st);
 }

@@ -23,6 +23,7 @@ import src.domain.wire_ctx;
 import src.infrastructure.crypto_kmq;
 import src.infrastructure.schema;
 import src.infrastructure.segment_store;
+import src.infrastructure.hot_engine;
 import src.infrastructure.vsr_replicator;
 import src.application.identity_service;
 import src.application.topology_service;
@@ -126,10 +127,10 @@ fn parse_page_query(q: const u8[:]) -> cluster_ctx::PageQuery {
     return pq;
 }
 
-fn split_path_segs(path: const u8[:], segs: u8[..255][16]&) -> i64 {
+fn split_path_segs(path: const u8[:], segs: u8[..255][8]&) -> i64 {
     var cnt: i64 = 0;
     var pos: i64 = 0;
-    while pos < path.len && cnt < 16 {
+    while pos < path.len && cnt < 8 {
         while pos < path.len && path[pos] == '/' { pos += 1; }
         if pos >= path.len { break; }
         var end = pos;
@@ -367,6 +368,221 @@ fn parse_permissions_json(r: json::Reader&, out: identity_ctx::Permissions&) {
 // Main HTTP Request Dispatcher
 // ---------------------------------------------------------------------------
 
+// Zero-copy HTTP data-plane fast path for single-node POST/GET /streams/{s}/topics/{t}/messages.
+// Avoids 6 KB UserAggregate copy, 1.5 KB TopicAggregate copy, 2 KB segs[8] stack zeroing, and response buffer double-copy.
+// Returns true if handled, false to fall through to full router (cache miss, cluster mode, auth refresh, etc.).
+fn try_dispatch_http_messages_fast(ctx: const ServerCtx&, db: const kboot_orm::Db&,
+                                   req: const kboot_http::Request&, resp: kboot_http::Response&,
+                                   now_us: u64, now_sec: i64) -> bool {
+    if ctx.cluster.peer_count > 0 { return false; }
+    let method = req.method[..];
+    let is_send = method == "POST";
+    let is_poll = method == "GET";
+    if !is_send && !is_poll { return false; }
+    let path = req.path[..];
+    if !starts_with(path, "/streams/") || !ends_with(path, "/messages") { return false; }
+    // Parse /streams/{s}/topics/{t}/messages via zero-copy slices
+    let after_s = path[9..];
+    let sl1 = find(after_s, "/topics/");
+    if sl1 <= 0 { return false; }
+    let s_seg = after_s[..sl1];
+    if find(s_seg, "/") >= 0 { return false; }
+    let after_t = after_s[sl1 + 8..];
+    let sl2 = find(after_t, "/messages");
+    if sl2 <= 0 || sl2 + 9 != after_t.len { return false; }
+    let t_seg = after_t[..sl2];
+    if find(t_seg, "/") >= 0 { return false; }
+
+    // Check cached topic first (zero copy)
+    let sid = stream_ctx::id_from_str(s_seg);
+    let tid = stream_ctx::id_from_str(t_seg);
+    var s_num: u32 = 0; var t_num: u32 = 0; var pcnt: u32 = 0; var smb: u64 = 0; var mts: u64 = 0;
+    if hot_engine::find_topic_cache_slot(db, sid, tid, s_num, t_num, pcnt, smb, mts) < 0 {
+        return false;
+    }
+
+    // Check Bearer JWT directly in cache (zero 6 KB UserAggregate copy!)
+    var bearer: u8[>..] = [];
+    if !extract_bearer_token(req, bearer) { return false; }
+    let perm_rc = hot_engine::check_jwt_cache_msg_perm(db, bearer[..], now_sec, is_send, s_num, t_num);
+    if perm_rc == 0 { return false; } // cache miss -> run full auth + populate cache
+    if perm_rc < 0 {
+        resp_code_err(resp, identity_ctx::ERR_UNAUTHORIZED, if is_send { "send_messages required" } else { "poll_messages required" });
+        return true;
+    }
+    if is_send {
+        let rerr = cluster_ctx::can_accept_write(local_node_role(db, ctx.cluster), false);
+        if kboot_ddd::is_err(rerr) { resp_iggy_err(resp, rerr); return true; }
+    }
+
+    let query = req.query[..];
+    if is_poll {
+        // Reject HTTP-forbidden params cleanly, fall through for complex strategies
+        if find(query, "auto_commit=") >= 0 || find(query, "consumer_kind=consumer_group") >= 0 {
+            return false;
+        }
+        var has_pid = false; var pid: u32 = 0;
+        var skind: u8 = message_ctx::POLL_OFFSET; var sval: u64 = 0; var cnt: u32 = 10;
+        var val: u8[>..] = [];
+        if query_param(query, "partition_id", val) && val.len > 0 {
+            let n, ok = parse_int(val[..], 10);
+            if ok && n >= 0 { has_pid = true; pid = n as! u32; }
+        }
+        if query_param(query, "kind", val) {
+            if val[..] == "offset" { skind = message_ctx::POLL_OFFSET; }
+            else if val[..] == "first" { skind = message_ctx::POLL_FIRST; }
+            else if val[..] == "last" { skind = message_ctx::POLL_LAST; }
+            else { return false; }
+        }
+        if query_param(query, "value", val) {
+            let n, ok = parse_int(val[..], 10);
+            if ok && n >= 0 { sval = n as! u64; }
+        }
+        if query_param(query, "count", val) {
+            let n, ok = parse_int(val[..], 10);
+            if ok && n > 0 { cnt = n as! u32; }
+        }
+        let eff_pid = if has_pid { pid } else { 0 };
+        if eff_pid >= pcnt { return false; }
+        var cur_off: u64 = 0; var has_msgs = false; var inc: u64 = 0; var ogen: u64 = 0;
+        if !hot_engine::get_live_partition_head(db, s_num, t_num, eff_pid, cur_off, has_msgs, inc, ogen) || !has_msgs {
+            return false;
+        }
+        let strat = message_ctx::PollingStrategy { kind: skind, value: sval };
+        let start_off, has_any = message_ctx::resolve_poll_start_offset(strat, has_msgs, cur_off, false, 0, cnt);
+        if !has_any { return false; }
+        var m_view: u32 = 0; var m_op: u64 = 0; var m_cm: u64 = 0;
+        schema::read_meta_view_op(db, m_view, m_op, m_cm);
+        resp.body.clear();
+        if hot_engine::try_poll_hot_http_json(db, s_num, t_num, eff_pid, start_off, cnt, m_op, ctx.enc, resp.body) == 1 {
+            resp.status = 200;
+            resp.content_type = "application/json";
+            return true;
+        }
+        return false;
+    }
+
+    // Fast HTTP POST /streams/{s}/topics/{t}/messages
+    var ack_none = false;
+    if query.len > 0 {
+        var ack_q: u8[>..] = [];
+        ack_none = query_param(query, "ack", ack_q) && ack_q[..] == "none";
+    }
+    var part = stream_ctx::Partitioning { kind: stream_ctx::PART_KIND_BALANCED, .. };
+    var mlist = message_ctx::MessageList { .. };
+    var prod_id: u64 = 0; var prod_ep: u16 = 0; var prod_seq: u32 = 0; var pflags: u8 = 0;
+
+    var r = json::reader(req.body[..]); var sc: u8[>..] = [];
+    json::each_member(r) { k =>
+        if k == "partitioning" {
+            var pkind: u8[..31] = ""; var pval_s: u8[..255] = "";
+            json::each_member(r) { pk =>
+                if pk == "kind" { pkind = kboot_ddd::clip(json::read_string(r, sc), 31); }
+                else if pk == "value" { pval_s = kboot_ddd::clip(json::read_string(r, sc), 255); }
+                else { json::skip(r); }
+            }
+            if pkind[..] == "partition_id" {
+                part.kind = stream_ctx::PART_KIND_PARTITION_ID;
+                var dec_p: u8[>..] = [];
+                if base64::decode(dec_p, pval_s[..]) && dec_p.len >= 4 {
+                    part.partition_id = (dec_p[0] as u32) | ((dec_p[1] as u32) << 8) | ((dec_p[2] as u32) << 16) | ((dec_p[3] as u32) << 24);
+                } else {
+                    let n, ok = parse_int(pval_s[..], 10);
+                    if ok && n >= 0 { part.partition_id = n as! u32; }
+                }
+            } else if pkind[..] == "messages_key" {
+                part.kind = stream_ctx::PART_KIND_MESSAGES_KEY;
+                var dec_k: u8[>..] = [];
+                if base64::decode(dec_k, pval_s[..]) && dec_k.len > 0 {
+                    part.key = kboot_ddd::clip(dec_k[..], 255);
+                } else {
+                    part.key = kboot_ddd::clip(pval_s[..], 255);
+                }
+            }
+        } else if k == "producer_id" {
+            prod_id = json::read_int(r) as! u64;
+            pflags |= message_ctx::BATCH_FLAG_PRODUCER;
+        } else if k == "epoch" {
+            prod_ep = json::read_int(r) as! u16;
+        } else if k == "base_sequence" {
+            prod_seq = json::read_int(r) as! u32;
+        } else if k == "messages" {
+            var pl_raw: u8[>..] = [];
+            json::each_element(r) {
+                var mid_lo: u64 = 0;
+                pl_raw.clear();
+                json::each_member(r) { mk =>
+                    if mk == "id" { mid_lo = json::read_int(r) as! u64; }
+                    else if mk == "header" {
+                        json::each_member(r) { hk =>
+                            if hk == "id" { mid_lo = json::read_int(r) as! u64; }
+                            else { json::skip(r); }
+                        }
+                    } else if mk == "payload" {
+                        let b64_s = json::read_string(r, sc);
+                        if !base64::decode(pl_raw, b64_s) {
+                            pl_raw.clear();
+                            pl_raw.append(b64_s);
+                        }
+                    } else { json::skip(r); }
+                }
+                message_ctx::msg_list_push(mlist, 0, now_us, now_us, 0, mid_lo, 0, pl_raw[..], "");
+            }
+        } else { json::skip(r); }
+    }
+    if (pflags & message_ctx::BATCH_FLAG_PRODUCER) != 0 && prod_id > 0 {
+        // Idempotent producer uses standard messaging_service path
+        let corr = kboot_ddd::CorrelationContext { .. };
+        var sr = messaging_service::SendResult { .. };
+        let serr = messaging_service::cmd_send_messages(db, ctx.data_dir[..], ctx.enc, sid, tid, part,
+            prod_id, prod_ep, prod_seq, pflags, mlist, !ack_none, now_us, corr, sr);
+        if kboot_ddd::is_err(serr) { resp_iggy_err(resp, serr); return true; }
+        kboot_http::resp_set_header(resp, "Iggy-Durability", if ack_none { "none" } else { "replicated" });
+        if ack_none { kboot_http::resp_empty(resp, 202); return true; }
+        resp.body.clear();
+        format(resp.body, "{\"partition_id\":", sr.partition_id, ",\"base_offset\":", sr.base_offset,
+               ",\"timestamp\":", sr.timestamp, ",\"count\":", sr.count, "}");
+        resp.status = 201; resp.content_type = "application/json";
+        return true;
+    }
+    if mlist.metas.len == 0 {
+        resp_code_err(resp, identity_ctx::ERR_INVALID_MESSAGES_COUNT, "messages list cannot be empty");
+        return true;
+    }
+    var rr_val: u64 = 0;
+    if part.kind == stream_ctx::PART_KIND_BALANCED {
+        rr_val = messaging_service::resolve_rr_counter(db, s_num, t_num);
+    }
+    let pid, perr = stream_ctx::select_partition(part, pcnt, rr_val);
+    if kboot_ddd::is_err(perr) { resp_iggy_err(resp, perr); return true; }
+    let slot = hot_engine::load_or_get_partition_ids(db, ctx.data_dir[..], s_num, t_num, pid, smb, mts);
+    if slot < 0 {
+        resp_code_err(resp, identity_ctx::ERR_PARTITION_NOT_FOUND, "partition not found");
+        return true;
+    }
+    let base_offset = hot_engine::slot_next_base_offset(slot);
+    let msg_cnt: u32 = mlist.metas.len as! u32;
+    var batch_bytes: u8[>..] = [];
+    let berr = message_ctx::build_canonical_batch(pid, base_offset, now_us, 0, 0, 0, 0, mlist, batch_bytes);
+    if kboot_ddd::is_err(berr) { resp_iggy_err(resp, berr); return true; }
+    var written: u64 = 0;
+    let aerr = hot_engine::append_placed_batch(db, ctx.data_dir[..], slot, base_offset, msg_cnt, now_us, batch_bytes[..], ctx.enc, written);
+    if kboot_ddd::is_err(aerr) { resp_iggy_err(resp, aerr); return true; }
+    messaging_service::bump_partition_notify();
+
+    kboot_http::resp_set_header(resp, "Iggy-Durability", if ack_none { "none" } else { "replicated" });
+    if ack_none {
+        kboot_http::resp_empty(resp, 202);
+    } else {
+        resp.body.clear();
+        format(resp.body, "{\"partition_id\":", pid, ",\"base_offset\":", base_offset,
+               ",\"timestamp\":", now_us, ",\"count\":", msg_cnt, "}");
+        resp.status = 201;
+        resp.content_type = "application/json";
+    }
+    return true;
+}
+
 fn dispatch(ctx: const ServerCtx&, db: const kboot_orm::Db&,
             req: const kboot_http::Request&, resp: kboot_http::Response&) {
     kboot_http::resp_reset(resp);
@@ -450,6 +666,11 @@ fn dispatch(ctx: const ServerCtx&, db: const kboot_orm::Db&,
         return;
     }
 
+    // Fast data-plane path for POST/GET /streams/{s}/topics/{t}/messages (zero 6KB actor copy!)
+    if try_dispatch_http_messages_fast(ctx, db, req, resp, now_us, now_sec) {
+        return;
+    }
+
     // All remaining endpoints require valid Bearer JWT
     var bearer: u8[>..] = [];
     if !extract_bearer_token(req, bearer) {
@@ -460,7 +681,13 @@ fn dispatch(ctx: const ServerCtx&, db: const kboot_orm::Db&,
     let aerr = identity_service::qry_authenticate_jwt(db, bearer[..], ctx.jwt_secret[..], now_sec, actor);
     if kboot_ddd::is_err(aerr) { resp_iggy_err(resp, aerr); return; }
 
-    let corr = kboot_ddd::correlation_new("http", actor.username[..], path);
+    // Avoid getentropy() UUID syscall on hot message data-plane paths
+    let is_hot_msg_path = ends_with(path, "/messages");
+    let corr = if is_hot_msg_path {
+        kboot_ddd::CorrelationContext { .. }
+    } else {
+        kboot_ddd::correlation_new("http", actor.username[..], path)
+    };
 
     // Follower write fencing: reject direct mutating HTTP calls when this node is not the current Primary.
     let is_mutating_http = (method == "POST" || method == "PUT" || method == "DELETE") &&
@@ -623,6 +850,7 @@ fn dispatch(ctx: const ServerCtx&, db: const kboot_orm::Db&,
         if !identity_ctx::can_manage_servers(actor.user_id, actor.permissions) {
             resp_code_err(resp, identity_ctx::ERR_UNAUTHORIZED, "manage_servers permission required"); return;
         }
+        hot_engine::flush_all(db);
         var snap: u8[>..] = [];
         let serr = segment_store::create_snapshot_bytes(ctx.db_path[..], snap);
         if kboot_ddd::is_err(serr) { resp_iggy_err(resp, serr); return; }
@@ -631,7 +859,7 @@ fn dispatch(ctx: const ServerCtx&, db: const kboot_orm::Db&,
     }
 
     // Parse path segments for resource routing
-    var segs: u8[..255][16] = [""; 16];
+    var segs: u8[..255][8] = [""; 8];
     let nseg = split_path_segs(path, segs);
     if nseg == 0 { resp_code_err(resp, identity_ctx::ERR_INVALID_COMMAND, "not found"); return; }
 
@@ -1006,7 +1234,11 @@ fn dispatch(ctx: const ServerCtx&, db: const kboot_orm::Db&,
             if nseg >= 4 {
                 let tid = stream_ctx::id_from_str(segs[3][..]);
                 var t = stream_ctx::TopicAggregate { .. };
-                let terr = topology_service::qry_get_topic(db, sid, tid, t);
+                let terr = if nseg == 4 && method == "GET" {
+                    topology_service::qry_get_topic(db, sid, tid, t)
+                } else {
+                    topology_service::qry_get_topic_fast(db, sid, tid, t)
+                };
                 if kboot_ddd::is_err(terr) { resp_iggy_err(resp, terr); return; }
                 if nseg == 4 {
                     if method == "GET" {
@@ -1153,8 +1385,11 @@ fn dispatch(ctx: const ServerCtx&, db: const kboot_orm::Db&,
                         if !identity_ctx::can_send_messages(actor.user_id, actor.permissions, t.stream_id, t.topic_id) {
                             resp_code_err(resp, identity_ctx::ERR_UNAUTHORIZED, "send_messages required"); return;
                         }
-                        var ack_q: u8[>..] = [];
-                        let ack_none = query_param(query, "ack", ack_q) && ack_q[..] == "none";
+                        var ack_none = false;
+                        if query.len > 0 {
+                            var ack_q: u8[>..] = [];
+                            ack_none = query_param(query, "ack", ack_q) && ack_q[..] == "none";
+                        }
                         var part = stream_ctx::Partitioning { kind: stream_ctx::PART_KIND_BALANCED, .. };
                         var mlist = message_ctx::MessageList { .. };
                         var prod_id: u64 = 0; var prod_ep: u16 = 0; var prod_seq: u32 = 0; var pflags: u8 = 0;
@@ -1162,10 +1397,10 @@ fn dispatch(ctx: const ServerCtx&, db: const kboot_orm::Db&,
                         var r = json::reader(req.body[..]); var sc: u8[>..] = [];
                         json::each_member(r) { k =>
                             if k == "partitioning" {
-                                var pkind: u8[>..] = []; var pval_s: u8[>..] = [];
+                                var pkind: u8[..31] = ""; var pval_s: u8[..255] = "";
                                 json::each_member(r) { pk =>
-                                    if pk == "kind" { pkind.append(json::read_string(r, sc)); }
-                                    else if pk == "value" { pval_s.append(json::read_string(r, sc)); }
+                                    if pk == "kind" { pkind = kboot_ddd::clip(json::read_string(r, sc), 31); }
+                                    else if pk == "value" { pval_s = kboot_ddd::clip(json::read_string(r, sc), 255); }
                                     else { json::skip(r); }
                                 }
                                 if pkind[..] == "partition_id" {
@@ -1194,8 +1429,10 @@ fn dispatch(ctx: const ServerCtx&, db: const kboot_orm::Db&,
                             } else if k == "base_sequence" {
                                 prod_seq = json::read_int(r) as! u32;
                             } else if k == "messages" {
+                                var pl_raw: u8[>..] = [];
                                 json::each_element(r) {
-                                    var mid_lo: u64 = 0; var pl_b64: u8[>..] = []; var pl_raw: u8[>..] = [];
+                                    var mid_lo: u64 = 0;
+                                    pl_raw.clear();
                                     json::each_member(r) { mk =>
                                         if mk == "id" { mid_lo = json::read_int(r) as! u64; }
                                         else if mk == "header" {
@@ -1204,12 +1441,12 @@ fn dispatch(ctx: const ServerCtx&, db: const kboot_orm::Db&,
                                                 else { json::skip(r); }
                                             }
                                         } else if mk == "payload" {
-                                            pl_b64.append(json::read_string(r, sc));
+                                            let b64_s = json::read_string(r, sc);
+                                            if !base64::decode(pl_raw, b64_s) {
+                                                pl_raw.clear();
+                                                pl_raw.append(b64_s);
+                                            }
                                         } else { json::skip(r); }
-                                    }
-                                    if !base64::decode(pl_raw, pl_b64[..]) {
-                                        pl_raw.clear();
-                                        pl_raw.append(pl_b64[..]);
                                     }
                                     message_ctx::msg_list_push(mlist, 0, now_us, now_us, 0, mid_lo, 0, pl_raw[..], "");
                                 }
@@ -1281,13 +1518,17 @@ fn dispatch(ctx: const ServerCtx&, db: const kboot_orm::Db&,
                             if ok && n > 0 { cnt = n as! u32; }
                         }
                         let strat = message_ctx::PollingStrategy { kind: skind, value: sval };
+                        var j: u8[>..] = [];
+                        if messaging_service::try_poll_http_json_fast(db, ctx.enc, t, has_pid, pid, strat, cnt, j) == 1 {
+                            kboot_http::resp_json(resp, 200, j[..]);
+                            return;
+                        }
                         var pr = messaging_service::PollResult { .. };
                         var msgs = message_ctx::MessageList { .. };
                         let perr = messaging_service::qry_poll_messages(db, ctx.data_dir[..], ctx.enc, cref,
                             0, 0, sid, tid, has_pid, pid, strat, cnt, false, now_us, pr, msgs);
                         if kboot_ddd::is_err(perr) { resp_iggy_err(resp, perr); return; }
 
-                        var j: u8[>..] = [];
                         format(j, "{\"context\":{\"incarnation\":", pr.ctx.incarnation,
                                ",\"owner_generation\":", pr.ctx.owner_generation,
                                ",\"metadata_op\":", pr.ctx.metadata_op,
@@ -1298,15 +1539,13 @@ fn dispatch(ctx: const ServerCtx&, db: const kboot_orm::Db&,
                             if i > 0 { j.push(','); }
                             let m = msgs.metas[i];
                             let pl = message_ctx::msg_payload(msgs, i);
-                            var pb64: u8[>..] = [];
-                            base64::encode(pb64, pl);
                             format(j, "{\"header\":{\"checksum\":", m.checksum,
                                    ",\"id\":", m.id_lo, ",\"offset\":", m.offset,
                                    ",\"timestamp\":", m.timestamp, ",\"origin_timestamp\":", m.origin_timestamp,
                                    ",\"user_headers_length\":", m.headers_len, ",\"payload_length\":", m.payload_len,
-                                   "},\"payload\":");
-                            json::format_string(j, pb64[..]);
-                            j.push('}');
+                                   "},\"payload\":\"");
+                            base64::encode(j, pl);
+                            j.append("\"}");
                         }
                         j.append("]}");
                         kboot_http::resp_json(resp, 200, j[..]);

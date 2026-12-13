@@ -253,6 +253,7 @@ fn try_parse_http_request(buf: u8[>..]&, req: kboot_http::Request&, want_close: 
     var clen: i64 = 0;
     var has_clen = false;
     var is_chunked = false;
+    kboot_http::req_reset(req);
     var hpos: i64 = if first_nl >= 0 { first_nl + 2 } else { hdr_end };
     while hpos < hdr_end {
         let rel_nl = find(hdr_block[hpos..], "\r\n");
@@ -273,6 +274,10 @@ fn try_parse_http_request(buf: u8[>..]&, req: kboot_http::Request&, want_close: 
         } else if ci_eq(k, "connection") && ci_eq(v, "close") {
             want_close = true;
         }
+        req.headers.push(kboot_http::HeaderKV {
+            name: kboot_ddd::clip(k, 63),
+            value: kboot_ddd::clip(v, 511),
+        });
         hpos = if rel_nl < 0 { hdr_end } else { lend + 2 };
     }
     if is_chunked && has_clen { return -1; }
@@ -280,8 +285,11 @@ fn try_parse_http_request(buf: u8[>..]&, req: kboot_http::Request&, want_close: 
 
     let body_start = hdr_end + 4;
     var consumed: i64 = 0;
-    var body_bytes: u8[>..] = [];
-    if is_chunked {
+    if !is_chunked {
+        if buf.len - body_start < clen { return 0; }
+        consumed = body_start + clen;
+        if clen > 0 { req.body.append(buf[body_start..body_start + clen]); }
+    } else {
         var cp = body_start;
         var done = false;
         while cp < buf.len {
@@ -297,17 +305,12 @@ fn try_parse_http_request(buf: u8[>..]&, req: kboot_http::Request&, want_close: 
                 break;
             }
             if cp + sz + 2 > buf.len { return 0; }
-            body_bytes.append(buf[cp..cp + sz]);
+            req.body.append(buf[cp..cp + sz]);
             cp += sz + 2;
         }
         if !done { return 0; }
-    } else {
-        if buf.len - body_start < clen { return 0; }
-        if clen > 0 { body_bytes.append(buf[body_start..body_start + clen]); }
-        consumed = body_start + clen;
     }
 
-    kboot_http::req_reset(req);
     req.method = kboot_ddd::clip(method, 15);
     req.raw_target = kboot_ddd::clip(raw_target, 1023);
     let qm = find(raw_target, "?");
@@ -320,24 +323,6 @@ fn try_parse_http_request(buf: u8[>..]&, req: kboot_http::Request&, want_close: 
         req.path = kboot_ddd::clip(dp[..], 511);
     }
     req.query = if qm >= 0 { kboot_ddd::clip(raw_target[qm + 1..], 511) } else { "" };
-
-    hpos = if first_nl >= 0 { first_nl + 2 } else { hdr_end };
-    while hpos < hdr_end {
-        let rel_nl = find(hdr_block[hpos..], "\r\n");
-        let lend = if rel_nl < 0 { hdr_end } else { hpos + rel_nl };
-        let line = hdr_block[hpos..lend];
-        let col = find(line, ":");
-        if col > 0 {
-            let k = trim(line[..col]);
-            let v = trim(line[col + 1..]);
-            req.headers.push(kboot_http::HeaderKV {
-                name: kboot_ddd::clip(k, 63),
-                value: kboot_ddd::clip(v, 511),
-            });
-        }
-        hpos = if rel_nl < 0 { hdr_end } else { lend + 2 };
-    }
-    req.body.append(body_bytes[..]);
 
     let rem = buf.len - consumed;
     if rem > 0 {
@@ -398,6 +383,36 @@ fn format_http_response(is_head: bool, resp: const kboot_http::Response&, keep_a
 // 4. TCP 256-Byte VSR Binary Frame Extractor
 // Returns: 1 = extracted 1 frame, 0 = need more bytes, -1 = invalid frame
 // ---------------------------------------------------------------------------
+
+// Zero-copy VSR frame peek with read cursor `rpos` (avoids copying 1 MB SEND bodies or memmoving pipelined buffers).
+// Returns: 1 = frame ready at [rpos + 256 .. rpos + total], 0 = need more bytes, -1 = invalid frame.
+fn try_peek_vsr_frame(buf: const u8[:], rpos: i64, hdr_out: wire_ctx::VsrRequestHeader&,
+                      body_start_out: i64&, body_end_out: i64&) -> i32 {
+    let avail = buf.len - rpos;
+    if avail < wire_ctx::VSR_HEADER_SIZE { return 0; }
+    let hdr, ok = wire_ctx::decode_vsr_request_header(buf[rpos..]);
+    if !ok { return -1; }
+    let total = hdr.size as i64;
+    if avail < total { return 0; }
+    hdr_out = hdr;
+    body_start_out = rpos + wire_ctx::VSR_HEADER_SIZE;
+    body_end_out = rpos + total;
+    return 1;
+}
+
+fn consume_buf_cursor(buf: u8[>..]&, rpos: i64&, new_pos: i64) {
+    if new_pos >= buf.len {
+        buf.clear();
+        rpos = 0;
+    } else if new_pos > 65536 {
+        let rem = buf.len - new_pos;
+        for i in rem { buf[i] = buf[new_pos + i]; }
+        buf.resize(rem);
+        rpos = 0;
+    } else {
+        rpos = new_pos;
+    }
+}
 
 fn try_extract_vsr_frame(buf: u8[>..]&, hdr_out: wire_ctx::VsrRequestHeader&, body_out: u8[>..]&) -> i32 {
     body_out.clear();
