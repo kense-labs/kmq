@@ -11,19 +11,21 @@
 | **TCP 256B VSR Binary** | `:8090` | 256-byte VSR `RequestHeader`/`ReplyHeader`/`EvictionHeader`, Result-Framed replies, 61 active commands, retired command rejection, live `POLL_MESSAGES_DEFERRED` (`106`) & `CANCEL_DEFERRED_REQUEST` (`108`). |
 | **WebSocket 256B VSR** | `:8092` | RFC 6455 handshake (`SHA-1` Accept key), masked binary VSR framing, `PING`/`PONG` heartbeat. |
 | **Storage Engine** | Disk + SQLite WAL | Iggy segment `.log` + 24B sparse `.index` + `XxHash3_64` bitrot detection + crash-recovery tail truncation + optional `KMQE1` Encrypt-then-MAC encryption-at-rest. |
+| **Multi-Node VSR Cluster** | `--peers`, `--quorum` | Physical TCP 256B VSR replication from Primary to Followers, follower write fencing (`503 not_leader`), live view-change promotion (`POST /cluster/promote` & `kmq cluster promote`), quorum loss safety (`503 quorum_unavailable`). |
 | **Streaming Semantics** | All Protocols | Balanced / PartitionId / MessagesKey (`xxhash32`) partitioning, 7 polling strategies, idempotent producer epoch fencing + dedup, cooperative consumer group rebalancing + generation fencing. |
 
 ## Quickstart
 
 ```bash
-# Run lockfile check, audit, 13 unit tests, -O2 binary build, live E2E, and 8-spec TLA+ formal verification
+# Run lockfile check, audit, 15 unit tests, zero-warning -O2 build, multi-protocol + 3-node cluster E2E, and 9-spec TLA+ verification
 make all
 
 # Individual targets
-make test      # 13 unit tests across domain, infrastructure, application, interfaces
-make build     # Compile ./build/kmq (-O2)
-make e2e       # Live multi-protocol E2E test suite (supports RUNS=3)
-make verify    # 8 TLA+ specs / 30 invariants (Base + +1 + 30/30 mutants + 0 escape hatches)
+make test         # 15 unit tests across domain, infrastructure, application, interfaces
+make build        # Compile ./build/kmq (-O2, 0 warnings)
+make e2e          # Live multi-protocol E2E + 3-node physical VSR cluster E2E (supports RUNS=3 CLUSTER_RUNS=2)
+make e2e-cluster  # Live 3-node VSR replication, follower fencing, SIGKILL failover, quorum loss E2E
+make verify       # 9 TLA+ specs / 34 invariants (Base + +1 + 34/34 mutants + 0 escape hatches)
 ```
 
 ### Running the Server & CLI
@@ -38,10 +40,14 @@ make verify    # 8 TLA+ specs / 30 invariants (Base + +1 + 30/30 mutants + 0 esc
 # Native TCP VSR CLI commands
 ./build/kmq ping
 ./build/kmq stats
-./build/kmq stream create orders
-./build/kmq topic create orders events --partitions 3
-./build/kmq message send orders events "hello kmq"
-./build/kmq message poll orders events
+./build/kmq stream create --name orders
+./build/kmq topic create --stream orders --name events --partitions 3
+./build/kmq message send --stream orders --topic events --partition-id 0 --payload "hello kmq"
+./build/kmq message poll --stream orders --topic events --partition-id 0
+./build/kmq user list
+./build/kmq cg create --stream orders --topic events --name billing
+./build/kmq cluster members
+./build/kmq cluster promote
 ```
 
 ## KMQ vs. `kboot_queue`

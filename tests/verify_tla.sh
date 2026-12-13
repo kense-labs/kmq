@@ -7,7 +7,7 @@ cd "$ROOT"
 export PATH="/opt/homebrew/opt/openjdk/bin:$PATH"
 export TLA2TOOLS_JAR="${TLA2TOOLS_JAR:-/Volumes/GXF-Q-8T/kense/kact/build/tla2tools.jar}"
 SCRIPTS="${DMOKA_TLA_SCRIPTS:-/Users/roylin/.gemini/config/plugins/dmoka-skills/skills/model-check-design/scripts}"
-BASE_REF="${BASE_REF:-127823fb00df}"
+BASE_REF="${BASE_REF:-dcbbdcecfcc5}"
 
 SPECS=(
     PartitionLogAndSegmentRoll
@@ -18,12 +18,13 @@ SPECS=(
     VsrMetadataConsensusAndSession
     AuthJwtPatAndRbacSafety
     SegmentBitrotAndCrashRecovery
+    MultiNodeVsrReplicationAndFailover
 )
 
 TMP_CFGS="$(mktemp -d "/tmp/kmq-tla-large-XXXXXX")"
 trap 'rm -rf "$TMP_CFGS"' EXIT
 
-echo "=== KMQ Formal Verification Suite (8 TLA+ Specs / 30 Invariants, base=$BASE_REF) ==="
+echo "=== KMQ Formal Verification Suite (9 TLA+ Specs / 34 Invariants, base=$BASE_REF) ==="
 
 echo ""
 echo "--- [1/5] Code Anchor Verification (anchors.sh) ---"
@@ -130,13 +131,27 @@ INVARIANT TornTailTruncatedCleanly
 INVARIANT CommittedPrefixAlwaysReadable
 CFG
 
+cat > "$TMP_CFGS/MultiNodeVsrReplicationAndFailover.large.cfg" <<'CFG'
+SPECIFICATION Spec
+CONSTANTS
+    Nodes = {"n1", "n2", "n3", "n4"}
+    InitLeader = "n1"
+    Quorum = 3
+    MaxView = 2
+    MaxEntries = 3
+INVARIANT FollowerNeverAcceptsDirectWrite
+INVARIANT QuorumWriteSurvivesFailover
+INVARIANT MonotonicClusterView
+INVARIANT ReplicaLogPrefixMatchesPrimary
+CFG
+
 for s in "${SPECS[@]}"; do
     echo "[$s — +1 size]"
     "$SCRIPTS/model-check-design.sh" "specs/tla/$s.tla" --config "$TMP_CFGS/$s.large.cfg" | grep -E "states:|actions|VERDICT:|reason:"
 done
 
 echo ""
-echo "--- [4/5] Able-to-Fail Mutant Proofs (All 30 Invariants) ---"
+echo "--- [4/5] Able-to-Fail Mutant Proofs (All 34 Invariants) ---"
 run_mutant() {
     local label="$1" spec="$2" cfg="$3" line="$4" from="$5" to="$6"
     echo "[$label]"
@@ -274,9 +289,26 @@ run_mutant "SegmentBitrotAndCrashRecovery / CommittedPrefixAlwaysReadable" \
     specs/tla/SegmentBitrotAndCrashRecovery.tla specs/tla/SegmentBitrotAndCrashRecovery.cfg 64 \
     "logFrames' = SubSeq(logFrames, 1, k)" "logFrames' = <<>>"
 
+# 9. MultiNodeVsrReplicationAndFailover (4 invariants)
+run_mutant "MultiNodeVsrReplicationAndFailover / FollowerNeverAcceptsDirectWrite" \
+    specs/tla/MultiNodeVsrReplicationAndFailover.tla specs/tla/MultiNodeVsrReplicationAndFailover.cfg 62 \
+    'IF role[f] /= "leader"' 'IF FALSE'
+
+run_mutant "MultiNodeVsrReplicationAndFailover / QuorumWriteSurvivesFailover" \
+    specs/tla/MultiNodeVsrReplicationAndFailover.tla specs/tla/MultiNodeVsrReplicationAndFailover.cfg 80 \
+    'logLen[f] >= committedLen' 'TRUE'
+
+run_mutant "MultiNodeVsrReplicationAndFailover / MonotonicClusterView" \
+    specs/tla/MultiNodeVsrReplicationAndFailover.tla specs/tla/MultiNodeVsrReplicationAndFailover.cfg 43 \
+    "view' = [n \\in Nodes |-> IF n \\in ackSet THEN view[l] ELSE view[n]]" "view' = [n \\in Nodes |-> 0]"
+
+run_mutant "MultiNodeVsrReplicationAndFailover / ReplicaLogPrefixMatchesPrimary" \
+    specs/tla/MultiNodeVsrReplicationAndFailover.tla specs/tla/MultiNodeVsrReplicationAndFailover.cfg 54 \
+    "logLen' = [logLen EXCEPT ![f] = logLen[f] + 1]" "logLen' = [logLen EXCEPT ![f] = logLen[l] + 1]"
+
 echo ""
 echo "--- [5/5] Escape-Hatch Audit (escape-hatches.sh $BASE_REF) ---"
 "$SCRIPTS/escape-hatches.sh" "$BASE_REF"
 
 echo ""
-echo "=== ALL 8 TLA+ SPECS / 30 INVARIANTS FORMALLY VERIFIED (BASE + +1 + 30/30 MUTANTS + 0 ESCAPE HATCHES) ==="
+echo "=== ALL 9 TLA+ SPECS / 34 INVARIANTS FORMALLY VERIFIED (BASE + +1 + 34/34 MUTANTS + 0 ESCAPE HATCHES) ==="

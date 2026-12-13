@@ -1,0 +1,18 @@
+# model-check-design freeze: spec=MultiNodeVsrReplicationAndFailover.tla config=MultiNodeVsrReplicationAndFailover.cfg at 2026-12-13T11:07Z
+# Do not edit. Weakening any line needs the user's approval and a fresh judge (references/judge.md).
+inv 6a91e0795251272f3dd800a1e6c7dfb81b14904851198a4cca64f1701f8cbb24 FollowerNeverAcceptsDirectWrite
+inv 9a14315ec3cc811e6b8cfe3e3129808d77234430b8918eceafd3d9e05174c864 QuorumWriteSurvivesFailover
+inv 6d2c1a73b208ca610f140e888048f13f13c8492eadaf91d3b545c591b214ef7a MonotonicClusterView
+inv 6cc986787e9e27922d6983ad673486fd3e205ad3067a16ec28da31ebd7c99078 ReplicaLogPrefixMatchesPrimary
+const Nodes {"n1", "n2", "n3"}
+const InitLeader "n1"
+const Quorum 2
+const MaxView 1
+const MaxEntries 2
+action CatchUpFollower
+action CrashLeader
+action DirectWriteToFollower
+action Done
+action PromoteFollower
+action QuorumWrite
+deadlock on

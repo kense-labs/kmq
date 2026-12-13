@@ -9,7 +9,7 @@ flowchart TD
     I["Interfaces Layer (src/interfaces/)<br/>http_router.k · binary_router.k · client_sdk.k · cli.k"]
     A["Application Layer (src/application/)<br/>identity_service.k · topology_service.k · consumer_group_service.k · messaging_service.k · system_service.k"]
     D["Domain Layer (src/domain/) — 100% PURE (Zero I/O, SQL, HTTP, OS/FFI)<br/>identity_ctx.k · stream_ctx.k · message_ctx.k · consumer_group_ctx.k · cluster_ctx.k · wire_ctx.k"]
-    F["Infrastructure Layer (src/infrastructure/)<br/>crypto_kmq.k · schema.k · segment_store.k · net_transport.k"]
+    F["Infrastructure Layer (src/infrastructure/)<br/>crypto_kmq.k · schema.k · segment_store.k · net_transport.k · vsr_replicator.k"]
 
     I --> A
     I --> F
@@ -21,7 +21,7 @@ flowchart TD
 
 ### Layer Purity Rules
 - **`src/domain/`**: Strictly pure value objects, aggregates, entities, domain invariants, hashing (`xxhash32`, `xxhash3_64`), and wire/batch binary codecs. Zero filesystem, zero SQLite, zero sockets, zero OS/FFI calls.
-- **`src/infrastructure/`**: Concrete adapters for cryptography (`SHA-1`, `PBKDF2-SHA256`, `HS256 JWT`, `KMQE1` Encrypt-then-MAC), SQLite3 WAL metadata & `kboot_ddd` Outbox persistence, Apache Iggy segment `.log`/`.index` disk engine, and Pure-K TLS 1.3 / HTTP 1.1 / TCP VSR / RFC 6455 WebSocket transport.
+- **`src/infrastructure/`**: Concrete adapters for cryptography (`SHA-1`, `PBKDF2-SHA256`, `HS256 JWT`, `KMQE1` Encrypt-then-MAC), SQLite3 WAL metadata & `kboot_ddd` Outbox persistence, Apache Iggy segment `.log`/`.index` disk engine, Pure-K TLS 1.3 / HTTP 1.1 / TCP VSR / RFC 6455 WebSocket transport, and multi-node physical TCP VSR replication (`vsr_replicator.k`).
 - **`src/application/`**: Transactional CQRS Command/Query handlers orchestrating Domain invariants and Infrastructure adapters inside SQLite `BEGIN IMMEDIATE` transactions with `UnitOfWork` and Outbox commits.
 - **`src/interfaces/`**: Multi-protocol transport routers (HTTP REST `:3000`, TCP 256B VSR `:8090`, WebSocket VSR `:8092`), Pure-K TCP client SDK, and `cordis_cli` CLI / async reactor.
 
@@ -47,7 +47,7 @@ flowchart TD
 
 ## 4. Formal Verification (TLA+ / TLC)
 
-All 8 specifications under `specs/tla/` are code-anchored to commit `127823fb00df` (`anchors.sh`), exhaustively verified with deadlock checking enabled at both **Base** and **`+1` Larger** bounds (`model-check-design.sh`), proven non-vacuous via **30/30** planted able-to-fail mutants (`able-to-fail.sh`), and audited for **0 escape hatches** (`escape-hatches.sh`).
+All 9 specifications under `specs/tla/` are code-anchored to git commits (`127823fb00df` / `dcbbdcecfcc5`) via `anchors.sh`, exhaustively verified with deadlock checking enabled at both **Base** and **`+1` Larger** bounds (`model-check-design.sh`), proven non-vacuous via **34/34** planted able-to-fail mutants (`able-to-fail.sh`), and audited for **0 escape hatches** (`escape-hatches.sh`).
 
 | # | TLA+ Spec | Invariants | Base Distinct States | `+1` Distinct States | Mutants Killed |
 | :-: | :--- | :-: | :-: | :-: | :-: |
@@ -59,4 +59,5 @@ All 8 specifications under `specs/tla/` are code-anchored to commit `127823fb00d
 | 6 | `VsrMetadataConsensusAndSession.tla` | 4 | 128 | 1,792 | 4/4 |
 | 7 | `AuthJwtPatAndRbacSafety.tla` | 4 | 119 | 22,033 | 4/4 |
 | 8 | `SegmentBitrotAndCrashRecovery.tla` | 4 | 66 | 132 | 4/4 |
-| **Total** | **8 Specs** | **30** | **485** | **26,800** | **30/30** |
+| 9 | `MultiNodeVsrReplicationAndFailover.tla` | 4 | 46 | 176 | 4/4 |
+| **Total** | **9 Specs** | **34** | **531** | **26,976** | **34/34** |

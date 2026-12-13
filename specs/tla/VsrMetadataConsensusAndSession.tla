@@ -1,5 +1,5 @@
 ---- MODULE VsrMetadataConsensusAndSession ----
-\* sync: 127823fb00df
+\* sync: dcbbdcecfcc5
 \* Promises:
 \*  1. CommitNeverExceedsOp: VSR metadata commit index never exceeds prepared op index.
 \*  2. ViewMonotonic: VSR view number is monotonically non-decreasing across view changes.
@@ -10,12 +10,12 @@ EXTENDS Naturals
 
 CONSTANTS Clients, MaxOp, MaxView, MaxReq
 
-\* anchor view: src/domain/cluster_ctx.k:82@127823fb00df
+\* anchor view: src/domain/cluster_ctx.k:82@dcbbdcecfcc5
 \* anchor prevView: model-only — prior view snapshot to assert view monotonicity
-\* anchor op: src/domain/cluster_ctx.k:83@127823fb00df
-\* anchor commit: src/domain/cluster_ctx.k:84@127823fb00df
-\* anchor sessState: src/domain/cluster_ctx.k:117@127823fb00df
-\* anchor lastReq: src/domain/cluster_ctx.k:118@127823fb00df
+\* anchor op: src/domain/cluster_ctx.k:83@dcbbdcecfcc5
+\* anchor commit: src/domain/cluster_ctx.k:84@dcbbdcecfcc5
+\* anchor sessState: src/domain/cluster_ctx.k:201@dcbbdcecfcc5
+\* anchor lastReq: src/domain/cluster_ctx.k:202@dcbbdcecfcc5
 \* anchor prevLastReq: model-only — prior lastReq snapshot to assert monotonic client request ordering
 \* anchor evictedMutated: model-only — fault witness flag if an evicted session mutates state
 VARIABLES view, prevView, op, commit, sessState, lastReq, prevLastReq, evictedMutated
@@ -32,7 +32,7 @@ Init ==
     /\ prevLastReq = [c \in Clients |-> 0]
     /\ evictedMutated = FALSE
 
-\* anchor AdvanceView: src/domain/cluster_ctx.k:100-107@127823fb00df
+\* anchor AdvanceView: src/domain/cluster_ctx.k:184-191@dcbbdcecfcc5
 AdvanceView(v) ==
     /\ v \in 1..MaxView
     /\ v > view
@@ -40,7 +40,7 @@ AdvanceView(v) ==
     /\ view' = v
     /\ UNCHANGED <<op, commit, sessState, lastReq, prevLastReq, evictedMutated>>
 
-\* anchor PrepareAndCommit: src/domain/cluster_ctx.k:90-97@127823fb00df
+\* anchor PrepareAndCommit: src/domain/cluster_ctx.k:174-181@dcbbdcecfcc5
 PrepareAndCommit(c) ==
     /\ sessState[c] = "active"
     /\ op < MaxOp
@@ -51,13 +51,13 @@ PrepareAndCommit(c) ==
     /\ lastReq' = [lastReq EXCEPT ![c] = lastReq[c] + 1]
     /\ UNCHANGED <<view, prevView, sessState, evictedMutated>>
 
-\* anchor EvictClient: src/domain/cluster_ctx.k:127-139@127823fb00df
+\* anchor EvictClient: src/domain/cluster_ctx.k:211-223@dcbbdcecfcc5
 EvictClient(c) ==
     /\ sessState[c] = "active"
     /\ sessState' = [sessState EXCEPT ![c] = "evicted"]
     /\ UNCHANGED <<view, prevView, op, commit, lastReq, prevLastReq, evictedMutated>>
 
-\* anchor RejectEvictedRequest: src/domain/cluster_ctx.k:129-131@127823fb00df
+\* anchor RejectEvictedRequest: src/domain/cluster_ctx.k:213-215@dcbbdcecfcc5
 RejectEvictedRequest(c) ==
     /\ sessState[c] = "evicted"
     /\ evictedMutated' = evictedMutated
