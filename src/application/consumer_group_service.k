@@ -156,7 +156,7 @@ fn qry_get_cg(db: const kboot_orm::Db&, stream_id: const stream_ctx::Identifier&
     kboot_orm::sqlite_finalize(st);
 
     var cg = consumer_group_ctx::ConsumerGroupAggregate {
-        meta: kboot_ddd::aggregate_reconstitute(aid[..], gen as! i64, (cr / 1000) as! i64, (cr / 1000) as! i64, 0),
+        meta: kboot_ddd::aggregate_reconstitute(aid[..], gen, (cr / 1000) as! i64, (cr / 1000) as! i64, 0),
         stream_id: t.stream_id,
         topic_id: t.topic_id,
         group_id: gid,
@@ -201,12 +201,12 @@ fn qry_list_cgs(db: const kboot_orm::Db&, stream_id: const stream_ctx::Identifie
         let cr = kboot_orm::sqlite_col_int(st, 5) as! u64;
         if page.name_filter.len > 0 && find(nm[..], page.name_filter[..]) < 0 { continue; }
         if page.has_cursor {
-            let skip = if page.descending { (gid as u64) >= page.cursor_id } else { (gid as u64) <= page.cursor_id };
+            let skip = if page.descending { gid >= page.cursor_id } else { gid <= page.cursor_id };
             if skip { continue; }
         }
         if count >= lim { has_more = true; break; }
         raw.push(consumer_group_ctx::ConsumerGroupAggregate {
-            meta: kboot_ddd::aggregate_reconstitute(aid[..], gen as! i64, (cr / 1000) as! i64, (cr / 1000) as! i64, 0),
+            meta: kboot_ddd::aggregate_reconstitute(aid[..], gen, (cr / 1000) as! i64, (cr / 1000) as! i64, 0),
             stream_id: t.stream_id, topic_id: t.topic_id, group_id: gid,
             name: kboot_ddd::clip(nm[..], 255), partitions_count: t.partitions_count,
             generation: gen, rebalancing: reb, ..

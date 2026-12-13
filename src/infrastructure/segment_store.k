@@ -26,7 +26,7 @@ fn format_offset_20(v: u64, out: u8[>..]&) {
     var x = v;
     var i: i64 = 19;
     while x > 0 && i >= 0 {
-        tmp[i] = ('0' as u8) + ((x % 10) as! u8);
+        tmp[i] = '0' + ((x % 10) as! u8);
         x = x / 10;
         i -= 1;
     }
@@ -265,9 +265,9 @@ fn recover_segment_tail(data_dir: const u8[:], stream_id: u32, topic_id: u32, pa
             position: pos as u64,
         };
         stream_ctx::encode_index_entry(ie, rebuilt_idx);
-        valid_msgs_out += bhdr.message_count as u64;
+        valid_msgs_out += bhdr.message_count;
         if bhdr.message_count > 0 {
-            last_offset_out = bhdr.base_offset + (bhdr.message_count as u64) - 1;
+            last_offset_out = bhdr.base_offset + bhdr.message_count - 1;
         }
         pos += frame_len;
     }

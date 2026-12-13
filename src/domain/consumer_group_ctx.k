@@ -104,7 +104,7 @@ fn cg_rebalance(cg: ConsumerGroupAggregate&) {
             j += 1;
         }
     }
-    let pcnt = if (cg.partitions_count as i64) > MAX_ASSIGNED_PARTS { MAX_ASSIGNED_PARTS } else { cg.partitions_count as i64 };
+    let pcnt: i64 = if cg.partitions_count > MAX_ASSIGNED_PARTS { MAX_ASSIGNED_PARTS } else { cg.partitions_count };
     var any_revoked = false;
     for mi in mc {
         var old_parts: u32[256] = [0; 256];
@@ -215,10 +215,10 @@ fn validate_consumer_offset_store(has_messages: bool, current_offset: u64,
 
 fn cg_assignment_hash(m: const GroupMemberEntity&) -> u64 {
     var h: u64 = 14695981039346656037;
-    h ^= m.generation as u64;
+    h ^= m.generation;
     h = h * 1099511628211;
     for i in m.assigned_count {
-        h ^= m.assigned_partitions[i] as u64;
+        h ^= m.assigned_partitions[i];
         h = h * 1099511628211;
     }
     return h;

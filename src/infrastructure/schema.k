@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS kmq_meta_state (
     view INTEGER NOT NULL DEFAULT 0,
     op INTEGER NOT NULL DEFAULT 0,
     commit_op INTEGER NOT NULL DEFAULT 0,
+    primary_node_id INTEGER NOT NULL DEFAULT 1,
     next_user_id INTEGER NOT NULL DEFAULT 1,
     next_stream_id INTEGER NOT NULL DEFAULT 1,
     next_client_id INTEGER NOT NULL DEFAULT 1,
@@ -225,7 +226,7 @@ fn next_meta_op(db: const kboot_orm::Db&, kind: const u8[:], res_id: u32,
     let _ = kboot_orm::sqlite_bind_int(ins, 1, op as! i64);
     let _ = kboot_orm::sqlite_bind_int(ins, 2, now_us as! i64);
     let _ = kboot_orm::sqlite_bind_text(ins, 3, kind);
-    let _ = kboot_orm::sqlite_bind_int(ins, 4, res_id as! i64);
+    let _ = kboot_orm::sqlite_bind_int(ins, 4, res_id);
     let _ = kboot_orm::sqlite_bind_text(ins, 5, summary);
     let _ = kboot_orm::sqlite_step(ins);
     kboot_orm::sqlite_finalize(ins);

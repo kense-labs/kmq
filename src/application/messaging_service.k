@@ -231,7 +231,7 @@ fn cmd_send_messages(db: const kboot_orm::Db&, data_dir: const u8[:],
 
     let base_offset: u64 = if has_msgs { cur_off + 1 } else { 0 };
     let msg_cnt: u32 = msgs.metas.len as! u32;
-    let end_offset: u64 = base_offset + (msg_cnt as u64) - 1;
+    let end_offset: u64 = base_offset + msg_cnt - 1;
 
     var batch_bytes: u8[>..] = [];
     let berr = message_ctx::build_canonical_batch(pid, base_offset, now_us, producer_id, epoch, base_seq, flags, msgs, batch_bytes);

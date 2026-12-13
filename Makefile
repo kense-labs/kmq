@@ -2,7 +2,7 @@ K ?= $(if $(wildcard /Volumes/GXF-Q-8T/kense/kcl/build/k),/Volumes/GXF-Q-8T/kens
 JAVA_BIN ?= /opt/homebrew/opt/openjdk/bin
 TLA_SKILL ?= /Users/roylin/.gemini/config/plugins/dmoka-skills/skills/model-check-design
 
-.PHONY: lock audit test build e2e verify all clean
+.PHONY: lock audit test build e2e e2e-cluster verify all clean
 
 lock:
 	$(K) lock
@@ -19,6 +19,10 @@ build:
 
 e2e: build
 	bash tests/run_live_kmq_e2e.sh
+	bash tests/run_cluster_e2e.sh
+
+e2e-cluster: build
+	bash tests/run_cluster_e2e.sh
 
 verify:
 	PATH="$(JAVA_BIN):$$PATH" DMOKA_TLA_SCRIPTS="$(TLA_SKILL)/scripts" bash tests/verify_tla.sh

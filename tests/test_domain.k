@@ -217,3 +217,30 @@ fn test_vsr_wire_framing_and_primitives() {
     var ck: u8 = 0; var ccr: u64 = 0; var cid: u64 = 0;
     assert(cluster_ctx::decode_cursor_str(cs[..], ck, ccr, cid) && ck == 1 && cid == 42);
 }
+
+fn test_cluster_replication_and_view_invariants() {
+    // Follower write fencing
+    let f_dir = cluster_ctx::can_accept_write(cluster_ctx::NODE_ROLE_FOLLOWER, false);
+    assert(kboot_ddd::is_err(f_dir) && identity_ctx::domain_err_code(f_dir) == identity_ctx::ERR_NOT_LEADER);
+    assert(identity_ctx::iggy_http_status(identity_ctx::ERR_NOT_LEADER) == 503);
+    assert(!kboot_ddd::is_err(cluster_ctx::can_accept_write(cluster_ctx::NODE_ROLE_FOLLOWER, true)));
+    assert(!kboot_ddd::is_err(cluster_ctx::can_accept_write(cluster_ctx::NODE_ROLE_LEADER, false)));
+
+    // Quorum check
+    let q_fail = cluster_ctx::check_replication_quorum(1, 2);
+    assert(kboot_ddd::is_err(q_fail) && identity_ctx::domain_err_code(q_fail) == identity_ctx::ERR_QUORUM_UNAVAILABLE);
+    assert(!kboot_ddd::is_err(cluster_ctx::check_replication_quorum(2, 2)));
+
+    // Leader view monotonicity
+    let v_stale = cluster_ctx::can_accept_leader_view(3, 2);
+    assert(kboot_ddd::is_err(v_stale) && identity_ctx::domain_err_code(v_stale) == identity_ctx::ERR_METADATA_HISTORY_CHANGED);
+    assert(!kboot_ddd::is_err(cluster_ctx::can_accept_leader_view(3, 3)));
+    assert(!kboot_ddd::is_err(cluster_ctx::can_accept_leader_view(3, 4)));
+
+    // Peer spec parser
+    var cfg = cluster_ctx::ClusterRuntimeConfig { .. };
+    cluster_ctx::parse_peers_spec("2=127.0.0.1:8091,3=127.0.0.1:8092", cfg);
+    assert(cfg.peer_count == 2);
+    assert(cfg.peers[0].node_id == 2 && cfg.peers[0].tcp_port == 8091 && cfg.peers[0].host[..] == "127.0.0.1");
+    assert(cfg.peers[1].node_id == 3 && cfg.peers[1].tcp_port == 8092);
+}

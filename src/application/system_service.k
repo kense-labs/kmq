@@ -235,6 +235,159 @@ fn ensure_local_cluster_node(db: const kboot_orm::Db&, name: const u8[:], ip: co
     kboot_orm::sqlite_finalize(st);
 }
 
+fn ensure_cluster_topology(db: const kboot_orm::Db&, cfg: const cluster_ctx::ClusterRuntimeConfig&,
+                           ip: const u8[:], tcp_port: u16, http_port: u16, ws_port: u16) {
+    let st, err = kboot_orm::db_prepare(db,
+        "INSERT OR REPLACE INTO kmq_cluster_nodes (node_id, name, ip, tcp_port, quic_port, http_port, ws_port, role, status) VALUES (?, ?, ?, ?, 8080, ?, ?, ?, 0)");
+    if !kboot_ddd::is_err(err) {
+        let _ = kboot_orm::sqlite_bind_int(st, 1, cfg.node_id);
+        let _ = kboot_orm::sqlite_bind_text(st, 2, cfg.node_name[..]);
+        let _ = kboot_orm::sqlite_bind_text(st, 3, ip);
+        let _ = kboot_orm::sqlite_bind_int(st, 4, tcp_port);
+        let _ = kboot_orm::sqlite_bind_int(st, 5, http_port);
+        let _ = kboot_orm::sqlite_bind_int(st, 6, ws_port);
+        let _ = kboot_orm::sqlite_bind_int(st, 7, cfg.role);
+        let _ = kboot_orm::sqlite_step(st);
+        kboot_orm::sqlite_finalize(st);
+    }
+    for i in cfg.peer_count {
+        let p = cfg.peers[i];
+        var pname: u8[>..] = [];
+        format(pname, "kmq-node-", p.node_id);
+        let prole: u8 = if cfg.role == cluster_ctx::NODE_ROLE_LEADER {
+            cluster_ctx::NODE_ROLE_FOLLOWER
+        } else if p.node_id == 1 {
+            cluster_ctx::NODE_ROLE_LEADER
+        } else {
+            cluster_ctx::NODE_ROLE_FOLLOWER
+        };
+        let ps, pe = kboot_orm::db_prepare(db,
+            "INSERT OR IGNORE INTO kmq_cluster_nodes (node_id, name, ip, tcp_port, quic_port, http_port, ws_port, role, status) VALUES (?, ?, ?, ?, 8080, 0, 0, ?, 0)");
+        if !kboot_ddd::is_err(pe) {
+            let _ = kboot_orm::sqlite_bind_int(ps, 1, p.node_id);
+            let _ = kboot_orm::sqlite_bind_text(ps, 2, pname[..]);
+            let _ = kboot_orm::sqlite_bind_text(ps, 3, p.host[..]);
+            let _ = kboot_orm::sqlite_bind_int(ps, 4, p.tcp_port);
+            let _ = kboot_orm::sqlite_bind_int(ps, 5, prole);
+            let _ = kboot_orm::sqlite_step(ps);
+            kboot_orm::sqlite_finalize(ps);
+        }
+    }
+}
+
+@kboot_ddd::QueryHandler("GetVsrMetadataState")
+fn qry_local_vsr_state(db: const kboot_orm::Db&, out: cluster_ctx::VsrMetadataState&) {
+    out = cluster_ctx::VsrMetadataState { .. };
+    let st, err = kboot_orm::db_prepare(db, "SELECT view, op, commit_op, primary_node_id FROM kmq_meta_state WHERE id = 1");
+    if kboot_ddd::is_err(err) { return; }
+    if kboot_orm::sqlite_step(st) == kboot_orm::SQLITE_ROW {
+        out.view = kboot_orm::sqlite_col_int(st, 0) as! u32;
+        out.op = kboot_orm::sqlite_col_int(st, 1) as! u64;
+        out.commit = kboot_orm::sqlite_col_int(st, 2) as! u64;
+        out.primary_node_id = kboot_orm::sqlite_col_int(st, 3) as! u32;
+    }
+    kboot_orm::sqlite_finalize(st);
+}
+
+// Sync follower's view when receiving an authenticated frame from a leader in a newer view.
+// Anchored in MultiNodeVsrReplicationAndFailover.tla (`MonotonicClusterView`).
+@kboot_ddd::CommandHandler("SyncLeaderView")
+fn cmd_sync_view(db: const kboot_orm::Db&, incoming_view: u32, primary_node_id: u32) -> kboot_ddd::DomainError {
+    var st = cluster_ctx::VsrMetadataState { .. };
+    qry_local_vsr_state(db, st);
+    let verr = cluster_ctx::can_accept_leader_view(st.view, incoming_view);
+    if kboot_ddd::is_err(verr) { return verr; }
+    if incoming_view > st.view {
+        let aerr = cluster_ctx::vsr_advance_view(st, incoming_view, primary_node_id);
+        if kboot_ddd::is_err(aerr) { return aerr; }
+        let u, err = kboot_orm::db_prepare(db, "UPDATE kmq_meta_state SET view = ?, primary_node_id = ? WHERE id = 1");
+        if !kboot_ddd::is_err(err) {
+            let _ = kboot_orm::sqlite_bind_int(u, 1, st.view);
+            let _ = kboot_orm::sqlite_bind_int(u, 2, st.primary_node_id);
+            let _ = kboot_orm::sqlite_step(u);
+            kboot_orm::sqlite_finalize(u);
+        }
+        let u2, e2 = kboot_orm::db_prepare(db,
+            "UPDATE kmq_cluster_nodes SET role = CASE WHEN node_id = ? THEN 0 ELSE 1 END");
+        if !kboot_ddd::is_err(e2) {
+            let _ = kboot_orm::sqlite_bind_int(u2, 1, primary_node_id);
+            let _ = kboot_orm::sqlite_step(u2);
+            kboot_orm::sqlite_finalize(u2);
+        }
+    }
+    return kboot_ddd::ok_err();
+}
+
+// View-change failover promotion: advances VSR view monotonically and promotes local node to Primary.
+// Anchored in MultiNodeVsrReplicationAndFailover.tla (`MonotonicClusterView`, `QuorumWriteSurvivesFailover`).
+@kboot_ddd::CommandHandler("PromoteLocalNode")
+fn cmd_promote_local_node(db: const kboot_orm::Db&, local_node_id: u32, now_us: u64,
+                          new_view_out: u32&) -> kboot_ddd::DomainError {
+    var st = cluster_ctx::VsrMetadataState { .. };
+    qry_local_vsr_state(db, st);
+    let target_view: u32 = st.view + 1;
+    let aerr = cluster_ctx::vsr_advance_view(st, target_view, local_node_id);
+    if kboot_ddd::is_err(aerr) { return aerr; }
+    let eb = kboot_orm::db_begin(db);
+    if kboot_ddd::is_err(eb) { return eb; }
+
+    let u1, e1 = kboot_orm::db_prepare(db, "UPDATE kmq_meta_state SET view = ?, primary_node_id = ? WHERE id = 1");
+    if kboot_ddd::is_err(e1) { let _ = kboot_orm::db_rollback(db); return e1; }
+    let _ = kboot_orm::sqlite_bind_int(u1, 1, st.view);
+    let _ = kboot_orm::sqlite_bind_int(u1, 2, local_node_id);
+    let _ = kboot_orm::sqlite_step(u1);
+    kboot_orm::sqlite_finalize(u1);
+
+    let u2, e2 = kboot_orm::db_prepare(db,
+        "UPDATE kmq_cluster_nodes SET role = CASE WHEN node_id = ? THEN 0 ELSE 1 END");
+    if !kboot_ddd::is_err(e2) {
+        let _ = kboot_orm::sqlite_bind_int(u2, 1, local_node_id);
+        let _ = kboot_orm::sqlite_step(u2);
+        kboot_orm::sqlite_finalize(u2);
+    }
+
+    var req_id: u8[>..] = [];
+    format(req_id, "promote-v", st.view, "-n", local_node_id);
+    var detail: u8[>..] = [];
+    format(detail, "promoted node ", local_node_id, " to primary at view ", st.view);
+    let ins, e3 = kboot_orm::db_prepare(db,
+        "INSERT OR REPLACE INTO kmq_cluster_ops (request_id, action, state, detail, created_at_us) VALUES (?, 'promote', 'completed', ?, ?)");
+    if !kboot_ddd::is_err(e3) {
+        let _ = kboot_orm::sqlite_bind_text(ins, 1, req_id[..]);
+        let _ = kboot_orm::sqlite_bind_text(ins, 2, detail[..]);
+        let _ = kboot_orm::sqlite_bind_int(ins, 3, now_us as! i64);
+        let _ = kboot_orm::sqlite_step(ins);
+        kboot_orm::sqlite_finalize(ins);
+    }
+    let _ = schema::next_meta_op(db, "cluster.promoted", local_node_id, detail[..], now_us);
+    let ec = kboot_orm::db_commit(db);
+    if kboot_ddd::is_err(ec) { return ec; }
+    new_view_out = st.view;
+    return kboot_ddd::ok_err();
+}
+
+@kboot_ddd::QueryHandler("ListClusterOperations")
+fn qry_list_cluster_ops(db: const kboot_orm::Db&, out: cluster_ctx::ClusterOperationEntity[>..]&) {
+    let st, err = kboot_orm::db_prepare(db,
+        "SELECT op_id, request_id, action, state, detail, created_at_us FROM kmq_cluster_ops ORDER BY op_id DESC LIMIT 50");
+    if kboot_ddd::is_err(err) { return; }
+    while kboot_orm::sqlite_step(st) == kboot_orm::SQLITE_ROW {
+        var rid: u8[>..] = []; col_str(st, 1, rid);
+        var act: u8[>..] = []; col_str(st, 2, act);
+        var sst: u8[>..] = []; col_str(st, 3, sst);
+        var det: u8[>..] = []; col_str(st, 4, det);
+        out.push(cluster_ctx::ClusterOperationEntity {
+            op_id: kboot_orm::sqlite_col_int(st, 0) as! u64,
+            request_id: kboot_ddd::clip(rid[..], 63),
+            action: kboot_ddd::clip(act[..], 31),
+            state: kboot_ddd::clip(sst[..], 31),
+            detail: kboot_ddd::clip(det[..], 255),
+            created_at_us: kboot_orm::sqlite_col_int(st, 5) as! u64,
+        });
+    }
+    kboot_orm::sqlite_finalize(st);
+}
+
 @kboot_ddd::QueryHandler("GetClusterIdentity")
 fn qry_cluster_identity(db: const kboot_orm::Db&, out: cluster_ctx::ClusterIdentity&) {
     out = cluster_ctx::ClusterIdentity { .. };

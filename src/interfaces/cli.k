@@ -32,7 +32,7 @@ import src.interfaces.http_router;
 import src.interfaces.binary_router;
 import src.interfaces.client_sdk;
 
-let VERSION: const u8[:] = "v0.12.5-kmq (100% Pure-K Equivalent of Apache Iggy · 4-Layer KBoot DDD · TCP/WS 256B VSR + HTTP REST + Pure-K TLS 1.3 · 8 TLA+ Specs)";
+let VERSION: const u8[:] = "v0.12.5-kmq (100% Pure-K Equivalent of Apache Iggy · 4-Layer KBoot DDD · Multi-Node VSR + TCP/WS + HTTP REST + Pure-K TLS 1.3 · 9 TLA+ Specs)";
 
 // Command indices
 let CMD_ROOT: i64           = 0;
@@ -51,6 +51,18 @@ let CMD_TOPIC_LIST: i64     = 12;
 let CMD_MESSAGE: i64        = 13;
 let CMD_MESSAGE_SEND: i64   = 14;
 let CMD_MESSAGE_POLL: i64   = 15;
+let CMD_USER: i64           = 16;
+let CMD_USER_LIST: i64      = 17;
+let CMD_USER_CREATE: i64    = 18;
+let CMD_USER_DELETE: i64    = 19;
+let CMD_CG: i64             = 20;
+let CMD_CG_LIST: i64        = 21;
+let CMD_CG_CREATE: i64      = 22;
+let CMD_CG_DELETE: i64      = 23;
+let CMD_CLUSTER: i64        = 24;
+let CMD_CLUSTER_IDENTITY: i64 = 25;
+let CMD_CLUSTER_MEMBERS: i64  = 26;
+let CMD_CLUSTER_PROMOTE: i64  = 27;
 
 // Flag indices
 let F_DATA_DIR: i64       = 0;
@@ -73,8 +85,13 @@ let F_PARTITION_ID: i64   = 16;
 let F_PAYLOAD: i64        = 17;
 let F_OFFSET: i64         = 18;
 let F_COUNT: i64          = 19;
+let F_NODE_ID: i64        = 20;
+let F_ROLE: i64           = 21;
+let F_PEERS: i64          = 22;
+let F_QUORUM: i64         = 23;
+let F_NEW_PASSWORD: i64   = 24;
 
-let CLI_FLAGS: const cordis_cli::Flag[20] = [
+let CLI_FLAGS: const cordis_cli::Flag[25] = [
     cordis_cli::Flag { name: "data-dir", short: 'd', kind: cordis_cli::TEXT, value_name: "DIR", default_value: "./local_data", has_default: true, inherit: true, summary: "Data root directory (streams/, meta.db, tls/)" },
     cordis_cli::Flag { name: "host", kind: cordis_cli::TEXT, value_name: "ADDR", default_value: "127.0.0.1", has_default: true, inherit: true, summary: "Bind or target host address" },
     cordis_cli::Flag { command: CMD_SERVER, name: "http-port", kind: cordis_cli::INTEGER, value_name: "PORT", default_value: "3000", has_default: true, summary: "HTTP REST API listen port (0 to disable)" },
@@ -87,7 +104,7 @@ let CLI_FLAGS: const cordis_cli::Flag[20] = [
     cordis_cli::Flag { command: CMD_SERVER, name: "encryption-key", kind: cordis_cli::TEXT, value_name: "KEY", default_value: "", has_default: true, summary: "Optional encryption-at-rest master key (>= 16 bytes)" },
     cordis_cli::Flag { name: "username", short: 'u', kind: cordis_cli::TEXT, value_name: "USER", default_value: "iggy", has_default: true, inherit: true, summary: "CLI login username" },
     cordis_cli::Flag { name: "password", short: 'p', kind: cordis_cli::TEXT, value_name: "PASS", default_value: "iggy", has_default: true, inherit: true, summary: "CLI login password" },
-    cordis_cli::Flag { name: "name", kind: cordis_cli::TEXT, value_name: "NAME", inherit: true, summary: "Resource name (stream or topic)" },
+    cordis_cli::Flag { name: "name", kind: cordis_cli::TEXT, value_name: "NAME", inherit: true, summary: "Resource name (stream, topic, user, or cg)" },
     cordis_cli::Flag { name: "stream", short: 's', kind: cordis_cli::TEXT, value_name: "ID", inherit: true, summary: "Stream numeric ID or name" },
     cordis_cli::Flag { name: "topic", short: 't', kind: cordis_cli::TEXT, value_name: "ID", inherit: true, summary: "Topic numeric ID or name" },
     cordis_cli::Flag { command: CMD_TOPIC_CREATE, name: "partitions", kind: cordis_cli::INTEGER, value_name: "N", default_value: "1", has_default: true, summary: "Initial partitions count" },
@@ -95,6 +112,11 @@ let CLI_FLAGS: const cordis_cli::Flag[20] = [
     cordis_cli::Flag { command: CMD_MESSAGE_SEND, name: "payload", kind: cordis_cli::TEXT, value_name: "DATA", summary: "Message payload text" },
     cordis_cli::Flag { command: CMD_MESSAGE_POLL, name: "offset", kind: cordis_cli::INTEGER, value_name: "OFF", default_value: "0", has_default: true, summary: "Start offset for polling" },
     cordis_cli::Flag { command: CMD_MESSAGE_POLL, name: "count", kind: cordis_cli::INTEGER, value_name: "N", default_value: "10", has_default: true, summary: "Max messages to poll" },
+    cordis_cli::Flag { command: CMD_SERVER, name: "node-id", kind: cordis_cli::INTEGER, value_name: "ID", default_value: "1", has_default: true, summary: "Cluster node ID (default: 1)" },
+    cordis_cli::Flag { command: CMD_SERVER, name: "role", kind: cordis_cli::TEXT, value_name: "ROLE", default_value: "leader", has_default: true, summary: "Initial cluster role: leader or follower" },
+    cordis_cli::Flag { command: CMD_SERVER, name: "peers", kind: cordis_cli::TEXT, value_name: "LIST", default_value: "", has_default: true, summary: "Peer TCP endpoints: id=host:port,..." },
+    cordis_cli::Flag { command: CMD_SERVER, name: "quorum", kind: cordis_cli::INTEGER, value_name: "N", default_value: "1", has_default: true, summary: "Required write quorum including primary" },
+    cordis_cli::Flag { command: CMD_USER_CREATE, name: "new-password", kind: cordis_cli::TEXT, value_name: "PASS", default_value: "secret123", has_default: true, summary: "Password for newly created user" },
 ];
 
 // Global immutable server context & deferred poll slot state (keeps async coroutine frames tiny!)
@@ -460,6 +482,10 @@ fn cmd_server(app: cordis_cli::App&, inv: cordis_cli::Invocation&) -> i64 {
     let allow_default_root = cordis_cli::get_bool(app, inv, F_DEFAULT_ROOT);
     let jwt_secret = cordis_cli::get(app, inv, F_JWT_SECRET);
     let enc_key = cordis_cli::get(app, inv, F_ENC_KEY);
+    let node_id_i, _ = cordis_cli::get_int(app, inv, F_NODE_ID);
+    let role_s = cordis_cli::get(app, inv, F_ROLE);
+    let peers_s = cordis_cli::get(app, inv, F_PEERS);
+    let quorum_i, _ = cordis_cli::get_int(app, inv, F_QUORUM);
 
     let http_port = http_i as! i32;
     let https_port = if https_i > 0 { https_i as! i32 } else if enable_tls { 3443 } else { 0 };
@@ -504,7 +530,37 @@ fn cmd_server(app: cordis_cli::App&, inv: cordis_cli::Invocation&) -> i64 {
 
     // Crash recovery: verify open segments & truncate any torn tails
     let recovered = system_service::cmd_recover_all_segments(db, data_dir, enc_cfg);
-    system_service::ensure_local_cluster_node(db, "kmq-node-1", host, tcp_port as! u16, http_port as! u16, ws_port as! u16);
+
+    let init_role: u8 = if role_s == "follower" { cluster_ctx::NODE_ROLE_FOLLOWER } else { cluster_ctx::NODE_ROLE_LEADER };
+    var nname: u8[>..] = [];
+    format(nname, "kmq-node-", node_id_i);
+    var cluster_cfg = cluster_ctx::ClusterRuntimeConfig {
+        node_id: if node_id_i > 0 { node_id_i as! u32 } else { 1 },
+        node_name: kboot_ddd::clip(nname[..], 63),
+        role: init_role,
+        quorum: if quorum_i > 0 { quorum_i as! u32 } else { 1 },
+        ..
+    };
+    cluster_ctx::parse_peers_spec(peers_s, cluster_cfg);
+    // Align initial primary_node_id in kmq_meta_state if view == 0 (fresh cluster boot)
+    var vsr_boot = cluster_ctx::VsrMetadataState { .. };
+    system_service::qry_local_vsr_state(db, vsr_boot);
+    if vsr_boot.view == 0 {
+        let init_primary: u32 = if init_role == cluster_ctx::NODE_ROLE_LEADER {
+            cluster_cfg.node_id
+        } else if cluster_cfg.node_id != 1 {
+            1
+        } else {
+            2
+        };
+        let u_p, e_p = kboot_orm::db_prepare(db, "UPDATE kmq_meta_state SET primary_node_id = ? WHERE id = 1");
+        if !kboot_ddd::is_err(e_p) {
+            let _ = kboot_orm::sqlite_bind_int(u_p, 1, init_primary);
+            let _ = kboot_orm::sqlite_step(u_p);
+            kboot_orm::sqlite_finalize(u_p);
+        }
+    }
+    system_service::ensure_cluster_topology(db, cluster_cfg, host, tcp_port as! u16, http_port as! u16, ws_port as! u16);
 
     var ca_der: u8[>..] = []; var srv_der: u8[>..] = []; var srv_key: u8[>..] = [];
     if https_port > 0 {
@@ -548,15 +604,23 @@ fn cmd_server(app: cordis_cli::App&, inv: cordis_cli::Invocation&) -> i64 {
     }
     defer if ws_fd > 0 { net::close(ws_fd); };
 
+    let eff_root_u: const u8[:] = if root_u.len > 0 { root_u[..] } else { identity_ctx::DEFAULT_ROOT_USERNAME };
+    let eff_root_p: const u8[:] = if root_p.len > 0 { root_p[..] } else { identity_ctx::DEFAULT_ROOT_PASSWORD };
     g_srv_ctx = http_router::ServerCtx {
         data_dir: kboot_ddd::clip(data_dir, 255),
         db_path: kboot_ddd::clip(db_path[..], 255),
         jwt_secret: kboot_ddd::clip(jwt_secret, 127),
         start_time_us: now_us,
         enc: enc_cfg,
+        cluster: cluster_cfg,
+        root_user: kboot_ddd::clip(eff_root_u, 63),
+        root_pass: kboot_ddd::clip(eff_root_p, 63),
     };
 
-    write_stderr(str("kmq server (", VERSION, ") ready: recovered=", recovered,
+    write_stderr(str("kmq server (", VERSION, ") ready: node=", cluster_cfg.node_id,
+        " role=", if init_role == cluster_ctx::NODE_ROLE_LEADER { "leader" } else { "follower" },
+        " peers=", cluster_cfg.peer_count, " quorum=", cluster_cfg.quorum,
+        " recovered=", recovered,
         " enc=", if enc_cfg.enabled { "on" } else { "off" },
         " http=http://", host, ":", http_port,
         " https=https://", host, ":", https_port,
@@ -706,13 +770,119 @@ fn cmd_client_sub(app: cordis_cli::App&, inv: cordis_cli::Invocation&) -> i64 {
         }
         return 0;
     }
+    if inv.command == CMD_USER_LIST {
+        var st: u32 = 0; var pay: u8[>..] = [];
+        if !client_sdk::call_vsr(c, wire_ctx::CMD_GET_USERS, "", st, pay) || st != 0 || pay.len < 5 {
+            write_stderr("error: list users failed\n"); return 1;
+        }
+        print("users_count=", binary::u32le(pay[..], 1));
+        return 0;
+    }
+    if inv.command == CMD_USER_CREATE {
+        let nm = cordis_cli::get(app, inv, F_NAME);
+        let npw = cordis_cli::get(app, inv, F_NEW_PASSWORD);
+        var body: u8[>..] = [];
+        wire_ctx::write_wire_name(body, nm);
+        wire_ctx::write_wire_name(body, npw);
+        body.push(identity_ctx::USER_STATUS_ACTIVE);
+        body.push(0); // no explicit permissions
+        var st: u32 = 0; var pay: u8[>..] = [];
+        if !client_sdk::call_vsr(c, wire_ctx::CMD_CREATE_USER, body[..], st, pay) || st != 0 || pay.len < 4 {
+            write_stderr(str("error: create user failed code=", st, "\n")); return 1;
+        }
+        print("created user id=", binary::u32le(pay[..], 0), " name=", nm);
+        return 0;
+    }
+    if inv.command == CMD_USER_DELETE {
+        let nm = cordis_cli::get(app, inv, F_NAME);
+        let uid = stream_ctx::id_from_str(nm);
+        var body: u8[>..] = [];
+        wire_ctx::write_wire_identifier(body, uid);
+        var st: u32 = 0; var pay: u8[>..] = [];
+        if !client_sdk::call_vsr(c, wire_ctx::CMD_DELETE_USER, body[..], st, pay) || st != 0 {
+            write_stderr(str("error: delete user failed code=", st, "\n")); return 1;
+        }
+        print("deleted user ", nm);
+        return 0;
+    }
+    if inv.command == CMD_CG_LIST {
+        let sid = stream_ctx::id_from_str(cordis_cli::get(app, inv, F_STREAM));
+        let tid = stream_ctx::id_from_str(cordis_cli::get(app, inv, F_TOPIC));
+        var body: u8[>..] = [];
+        wire_ctx::write_wire_identifier(body, sid);
+        wire_ctx::write_wire_identifier(body, tid);
+        var st: u32 = 0; var pay: u8[>..] = [];
+        if !client_sdk::call_vsr(c, wire_ctx::CMD_GET_CONSUMER_GROUPS, body[..], st, pay) || st != 0 || pay.len < 5 {
+            write_stderr("error: list consumer groups failed\n"); return 1;
+        }
+        print("consumer_groups_count=", binary::u32le(pay[..], 1));
+        return 0;
+    }
+    if inv.command == CMD_CG_CREATE {
+        let sid = stream_ctx::id_from_str(cordis_cli::get(app, inv, F_STREAM));
+        let tid = stream_ctx::id_from_str(cordis_cli::get(app, inv, F_TOPIC));
+        let nm = cordis_cli::get(app, inv, F_NAME);
+        var body: u8[>..] = [];
+        wire_ctx::write_wire_identifier(body, sid);
+        wire_ctx::write_wire_identifier(body, tid);
+        wire_ctx::write_wire_name(body, nm);
+        var st: u32 = 0; var pay: u8[>..] = [];
+        if !client_sdk::call_vsr(c, wire_ctx::CMD_CREATE_CONSUMER_GROUP, body[..], st, pay) || st != 0 || pay.len < 4 {
+            write_stderr(str("error: create consumer group failed code=", st, "\n")); return 1;
+        }
+        print("created consumer_group id=", binary::u32le(pay[..], 0), " name=", nm);
+        return 0;
+    }
+    if inv.command == CMD_CG_DELETE {
+        let sid = stream_ctx::id_from_str(cordis_cli::get(app, inv, F_STREAM));
+        let tid = stream_ctx::id_from_str(cordis_cli::get(app, inv, F_TOPIC));
+        let gid = stream_ctx::id_from_str(cordis_cli::get(app, inv, F_NAME));
+        var body: u8[>..] = [];
+        wire_ctx::write_wire_identifier(body, sid);
+        wire_ctx::write_wire_identifier(body, tid);
+        wire_ctx::write_wire_identifier(body, gid);
+        var st: u32 = 0; var pay: u8[>..] = [];
+        if !client_sdk::call_vsr(c, wire_ctx::CMD_DELETE_CONSUMER_GROUP, body[..], st, pay) || st != 0 {
+            write_stderr(str("error: delete consumer group failed code=", st, "\n")); return 1;
+        }
+        print("deleted consumer_group ", cordis_cli::get(app, inv, F_NAME));
+        return 0;
+    }
+    if inv.command == CMD_CLUSTER_IDENTITY {
+        var st: u32 = 0; var pay: u8[>..] = [];
+        if !client_sdk::call_vsr(c, wire_ctx::CMD_GET_CLUSTER_IDENTITY, "", st, pay) || st != 0 || pay.len < 17 {
+            write_stderr("error: cluster identity failed\n"); return 1;
+        }
+        var r = binary::reader(pay[16..]);
+        let cname, _ = wire_ctx::read_wire_name(r);
+        print("cluster_name=", cname);
+        return 0;
+    }
+    if inv.command == CMD_CLUSTER_MEMBERS {
+        var st: u32 = 0; var pay: u8[>..] = [];
+        if !client_sdk::call_vsr(c, wire_ctx::CMD_GET_CLUSTER_MEMBERS, "", st, pay) || st != 0 || pay.len < 8 {
+            write_stderr("error: cluster members failed\n"); return 1;
+        }
+        print("view=", binary::u32le(pay[..], 0), " members_count=", binary::u32le(pay[..], 4));
+        return 0;
+    }
+    if inv.command == CMD_CLUSTER_PROMOTE {
+        var body: u8[>..] = [];
+        wire_ctx::write_wire_name(body, "promote");
+        var st: u32 = 0; var pay: u8[>..] = [];
+        if !client_sdk::call_vsr(c, wire_ctx::CMD_MANAGE_CLUSTER, body[..], st, pay) || st != 0 || pay.len < 8 {
+            write_stderr(str("error: cluster promote failed code=", st, "\n")); return 1;
+        }
+        print("promoted node_id=", binary::u32le(pay[..], 0), " view=", binary::u32le(pay[..], 4));
+        return 0;
+    }
     return cordis_cli::USAGE_ERROR;
 }
 
 fn main_cli() -> i64 {
     let commands = [
-        cordis_cli::Command { name: "kmq", summary: "100% Pure-K Equivalent of Apache Iggy (TCP/WS VSR + HTTP REST + TLS 1.3 + TLA+ Verified).", require_subcommand: true },
-        cordis_cli::Command { name: "server", summary: "Run the KMQ multi-protocol streaming server (HTTP, TLS 1.3, TCP VSR, WebSocket VSR)." },
+        cordis_cli::Command { name: "kmq", summary: "100% Pure-K Equivalent of Apache Iggy (Multi-Node VSR + TCP/WS + HTTP REST + TLS 1.3 + TLA+ Verified).", require_subcommand: true },
+        cordis_cli::Command { name: "server", summary: "Run the KMQ multi-protocol streaming server (HTTP, TLS 1.3, TCP VSR, WebSocket VSR, Cluster VSR)." },
         cordis_cli::Command { name: "doctor", summary: "Run XxHash, Batch Checksum, Crypto, and SQLite WAL self-diagnostics." },
         cordis_cli::Command { name: "version", summary: "Print KMQ version and architecture info." },
         cordis_cli::Command { name: "ping", summary: "Ping a running KMQ server over TCP VSR binary protocol." },
@@ -727,6 +897,18 @@ fn main_cli() -> i64 {
         cordis_cli::Command { name: "message", summary: "Send and poll messages.", require_subcommand: true },
         cordis_cli::Command { name: "send", parent: CMD_MESSAGE, summary: "Send a message to a topic." },
         cordis_cli::Command { name: "poll", parent: CMD_MESSAGE, summary: "Poll messages from a topic." },
+        cordis_cli::Command { name: "user", summary: "Manage users.", require_subcommand: true },
+        cordis_cli::Command { name: "list", parent: CMD_USER, summary: "List users." },
+        cordis_cli::Command { name: "create", parent: CMD_USER, summary: "Create a user." },
+        cordis_cli::Command { name: "delete", parent: CMD_USER, summary: "Delete a user." },
+        cordis_cli::Command { name: "cg", summary: "Manage consumer groups.", require_subcommand: true },
+        cordis_cli::Command { name: "list", parent: CMD_CG, summary: "List consumer groups." },
+        cordis_cli::Command { name: "create", parent: CMD_CG, summary: "Create a consumer group." },
+        cordis_cli::Command { name: "delete", parent: CMD_CG, summary: "Delete a consumer group." },
+        cordis_cli::Command { name: "cluster", summary: "Inspect and manage VSR cluster.", require_subcommand: true },
+        cordis_cli::Command { name: "identity", parent: CMD_CLUSTER, summary: "Show cluster identity." },
+        cordis_cli::Command { name: "members", parent: CMD_CLUSTER, summary: "Show cluster members and view." },
+        cordis_cli::Command { name: "promote", parent: CMD_CLUSTER, summary: "Promote node to VSR Primary (view change)." },
     ];
     var app = cordis_cli::App { commands: commands[..], flags: CLI_FLAGS[..], version: VERSION };
     let argv = args();

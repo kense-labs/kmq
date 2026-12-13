@@ -248,7 +248,7 @@ struct VsrReplyHeader {
 fn decode_vsr_request_header(buf: const u8[:]) -> VsrRequestHeader, bool {
     if buf.len < VSR_HEADER_SIZE { return VsrRequestHeader { .. }, false; }
     let sz = binary::u32le(buf, 48);
-    if (sz as i64) < VSR_HEADER_SIZE || (sz as i64) > VSR_MAX_FRAME_SIZE {
+    if sz < VSR_HEADER_SIZE || sz > VSR_MAX_FRAME_SIZE {
         return VsrRequestHeader { .. }, false;
     }
     return VsrRequestHeader {
@@ -335,7 +335,7 @@ fn encode_vsr_reply_frame(h: const VsrReplyHeader&, body: const u8[:], out: u8[>
 fn decode_vsr_reply_header(buf: const u8[:]) -> VsrReplyHeader, bool {
     if buf.len < VSR_HEADER_SIZE { return VsrReplyHeader { .. }, false; }
     let sz = binary::u32le(buf, 48);
-    if (sz as i64) < VSR_HEADER_SIZE || (sz as i64) > VSR_MAX_FRAME_SIZE {
+    if sz < VSR_HEADER_SIZE || sz > VSR_MAX_FRAME_SIZE {
         return VsrReplyHeader { .. }, false;
     }
     return VsrReplyHeader {
@@ -401,7 +401,7 @@ fn write_wire_name(out: u8[>..]&, s: const u8[:]) {
 fn read_wire_name(r: binary::Reader&) -> const u8[:], bool {
     let n, ok = binary::read_u8(r);
     if !ok { return r.data[..0], false; }
-    return binary::read_bytes(r, n as i64);
+    return binary::read_bytes(r, n);
 }
 
 fn write_len32_str(out: u8[>..]&, s: const u8[:]) {
@@ -412,7 +412,7 @@ fn write_len32_str(out: u8[>..]&, s: const u8[:]) {
 fn read_len32_str(r: binary::Reader&) -> const u8[:], bool {
     let n, ok = binary::read_u32le(r);
     if !ok || (n as i64) > 1048576 { return r.data[..0], false; }
-    return binary::read_bytes(r, n as i64);
+    return binary::read_bytes(r, n);
 }
 
 fn write_wire_identifier(out: u8[>..]&, id: const stream_ctx::Identifier&) {
@@ -438,7 +438,7 @@ fn read_wire_identifier(r: binary::Reader&) -> stream_ctx::Identifier, bool {
     }
     if kind == stream_ctx::ID_KIND_STRING {
         if len == 0 { return stream_ctx::Identifier { .. }, false; }
-        let s, ok3 = binary::read_bytes(r, len as i64);
+        let s, ok3 = binary::read_bytes(r, len);
         if !ok3 { return stream_ctx::Identifier { .. }, false; }
         return stream_ctx::id_named(s), true;
     }
@@ -473,7 +473,7 @@ fn read_wire_partitioning(r: binary::Reader&) -> stream_ctx::Partitioning, bool 
     }
     if kind == stream_ctx::PART_KIND_MESSAGES_KEY {
         if len == 0 { return stream_ctx::Partitioning { .. }, false; }
-        let k, ok3 = binary::read_bytes(r, len as i64);
+        let k, ok3 = binary::read_bytes(r, len);
         if !ok3 { return stream_ctx::Partitioning { .. }, false; }
         return stream_ctx::Partitioning {
             kind: stream_ctx::PART_KIND_MESSAGES_KEY,
@@ -632,7 +632,7 @@ fn read_wire_page_query(r: binary::Reader&) -> cluster_ctx::PageQuery, bool {
         ..
     };
     if clen > 0 {
-        let cb, oc = binary::read_bytes(r, clen as i64);
+        let cb, oc = binary::read_bytes(r, clen);
         if !oc { return pq, false; }
         var ck: u8 = 0; var ccr: u64 = 0; var cid: u64 = 0;
         if !cluster_ctx::decode_cursor_bin(cb, ck, ccr, cid) { return pq, false; }
@@ -644,7 +644,7 @@ fn read_wire_page_query(r: binary::Reader&) -> cluster_ctx::PageQuery, bool {
     let nlen, o5 = binary::read_u8(r);
     if !o5 { return pq, false; }
     if nlen > 0 {
-        let nm, onm = binary::read_bytes(r, nlen as i64);
+        let nm, onm = binary::read_bytes(r, nlen);
         if !onm { return pq, false; }
         pq.name_filter = kboot_ddd::clip(nm, 255);
     }

@@ -152,4 +152,91 @@ fn test_binary_vsr_router_full_flow() {
     let h_cs = wire_ctx::VsrRequestHeader { client_lo: 101, request: 1, session: sess.session_id, operation: wire_ctx::VSR_OP_CREATE_STREAM, command_code: wire_ctx::CMD_CREATE_STREAM, .. };
     binary_router::dispatch(ctx, db, sess, h_cs, sbody[..], out, dspec);
     assert(out.len > 260 && binary::u32le(out[..], 256) == 0 && binary::u32le(out[..], 260) == 1);
+
+    // 4. Newly wired commands: GET_USERS, GET_CLIENT, GET_METADATA_CHANGES, GET_CLUSTER_MEMBERS, UPDATE_RESOURCE
+    let h_users = wire_ctx::VsrRequestHeader { client_lo: 101, session: sess.session_id, operation: wire_ctx::VSR_OP_NON_REPLICATED, command_code: wire_ctx::CMD_GET_USERS, .. };
+    binary_router::dispatch(ctx, db, sess, h_users, "", out, dspec);
+    assert(out.len >= 261 && binary::u32le(out[..], 257) == 1);
+
+    var gcl_b: u8[>..] = []; binary::write_u32le(gcl_b, sess.client_id);
+    let h_gcl = wire_ctx::VsrRequestHeader { client_lo: 101, session: sess.session_id, operation: wire_ctx::VSR_OP_NON_REPLICATED, command_code: wire_ctx::CMD_GET_CLIENT, .. };
+    binary_router::dispatch(ctx, db, sess, h_gcl, gcl_b[..], out, dspec);
+    let rh_cl, ok_cl = wire_ctx::decode_vsr_reply_header(out[..]);
+    assert(ok_cl && rh_cl.status == identity_ctx::ERR_OK && binary::u32le(out[..], 256) == sess.client_id);
+
+    let h_mc = wire_ctx::VsrRequestHeader { client_lo: 101, session: sess.session_id, operation: wire_ctx::VSR_OP_NON_REPLICATED, command_code: wire_ctx::CMD_GET_METADATA_CHANGES, .. };
+    binary_router::dispatch(ctx, db, sess, h_mc, "", out, dspec);
+    let rh_mc, ok_mc = wire_ctx::decode_vsr_reply_header(out[..]);
+    assert(ok_mc && rh_mc.status == identity_ctx::ERR_OK && binary::u32le(out[..], 256) >= 2);
+
+    // Rename stream 1 -> "telemetry-v2" via CMD_UPDATE_RESOURCE
+    var ur_b: u8[>..] = []; ur_b.push(1);
+    let sid1 = stream_ctx::id_numeric(1);
+    wire_ctx::write_wire_identifier(ur_b, sid1);
+    wire_ctx::write_wire_name(ur_b, "telemetry-v2");
+    let h_ur = wire_ctx::VsrRequestHeader { client_lo: 101, request: 2, session: sess.session_id, operation: wire_ctx::VSR_OP_UPDATE_RESOURCE, command_code: wire_ctx::CMD_UPDATE_RESOURCE, .. };
+    binary_router::dispatch(ctx, db, sess, h_ur, ur_b[..], out, dspec);
+    assert(out.len >= 260 && binary::u32le(out[..], 256) == 0);
+}
+
+fn test_binary_vsr_follower_fencing_and_promotion() {
+    var uid: u8[>..] = []; kboot_ddd::uuid_v4(uid);
+    var tmp: u8[>..] = []; format(tmp, "/tmp/kmq-vsr-fol-", uid[..]);
+    assert(os::make_dir_all(tmp[..]));
+    defer os::remove_dir_all(tmp[..]);
+
+    var db, oerr = kboot_orm::db_open_sqlite(":memory:");
+    assert(!kboot_ddd::is_err(oerr));
+    defer kboot_orm::db_close(db);
+    assert(!kboot_ddd::is_err(schema::migrate_all(db)));
+    assert(!kboot_ddd::is_err(identity_service::cmd_bootstrap_root(db, "", "", true, 1000000)));
+
+    // Configure node_id = 2 as follower (kmq_meta_state.primary_node_id defaults to 1)
+    let fcfg = cluster_ctx::ClusterRuntimeConfig {
+        node_id: 2, node_name: "kmq-node-2", role: cluster_ctx::NODE_ROLE_FOLLOWER, quorum: 1, ..
+    };
+    let ctx = http_router::ServerCtx {
+        data_dir: kboot_ddd::clip(tmp[..], 255),
+        jwt_secret: "kmq-vsr-fol-secret-12345",
+        start_time_us: 1000000,
+        cluster: fcfg,
+        ..
+    };
+    var sess = binary_router::BinarySession { .. };
+    var out: u8[>..] = [];
+    var dspec = binary_router::DeferredPollSpec { .. };
+
+    // Login
+    var lbody: u8[>..] = [];
+    wire_ctx::write_wire_name(lbody, "iggy");
+    wire_ctx::write_wire_name(lbody, "iggy");
+    let h_login = wire_ctx::VsrRequestHeader { client_lo: 202, operation: wire_ctx::VSR_OP_REGISTER, command_code: wire_ctx::CMD_LOGIN_REGISTER, .. };
+    binary_router::dispatch(ctx, db, sess, h_login, lbody[..], out, dspec);
+    assert(sess.authenticated);
+
+    // 1. Direct client CREATE_STREAM on follower -> fenced with ERR_NOT_LEADER (232)
+    var sbody: u8[>..] = [];
+    wire_ctx::write_wire_name(sbody, "blocked-on-follower");
+    let h_cs = wire_ctx::VsrRequestHeader { client_lo: 202, request: 1, session: sess.session_id, operation: wire_ctx::VSR_OP_CREATE_STREAM, command_code: wire_ctx::CMD_CREATE_STREAM, .. };
+    binary_router::dispatch(ctx, db, sess, h_cs, sbody[..], out, dspec);
+    assert(out.len >= 268 && binary::u32le(out[..], 256) == 1 && binary::u32le(out[..], 264) == identity_ctx::ERR_NOT_LEADER);
+
+    // 2. Leader-replicated frame (replica = 0x81, view = 0) -> accepted on follower!
+    var rbody: u8[>..] = [];
+    wire_ctx::write_wire_name(rbody, "replicated-from-leader");
+    let h_rep = wire_ctx::VsrRequestHeader { replica: 0x81, view: 0, client_lo: 202, request: 2, session: sess.session_id, operation: wire_ctx::VSR_OP_CREATE_STREAM, command_code: wire_ctx::CMD_CREATE_STREAM, .. };
+    binary_router::dispatch(ctx, db, sess, h_rep, rbody[..], out, dspec);
+    assert(out.len >= 264 && binary::u32le(out[..], 256) == 0 && binary::u32le(out[..], 260) == 1);
+
+    // 3. Promote node 2 via CMD_MANAGE_CLUSTER("promote") -> view advances 0 -> 1, direct writes now succeed!
+    var pbody: u8[>..] = [];
+    wire_ctx::write_wire_name(pbody, "promote");
+    let h_prom = wire_ctx::VsrRequestHeader { client_lo: 202, request: 3, session: sess.session_id, operation: wire_ctx::VSR_OP_MANAGE_CLUSTER, command_code: wire_ctx::CMD_MANAGE_CLUSTER, .. };
+    binary_router::dispatch(ctx, db, sess, h_prom, pbody[..], out, dspec);
+    assert(out.len >= 268 && binary::u32le(out[..], 256) == 0 && binary::u32le(out[..], 260) == 2 && binary::u32le(out[..], 264) == 1);
+
+    // Direct write now accepted!
+    let h_cs2 = wire_ctx::VsrRequestHeader { client_lo: 202, request: 4, session: sess.session_id, operation: wire_ctx::VSR_OP_CREATE_STREAM, command_code: wire_ctx::CMD_CREATE_STREAM, .. };
+    binary_router::dispatch(ctx, db, sess, h_cs2, sbody[..], out, dspec);
+    assert(out.len >= 264 && binary::u32le(out[..], 256) == 0 && binary::u32le(out[..], 260) == 2);
 }

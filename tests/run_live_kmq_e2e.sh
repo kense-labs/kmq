@@ -88,8 +88,16 @@ run_one() {
     "$KMQ_BIN" topic create --tcp-port "$tcp_port" --stream cli-stream --name cli-topic --partitions 2 | grep -F >/dev/null "created topic"
     "$KMQ_BIN" message send --tcp-port "$tcp_port" --stream cli-stream --topic cli-topic --partition-id 0 --payload "hello-from-kmq-cli" | grep -F >/dev/null "sent offset=0"
     "$KMQ_BIN" message poll --tcp-port "$tcp_port" --stream cli-stream --topic cli-topic --partition-id 0 --offset 0 --count 5 | grep -F >/dev/null "hello-from-kmq-cli"
+    "$KMQ_BIN" user create --tcp-port "$tcp_port" --name cli-user --new-password "clipass123" | grep -F >/dev/null "created user"
+    "$KMQ_BIN" user list --tcp-port "$tcp_port" | grep -F >/dev/null "users_count=2"
+    "$KMQ_BIN" user delete --tcp-port "$tcp_port" --name cli-user | grep -F >/dev/null "deleted user"
+    "$KMQ_BIN" cg create --tcp-port "$tcp_port" --stream cli-stream --topic cli-topic --name cli-cg | grep -F >/dev/null "created consumer_group"
+    "$KMQ_BIN" cg list --tcp-port "$tcp_port" --stream cli-stream --topic cli-topic | grep -F >/dev/null "consumer_groups_count=1"
+    "$KMQ_BIN" cg delete --tcp-port "$tcp_port" --stream cli-stream --topic cli-topic --name cli-cg | grep -F >/dev/null "deleted consumer_group"
+    "$KMQ_BIN" cluster identity --tcp-port "$tcp_port" | grep -F >/dev/null "cluster_name=kmq-cluster"
+    "$KMQ_BIN" cluster members --tcp-port "$tcp_port" | grep -F >/dev/null "members_count=1"
     "$KMQ_BIN" stats --tcp-port "$tcp_port" | grep -F >/dev/null "streams=1"
-    echo "  [OK] Native KMQ CLI E2E (ping, stream, topic, message send/poll, stats) verified"
+    echo "  [OK] Native KMQ CLI E2E (ping, stream, topic, message, user, cg, cluster, stats) verified"
 
     # 5. Comprehensive Python Live E2E: HTTP REST + TCP 256B VSR + WebSocket VSR + Deferred Poll + CG Fencing + Concurrency + Chaos
     python3 - "$http_port" "$https_port" "$tcp_port" "$ws_port" "$ca_crt" "$data_dir" <<'PYEOF'
@@ -386,8 +394,19 @@ time.sleep(0.15)
 _, _, spA3 = vsr_call(sA, 2, 606, jbody, client_lo=1001, session=sessA)
 genA3, _, acA3 = struct.unpack_from("<IBI", spA3, 0)
 assert genA3 == 4 and acA3 == 3
+
+# Newly wired binary VSR commands: GET_PARTITIONS (404), GET_METADATA_CHANGES (17), FETCH_MESSAGES (109), GET_USERS (32)
+k_gp, st_gp, p_gp = vsr_call(sA, 2, 404, wire_id_str("orders") + wire_id_str("events"), client_lo=1001, session=sessA)
+assert k_gp == "ok" and struct.unpack_from("<I", p_gp, 0)[0] == 3
+k_mc, _, p_mc = vsr_call(sA, 2, 17, struct.pack("<QI", 0, 50), client_lo=1001, session=sessA)
+assert k_mc == "ok" and struct.unpack_from("<I", p_mc, 0)[0] >= 3
+k_fm, _, p_fm = vsr_call(sA, 2, 109, wire_id_str("orders") + wire_id_str("deferred") + struct.pack("<IBQ", 0, 1, 0), client_lo=1001, session=sessA)
+assert k_fm == "ok" and b"woke-deferred-poll" in p_fm
+k_gu, _, p_gu = vsr_call(sA, 2, 32, b"", client_lo=1001, session=sessA)
+assert k_gu == "ok" and struct.unpack_from("<I", p_gu, 1)[0] >= 1
+
 sA.close()
-print("  [OK] Live TCP 256B VSR (Auth, CG Cooperative Rebalance + Stale Fencing, Deferred Poll Wake & Cancel) verified")
+print("  [OK] Live TCP 256B VSR (Auth, CG Rebalance + Stale Fencing, Deferred Wake/Cancel, Partitions/MetaChanges/Fetch/Users) verified")
 
 # --- E. Live WebSocket 256B VSR Binary Transport (:8092) ---
 ws = socket.create_connection(("127.0.0.1", ws_port), timeout=10)

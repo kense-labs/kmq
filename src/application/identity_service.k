@@ -131,7 +131,7 @@ fn qry_list_users(db: const kboot_orm::Db&, page: const cluster_ctx::PageQuery&,
         let u = read_user_row(st);
         if page.name_filter.len > 0 && find(u.username[..], page.name_filter[..]) < 0 { continue; }
         if page.has_cursor {
-            let skip = if page.descending { (u.user_id as u64) >= page.cursor_id } else { (u.user_id as u64) <= page.cursor_id };
+            let skip = if page.descending { u.user_id >= page.cursor_id } else { u.user_id <= page.cursor_id };
             if skip { continue; }
         }
         if count >= lim { has_more = true; break; }

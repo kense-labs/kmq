@@ -85,6 +85,90 @@ struct VsrMetadataState {
     primary_node_id: u32 = 1,
 }
 
+@kboot_ddd::ValueObject("ClusterPeerSpec")
+struct ClusterPeerSpec {
+    node_id: u32 = 0,
+    host: u8[..63] = "127.0.0.1",
+    tcp_port: u16 = 8090,
+}
+
+@kboot_ddd::ValueObject("ClusterRuntimeConfig")
+struct ClusterRuntimeConfig {
+    node_id: u32 = 1,
+    node_name: u8[..63] = "kmq-node-1",
+    role: u8 = NODE_ROLE_LEADER,
+    quorum: u32 = 1,
+    peer_count: i64 = 0,
+    peers: ClusterPeerSpec[8] = [ClusterPeerSpec { .. }; 8],
+}
+
+// Anchored in MultiNodeVsrReplicationAndFailover.tla (`FollowerNeverAcceptsDirectWrite`).
+@kboot_ddd::Invariant("follower_write_fencing")
+fn can_accept_write(role: u8, from_leader_replication: bool) -> kboot_ddd::DomainError {
+    if role != NODE_ROLE_LEADER && !from_leader_replication {
+        return identity_ctx::err_iggy(identity_ctx::ERR_NOT_LEADER, "node is follower; send writes to primary");
+    }
+    return kboot_ddd::ok_err();
+}
+
+// Anchored in MultiNodeVsrReplicationAndFailover.tla (`QuorumWriteSurvivesFailover`).
+@kboot_ddd::Invariant("replication_quorum_ack")
+fn check_replication_quorum(acks_including_self: u32, required_quorum: u32) -> kboot_ddd::DomainError {
+    let req = if required_quorum == 0 { 1 } else { required_quorum };
+    if acks_including_self < req {
+        return identity_ctx::err_iggy(identity_ctx::ERR_QUORUM_UNAVAILABLE, "replication quorum not reached");
+    }
+    return kboot_ddd::ok_err();
+}
+
+// Anchored in MultiNodeVsrReplicationAndFailover.tla (`MonotonicClusterView`).
+@kboot_ddd::Invariant("leader_view_fencing")
+fn can_accept_leader_view(local_view: u32, incoming_view: u32) -> kboot_ddd::DomainError {
+    if incoming_view < local_view {
+        return identity_ctx::err_iggy(identity_ctx::ERR_METADATA_HISTORY_CHANGED, "stale leader view rejected");
+    }
+    return kboot_ddd::ok_err();
+}
+
+// Parse `--peers "2=127.0.0.1:8091,3=127.0.0.1:8092"` into ClusterRuntimeConfig.
+fn parse_peers_spec(raw: const u8[:], cfg: ClusterRuntimeConfig&) {
+    cfg.peer_count = 0;
+    if raw.len == 0 { return; }
+    var pos: i64 = 0;
+    while pos < raw.len && cfg.peer_count < 8 {
+        var end = pos;
+        while end < raw.len && raw[end] != ',' { end += 1; }
+        let item = raw[pos..end];
+        if item.len > 0 {
+            var eq: i64 = -1;
+            var colon: i64 = -1;
+            for i in item.len {
+                if item[i] == '=' && eq < 0 { eq = i; }
+                if item[i] == ':' { colon = i; }
+            }
+            if colon > 0 && colon + 1 < item.len {
+                var nid: u32 = (cfg.peer_count as! u32) + 2;
+                var hstart: i64 = 0;
+                if eq > 0 && eq < colon {
+                    let nv, ok = parse_int(item[..eq], 10);
+                    if ok && nv > 0 { nid = nv as! u32; }
+                    hstart = eq + 1;
+                }
+                let pv, pok = parse_int(item[colon + 1..], 10);
+                if pok && pv > 0 && pv <= 65535 && colon > hstart {
+                    cfg.peers[cfg.peer_count] = ClusterPeerSpec {
+                        node_id: nid,
+                        host: kboot_ddd::clip(item[hstart..colon], 63),
+                        tcp_port: pv as! u16,
+                    };
+                    cfg.peer_count += 1;
+                }
+            }
+        }
+        pos = end + 1;
+    }
+}
+
 // Anchored in VsrMetadataConsensusAndSession.tla (`CommitNeverExceedsOp`, `ViewMonotonic`).
 @kboot_ddd::Invariant("vsr_prepare_commit_order")
 fn vsr_advance_commit(st: VsrMetadataState&, new_op: u64) -> kboot_ddd::DomainError {

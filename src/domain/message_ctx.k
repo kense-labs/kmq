@@ -332,8 +332,8 @@ fn verify_and_decode_batch(batch_bytes: const u8[:], hdr_out: BatchHeader&,
         let pl = batch_bytes[pos + BATCH_MSG_HEADER_SIZE..pos + BATCH_MSG_HEADER_SIZE + plen];
         let uh = batch_bytes[pos + BATCH_MSG_HEADER_SIZE + plen..frame_end];
         msg_list_push(msgs_out,
-            hdr.base_offset + (mh.offset_delta as u64),
-            hdr.base_timestamp + (mh.timestamp_delta as u64),
+            hdr.base_offset + mh.offset_delta,
+            hdr.base_timestamp + mh.timestamp_delta,
             hdr.origin_timestamp, mh.checksum, mh.id_lo, mh.id_hi, pl, uh);
         pos = frame_end;
     }
@@ -375,7 +375,7 @@ fn parse_client_batch(batch_bytes: const u8[:], hdr_out: BatchHeader&,
         }
         let pl = batch_bytes[pos + BATCH_MSG_HEADER_SIZE..pos + BATCH_MSG_HEADER_SIZE + plen];
         let uh = batch_bytes[pos + BATCH_MSG_HEADER_SIZE + plen..frame_end];
-        msg_list_push(msgs_out, 0, hdr.base_timestamp + (mh.timestamp_delta as u64),
+        msg_list_push(msgs_out, 0, hdr.base_timestamp + mh.timestamp_delta,
             hdr.origin_timestamp, mh.checksum, mh.id_lo, mh.id_hi, pl, uh);
         pos = frame_end;
     }

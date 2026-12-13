@@ -8,6 +8,7 @@
 namespace http_router;
 
 import std;
+import binary;
 import json;
 import base64;
 import kboot_ddd;
@@ -18,9 +19,11 @@ import src.domain.stream_ctx;
 import src.domain.message_ctx;
 import src.domain.consumer_group_ctx;
 import src.domain.cluster_ctx;
+import src.domain.wire_ctx;
 import src.infrastructure.crypto_kmq;
 import src.infrastructure.schema;
 import src.infrastructure.segment_store;
+import src.infrastructure.vsr_replicator;
 import src.application.identity_service;
 import src.application.topology_service;
 import src.application.consumer_group_service;
@@ -33,6 +36,26 @@ struct ServerCtx {
     jwt_secret: u8[..127] = "kmq-default-hs256-jwt-secret-key!",
     start_time_us: u64 = 0,
     enc: crypto_kmq::EncryptionConfig = crypto_kmq::EncryptionConfig { .. },
+    cluster: cluster_ctx::ClusterRuntimeConfig = cluster_ctx::ClusterRuntimeConfig { .. },
+    root_user: u8[..63] = "iggy",
+    root_pass: u8[..63] = "iggy",
+}
+
+fn local_node_role(db: const kboot_orm::Db&, cfg: const cluster_ctx::ClusterRuntimeConfig&) -> u8 {
+    if cfg.peer_count == 0 && cfg.role == cluster_ctx::NODE_ROLE_LEADER {
+        return cluster_ctx::NODE_ROLE_LEADER;
+    }
+    var vsr = cluster_ctx::VsrMetadataState { .. };
+    system_service::qry_local_vsr_state(db, vsr);
+    return if vsr.primary_node_id == cfg.node_id { cluster_ctx::NODE_ROLE_LEADER } else { cluster_ctx::NODE_ROLE_FOLLOWER };
+}
+
+fn replicate_http_cmd(ctx: const ServerCtx&, db: const kboot_orm::Db&,
+                      cmd_code: u32, body: const u8[:]) -> kboot_ddd::DomainError {
+    if ctx.cluster.peer_count <= 0 { return kboot_ddd::ok_err(); }
+    var vsr = cluster_ctx::VsrMetadataState { .. };
+    system_service::qry_local_vsr_state(db, vsr);
+    return vsr_replicator::replicate_vsr_cmd(ctx.cluster, vsr.view, ctx.root_user[..], ctx.root_pass[..], cmd_code, body);
 }
 
 // ---------------------------------------------------------------------------
@@ -439,6 +462,14 @@ fn dispatch(ctx: const ServerCtx&, db: const kboot_orm::Db&,
 
     let corr = kboot_ddd::correlation_new("http", actor.username[..], path);
 
+    // Follower write fencing: reject direct mutating HTTP calls when this node is not the current Primary.
+    let is_mutating_http = (method == "POST" || method == "PUT" || method == "DELETE") &&
+        path != "/users/logout" && path != "/snapshot" && path != "/cluster/promote";
+    if is_mutating_http {
+        let rerr = cluster_ctx::can_accept_write(local_node_role(db, ctx.cluster), false);
+        if kboot_ddd::is_err(rerr) { resp_iggy_err(resp, rerr); return; }
+    }
+
     // Logout
     if method == "DELETE" && path == "/users/logout" {
         let lerr = identity_service::cmd_logout_jwt(db, bearer[..], ctx.jwt_secret[..], now_sec);
@@ -508,6 +539,8 @@ fn dispatch(ctx: const ServerCtx&, db: const kboot_orm::Db&,
         return;
     }
     if method == "GET" && path == "/cluster/members" {
+        var vsr = cluster_ctx::VsrMetadataState { .. };
+        system_service::qry_local_vsr_state(db, vsr);
         var nodes: cluster_ctx::ClusterNodeEntity[>..] = [];
         system_service::qry_list_cluster_nodes(db, nodes);
         var arr: u8[>..] = []; arr.push('[');
@@ -516,13 +549,43 @@ fn dispatch(ctx: const ServerCtx&, db: const kboot_orm::Db&,
             let n = nodes[i];
             format(arr, "{\"node_id\":", n.node_id, ",\"name\":"); json::format_string(arr, n.name[..]);
             arr.append(",\"ip\":"); json::format_string(arr, n.ip[..]);
-            arr.append(",\"role\":\"leader\",\"status\":\"healthy\"}");
+            format(arr, ",\"tcp_port\":", n.tcp_port, ",\"view\":", vsr.view, ",\"role\":\"",
+                   if n.role == cluster_ctx::NODE_ROLE_LEADER { "leader" } else { "follower" },
+                   "\",\"status\":\"healthy\"}");
         }
         arr.push(']');
         let pq = parse_page_query(query);
         var out: u8[>..] = [];
         wrap_list_reply(pq, arr[..], "", out);
         kboot_http::resp_json(resp, 200, out[..]);
+        return;
+    }
+    if method == "POST" && path == "/cluster/promote" {
+        if !identity_ctx::can_manage_servers(actor.user_id, actor.permissions) {
+            resp_code_err(resp, identity_ctx::ERR_UNAUTHORIZED, "manage_servers required"); return;
+        }
+        var new_view: u32 = 0;
+        let perr = system_service::cmd_promote_local_node(db, ctx.cluster.node_id, now_us, new_view);
+        if kboot_ddd::is_err(perr) { resp_iggy_err(resp, perr); return; }
+        var j: u8[>..] = [];
+        format(j, "{\"node_id\":", ctx.cluster.node_id, ",\"role\":\"leader\",\"view\":", new_view, "}");
+        kboot_http::resp_json(resp, 200, j[..]);
+        return;
+    }
+    if method == "GET" && path == "/cluster/operations" {
+        var ops: cluster_ctx::ClusterOperationEntity[>..] = [];
+        system_service::qry_list_cluster_ops(db, ops);
+        var j: u8[>..] = []; j.push('[');
+        for i in ops.len {
+            if i > 0 { j.push(','); }
+            format(j, "{\"op_id\":", ops[i].op_id, ",\"request_id\":"); json::format_string(j, ops[i].request_id[..]);
+            j.append(",\"action\":"); json::format_string(j, ops[i].action[..]);
+            j.append(",\"state\":"); json::format_string(j, ops[i].state[..]);
+            j.append(",\"detail\":"); json::format_string(j, ops[i].detail[..]);
+            format(j, ",\"created_at\":", ops[i].created_at_us, "}");
+        }
+        j.push(']');
+        kboot_http::resp_json(resp, 200, j[..]);
         return;
     }
     if method == "GET" && path == "/options" {
@@ -813,6 +876,12 @@ fn dispatch(ctx: const ServerCtx&, db: const kboot_orm::Db&,
             var s = stream_ctx::StreamAggregate { .. };
             let err = topology_service::cmd_create_stream(db, nm[..], "{}", now_us, corr, s);
             if kboot_ddd::is_err(err) { resp_iggy_err(resp, err); return; }
+            if ctx.cluster.peer_count > 0 {
+                var rbody: u8[>..] = [];
+                wire_ctx::write_wire_name(rbody, nm[..]);
+                let qerr = replicate_http_cmd(ctx, db, wire_ctx::CMD_CREATE_STREAM, rbody[..]);
+                if kboot_ddd::is_err(qerr) { resp_iggy_err(resp, qerr); return; }
+            }
             var j: u8[>..] = [];
             fmt_stream_details_json(db, s, j);
             kboot_http::resp_json(resp, 201, j[..]);
@@ -853,6 +922,12 @@ fn dispatch(ctx: const ServerCtx&, db: const kboot_orm::Db&,
                 }
                 let err = topology_service::cmd_delete_stream(db, ctx.data_dir[..], sid, now_us, corr);
                 if kboot_ddd::is_err(err) { resp_iggy_err(resp, err); return; }
+                if ctx.cluster.peer_count > 0 {
+                    var rbody: u8[>..] = [];
+                    wire_ctx::write_wire_identifier(rbody, sid);
+                    let qerr = replicate_http_cmd(ctx, db, wire_ctx::CMD_DELETE_STREAM, rbody[..]);
+                    if kboot_ddd::is_err(qerr) { resp_iggy_err(resp, qerr); return; }
+                }
                 kboot_http::resp_empty(resp, 204);
                 return;
             }
@@ -911,6 +986,18 @@ fn dispatch(ctx: const ServerCtx&, db: const kboot_orm::Db&,
                 var t = stream_ctx::TopicAggregate { .. };
                 let err = topology_service::cmd_create_topic(db, ctx.data_dir[..], sid, nm[..], pcnt, comp, rf, mexp, mts, smb, "{}", now_us, corr, t);
                 if kboot_ddd::is_err(err) { resp_iggy_err(resp, err); return; }
+                if ctx.cluster.peer_count > 0 {
+                    var rbody: u8[>..] = [];
+                    wire_ctx::write_wire_identifier(rbody, sid);
+                    binary::write_u32le(rbody, pcnt);
+                    rbody.push(comp);
+                    rbody.push(rf);
+                    binary::write_u64le(rbody, mexp);
+                    binary::write_u64le(rbody, mts);
+                    wire_ctx::write_wire_name(rbody, nm[..]);
+                    let qerr = replicate_http_cmd(ctx, db, wire_ctx::CMD_CREATE_TOPIC, rbody[..]);
+                    if kboot_ddd::is_err(qerr) { resp_iggy_err(resp, qerr); return; }
+                }
                 var j: u8[>..] = [];
                 fmt_topic_details_json(db, t, j);
                 kboot_http::resp_json(resp, 201, j[..]);
@@ -972,6 +1059,13 @@ fn dispatch(ctx: const ServerCtx&, db: const kboot_orm::Db&,
                         }
                         let err = topology_service::cmd_delete_topic(db, ctx.data_dir[..], sid, tid, now_us, corr);
                         if kboot_ddd::is_err(err) { resp_iggy_err(resp, err); return; }
+                        if ctx.cluster.peer_count > 0 {
+                            var rbody: u8[>..] = [];
+                            wire_ctx::write_wire_identifier(rbody, sid);
+                            wire_ctx::write_wire_identifier(rbody, tid);
+                            let qerr = replicate_http_cmd(ctx, db, wire_ctx::CMD_DELETE_TOPIC, rbody[..]);
+                            if kboot_ddd::is_err(qerr) { resp_iggy_err(resp, qerr); return; }
+                        }
                         kboot_http::resp_empty(resp, 204);
                         return;
                     }
@@ -1010,6 +1104,14 @@ fn dispatch(ctx: const ServerCtx&, db: const kboot_orm::Db&,
                         }
                         let err = topology_service::cmd_create_partitions(db, ctx.data_dir[..], sid, tid, cnt, now_us, corr);
                         if kboot_ddd::is_err(err) { resp_iggy_err(resp, err); return; }
+                        if ctx.cluster.peer_count > 0 {
+                            var rbody: u8[>..] = [];
+                            wire_ctx::write_wire_identifier(rbody, sid);
+                            wire_ctx::write_wire_identifier(rbody, tid);
+                            binary::write_u32le(rbody, cnt);
+                            let qerr = replicate_http_cmd(ctx, db, wire_ctx::CMD_CREATE_PARTITIONS, rbody[..]);
+                            if kboot_ddd::is_err(qerr) { resp_iggy_err(resp, qerr); return; }
+                        }
                         kboot_http::resp_empty(resp, 201);
                         return;
                     }
@@ -1118,6 +1220,13 @@ fn dispatch(ctx: const ServerCtx&, db: const kboot_orm::Db&,
                         let serr = messaging_service::cmd_send_messages(db, ctx.data_dir[..], ctx.enc, sid, tid, part,
                             prod_id, prod_ep, prod_seq, pflags, mlist, !ack_none, now_us, corr, sr);
                         if kboot_ddd::is_err(serr) { resp_iggy_err(resp, serr); return; }
+                        if ctx.cluster.peer_count > 0 && !sr.deduplicated {
+                            var rbody: u8[>..] = [];
+                            vsr_replicator::build_replicated_send_body(sid, tid, sr.partition_id,
+                                prod_id, prod_ep, prod_seq, pflags, sr.timestamp, mlist, rbody);
+                            let qerr = replicate_http_cmd(ctx, db, wire_ctx::CMD_SEND_MESSAGES, rbody[..]);
+                            if kboot_ddd::is_err(qerr) { resp_iggy_err(resp, qerr); return; }
+                        }
                         kboot_http::resp_set_header(resp, "Iggy-Durability", if ack_none { "none" } else { "replicated" });
                         if ack_none {
                             kboot_http::resp_empty(resp, 202);
@@ -1324,6 +1433,14 @@ fn dispatch(ctx: const ServerCtx&, db: const kboot_orm::Db&,
                         var cg = consumer_group_ctx::ConsumerGroupAggregate { .. };
                         let err = consumer_group_service::cmd_create_cg(db, sid, tid, nm[..], now_us, corr, cg);
                         if kboot_ddd::is_err(err) { resp_iggy_err(resp, err); return; }
+                        if ctx.cluster.peer_count > 0 {
+                            var rbody: u8[>..] = [];
+                            wire_ctx::write_wire_identifier(rbody, sid);
+                            wire_ctx::write_wire_identifier(rbody, tid);
+                            wire_ctx::write_wire_name(rbody, nm[..]);
+                            let qerr = replicate_http_cmd(ctx, db, wire_ctx::CMD_CREATE_CONSUMER_GROUP, rbody[..]);
+                            if kboot_ddd::is_err(qerr) { resp_iggy_err(resp, qerr); return; }
+                        }
                         var j: u8[>..] = [];
                         fmt_cg_json(cg, true, j);
                         kboot_http::resp_json(resp, 201, j[..]);

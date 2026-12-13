@@ -479,11 +479,11 @@ fn try_decode_ws_frame(rbuf: u8[>..]&, opcode_out: u8&, payload_out: u8[>..]&) -
     let b1 = rbuf[1];
     let opcode = b0 & 0x0F;
     let masked = (b1 & 0x80) != 0;
-    var plen: i64 = (b1 & 0x7F) as i64;
+    var plen: i64 = b1 & 0x7F;
     var pos: i64 = 2;
     if plen == 126 {
         if rbuf.len < 4 { return 0; }
-        plen = binary::u16be(rbuf[..], 2) as i64;
+        plen = binary::u16be(rbuf[..], 2);
         pos = 4;
     } else if plen == 127 {
         if rbuf.len < 10 { return 0; }

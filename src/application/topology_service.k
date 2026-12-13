@@ -123,7 +123,7 @@ fn qry_list_streams(db: const kboot_orm::Db&, page: const cluster_ctx::PageQuery
         var opts: u8[>..] = []; col_str(st, 4, opts);
         if page.name_filter.len > 0 && find(nm[..], page.name_filter[..]) < 0 { continue; }
         if page.has_cursor {
-            let skip = if page.descending { (sid as u64) >= page.cursor_id } else { (sid as u64) <= page.cursor_id };
+            let skip = if page.descending { sid >= page.cursor_id } else { sid <= page.cursor_id };
             if skip { continue; }
         }
         if count >= lim { has_more = true; break; }
@@ -359,7 +359,7 @@ fn qry_list_topics(db: const kboot_orm::Db&, stream_id: const stream_ctx::Identi
         let t = read_topic_row(st);
         if page.name_filter.len > 0 && find(t.name[..], page.name_filter[..]) < 0 { continue; }
         if page.has_cursor {
-            let skip = if page.descending { (t.topic_id as u64) >= page.cursor_id } else { (t.topic_id as u64) <= page.cursor_id };
+            let skip = if page.descending { t.topic_id >= page.cursor_id } else { t.topic_id <= page.cursor_id };
             if skip { continue; }
         }
         if count >= lim { has_more = true; break; }

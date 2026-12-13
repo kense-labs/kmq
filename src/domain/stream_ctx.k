@@ -74,7 +74,7 @@ fn xxhash32(data: const u8[:], seed: u32) -> u32 {
         p += 4;
     }
     while p < n {
-        h = h + (data[p] as u32) * XXH32_P5;
+        h = h + data[p] * XXH32_P5;
         h = rotl(h, 11) * XXH32_P1;
         p += 1;
     }
@@ -178,7 +178,7 @@ fn xxh3_scramble_acc(acc: u64[8]&, sec_off: i64) {
         var a = acc[i];
         a ^= a >> 47;
         a ^= binary::u64le(XXH3_SECRET[..], sec_off + i * 8);
-        a = a * (XXH32_P1 as u64);
+        a = a * XXH32_P1;
         acc[i] = a;
     }
 }
@@ -207,7 +207,7 @@ fn xxhash3_64(data: const u8[:]) -> u64 {
         let c3 = data[n - 1] as u32;
         let comb = (c1 << 16) | (c2 << 24) | c3 | ((n as! u32) << 8);
         let bitflip = ((binary::u32le(XXH3_SECRET[..], 0) ^ binary::u32le(XXH3_SECRET[..], 4)) as u64);
-        return xxh64_avalanche((comb as u64) ^ bitflip);
+        return xxh64_avalanche(comb ^ bitflip);
     }
     if n <= 8 {
         let lo = binary::u32le(data, 0) as u64;

@@ -11,6 +11,7 @@ import src.infrastructure.crypto_kmq;
 import src.infrastructure.schema;
 import src.infrastructure.segment_store;
 import src.infrastructure.net_transport;
+import src.infrastructure.vsr_replicator;
 import src.application.identity_service;
 import src.application.topology_service;
 import src.application.consumer_group_service;
