@@ -104,7 +104,7 @@ fn generate_pat_token(raw_out: u8[>..]&, hash_hex_out: u8[>..]&) {
     raw_out.clear();
     hash_hex_out.clear();
     var rnd: u8[50] = [0; 50];
-    kboot_auth::fill_secure_random(rnd[..]);
+    let _ = random_bytes(rnd[..]);
     raw_out.append("iggy_pat_");
     base64::encode(raw_out, rnd[..]);
     hash_pat_token(raw_out[..], hash_hex_out);
@@ -233,7 +233,7 @@ fn encrypt_envelope(key: const u8[:], key_id: const u8[:], plaintext: const u8[:
         return identity_ctx::err_iggy(identity_ctx::ERR_INVALID_ENCRYPTION_KEY, "encryption key must be >= 16 bytes");
     }
     var nonce: u8[16] = [0; 16];
-    kboot_auth::fill_secure_random(nonce[..]);
+    let _ = random_bytes(nonce[..]);
     let ek = derive_subkey(key, "ctr");
     let mk = derive_subkey(key, "mac");
 
