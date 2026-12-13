@@ -573,10 +573,12 @@ fn cluster_tick_step(db: const kboot_orm::Db&, auto_failover: bool,
     var highest_leader_id: u32 = 0;
     var leader_peer_idx: i64 = -1;
     var leader_alive = false;
+    var peer_alive: bool[8] = [false; 8];
 
     for i in g_srv_ctx.cluster.peer_count {
         var pv: u32 = 0; var pl: u32 = 0;
         if vsr_replicator::probe_peer_status(g_srv_ctx.cluster.peers[i], g_srv_ctx.root_user[..], g_srv_ctx.root_pass[..], pv, pl) {
+            peer_alive[i] = true;
             live_nodes += 1;
             let pid = g_srv_ctx.cluster.peers[i].node_id;
             if pid > 0 && pid < lowest_live_id { lowest_live_id = pid; }
@@ -621,10 +623,17 @@ fn cluster_tick_step(db: const kboot_orm::Db&, auto_failover: bool,
                 if system_service::cmd_vote_view(db, cand_view, local_id, cand_log_len, now_us, self_v) {
                     var votes: u32 = 1;
                     for pi in g_srv_ctx.cluster.peer_count {
+                        if !peer_alive[pi] { continue; }
                         var pv_ret: u32 = 0;
-                        if vsr_replicator::request_view_vote(g_srv_ctx.cluster.peers[pi],
+                        var granted = vsr_replicator::request_view_vote(g_srv_ctx.cluster.peers[pi],
                                 g_srv_ctx.root_user[..], g_srv_ctx.root_pass[..],
-                                cand_view, local_id, cand_log_len, pv_ret) {
+                                cand_view, local_id, cand_log_len, pv_ret);
+                        if !granted {
+                            granted = vsr_replicator::request_view_vote(g_srv_ctx.cluster.peers[pi],
+                                g_srv_ctx.root_user[..], g_srv_ctx.root_pass[..],
+                                cand_view, local_id, cand_log_len, pv_ret);
+                        }
+                        if granted {
                             votes += 1;
                         }
                     }
@@ -646,9 +655,10 @@ fn cluster_tick_step(db: const kboot_orm::Db&, auto_failover: bool,
 
 async fn bg_cluster_task(db: kboot_orm::Db, auto_failover: bool, hb_ms: i64) {
     if g_srv_ctx.cluster.peer_count <= 0 || !auto_failover { return; }
-    let step_ms: i64 = if hb_ms < 50 { 250 } else { hb_ms };
-    // Stagger initial tick by node_id so peers never probe synchronously on the same millisecond
-    let stagger: i64 = (g_srv_ctx.cluster.node_id % 5) * 40;
+    let base_ms: i64 = if hb_ms < 50 { 250 } else { hb_ms };
+    // Coprime per-node heartbeat period prevents synchronous mutual probe lock-step across VMs
+    let step_ms: i64 = base_ms + ((g_srv_ctx.cluster.node_id % 7) as i64) * 37;
+    let stagger: i64 = ((g_srv_ctx.cluster.node_id % 5) as i64) * 53;
     if stagger > 0 { let _ = await delay_ms(stagger); }
     var missed: u32 = 0;
     var needs_catchup = true;

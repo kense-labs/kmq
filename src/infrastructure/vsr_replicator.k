@@ -159,10 +159,10 @@ fn fetch_remote_vsr(peer: const cluster_ctx::ClusterPeerSpec&,
                     status_out: u32&, pay_out: u8[>..]&) -> bool {
     pay_out.clear();
     status_out = identity_ctx::ERR_ERROR;
-    let fd = net::connect_tcp(peer.host[..], peer.tcp_port, 300);
+    let fd = net::connect_tcp(peer.host[..], peer.tcp_port, 200);
     if fd <= 0 { return false; }
     defer net::close(fd);
-    let _ = net::set_timeout(fd, 500, 500);
+    let _ = net::set_timeout(fd, 250, 250);
 
     let clo: u64 = (kboot_ddd::now_ms() as! u64) | 1;
     var lbody: u8[>..] = [];
