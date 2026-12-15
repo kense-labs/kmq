@@ -682,6 +682,7 @@ fn dispatch(ctx: const ServerCtx&, db: const kboot_orm::Db&,
 
     // Fast data-plane path for POST/GET /streams/{s}/topics/{t}/messages (zero 6KB actor copy!)
     if try_dispatch_http_messages_fast(ctx, db, req, resp, now_us, now_sec) {
+        resp.handled = true;
         return;
     }
 
