@@ -100,6 +100,11 @@ fn test_http_router_full_flow() {
     http_router::dispatch(ctx, db, req, resp);
     assert(resp.status == 200 && find(resp.body[..], "\"aGVsbG8=\"") >= 0);
 
+    // A cache hit must also tell KBoot the route produced a response.
+    kboot_http::resp_reset(resp);
+    http_router::dispatch(ctx, db, req, resp);
+    assert(resp.handled && resp.status == 200 && find(resp.body[..], "aGVsbG8=") >= 0);
+
     // 7. Logout revokes JWT -> subsequent request returns 401
     make_http_req("DELETE", "/users/logout", "", jwt[..], "", req);
     http_router::dispatch(ctx, db, req, resp);
