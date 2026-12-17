@@ -10,7 +10,7 @@ IGGY_BENCH="$IGGY_DIR/target/release/iggy-bench"
 
 if [[ ! -x "$KMQ_BIN" || ! -x "$KMQ_BENCH" ]]; then
   echo "Building kmq & kmq-bench..."
-  (cd "$KMQ_DIR" && make lock build && /Volumes/GXF-Q-8T/kense/kcl/build/k build bench_tcp.k -O2 -o build/kmq-bench)
+  (cd "$KMQ_DIR" && make lock build && "${K:-k}" build bench_tcp.k -O2 -o build/kmq-bench)
 fi
 if [[ ! -x "$IGGY_BIN" || ! -x "$IGGY_BENCH" ]]; then
   echo "ERROR: iggy-server / iggy-bench release binaries not found in $IGGY_DIR/target/release" >&2

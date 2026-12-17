@@ -18,3 +18,5 @@ dependencies {
 test {
     directory = "tests"
 }
+
+toolchain { version = ">=0.8.3" }
