@@ -155,7 +155,8 @@ fn send_one_message(c: TcpClient&, sid: const stream_ctx::Identifier&,
     var ml = message_ctx::MessageList { .. };
     message_ctx::msg_list_push(ml, 0, (kboot_ddd::now_ms() as! u64) * 1000, (kboot_ddd::now_ms() as! u64) * 1000, 0, 0, 0, payload, "");
     var batch: u8[>..] = [];
-    let _ = message_ctx::build_canonical_batch(0, 0, (kboot_ddd::now_ms() as! u64) * 1000, 0, 0, 0, 0, ml, batch);
+    let build_err = message_ctx::build_canonical_batch(0, 0, (kboot_ddd::now_ms() as! u64) * 1000, 0, 0, 0, 0, ml, batch);
+    if kboot_ddd::is_err(build_err) { return identity_ctx::domain_err_code(build_err); }
 
     var body: u8[>..] = [];
     binary::write_u32le(body, meta.len as! u32);
@@ -163,8 +164,17 @@ fn send_one_message(c: TcpClient&, sid: const stream_ctx::Identifier&,
     body.append(batch[..]);
     var st: u32 = 0; var pay: u8[>..] = [];
     if !call_vsr(c, wire_ctx::CMD_SEND_MESSAGES, body[..], st, pay) { return identity_ctx::ERR_ERROR; }
-    if st == 0 && pay.len >= 12 { base_off_out = binary::u64le(pay[..], 4); }
-    return st;
+    if st != 0 { return st; }
+    return decode_send_ack(pay[..],part,base_off_out);
+}
+
+fn decode_send_ack(pay: const u8[:], part: const stream_ctx::Partitioning&, base_off_out: u64&) -> u32 {
+    if pay.len != 24 || binary::u32le(pay,20) != 1 ||
+       (part.kind == stream_ctx::PART_KIND_PARTITION_ID && binary::u32le(pay,0) != part.partition_id) {
+        return identity_ctx::ERR_INVALID_FORMAT;
+    }
+    base_off_out = binary::u64le(pay,4);
+    return 0;
 }
 
 fn poll_messages(c: TcpClient&, sid: const stream_ctx::Identifier&,
@@ -183,9 +193,27 @@ fn poll_messages(c: TcpClient&, sid: const stream_ctx::Identifier&,
     body.push(0);
     var st: u32 = 0; var pay: u8[>..] = [];
     if !call_vsr(c, wire_ctx::CMD_POLL_MESSAGES, body[..], st, pay) { return identity_ctx::ERR_ERROR; }
-    if st == 0 && pay.len > 40 {
-        var hdr = message_ctx::BatchHeader { .. };
-        let _ = message_ctx::verify_and_decode_batch(pay[40..], hdr, out);
+    if st != 0 { return st; }
+    return decode_poll_reply(pay[..],pid,out);
+}
+
+fn decode_poll_reply(pay: const u8[:], pid: u32, out: message_ctx::MessageList&) -> u32 {
+    message_ctx::msg_list_clear(out);
+    if pay.len < 40 || (pid != 0xFFFFFFFF && binary::u32le(pay[..],24) != pid) {
+        return identity_ctx::ERR_INVALID_FORMAT;
     }
-    return st;
+    let expected = binary::u32le(pay[..],36);
+    if pay.len > 40 {
+        var hdr = message_ctx::BatchHeader { .. };
+        let err = message_ctx::verify_and_decode_batch(pay[40..], hdr, out);
+        if kboot_ddd::is_err(err) {
+            message_ctx::msg_list_clear(out);
+            return identity_ctx::ERR_INVALID_FORMAT;
+        }
+    }
+    if out.metas.len != expected {
+        message_ctx::msg_list_clear(out);
+        return identity_ctx::ERR_INVALID_FORMAT;
+    }
+    return 0;
 }
