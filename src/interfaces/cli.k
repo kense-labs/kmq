@@ -10,6 +10,7 @@ import os;
 import net;
 import channel;
 import binary;
+import kboot;
 import kboot_ddd;
 import kboot_http;
 import kboot_orm;
@@ -527,25 +528,29 @@ async fn ws_vsr_worker(ch: channel::Channel<i64>) {
     }
 }
 
+fn cleaner_step(tick: i64&) {
+    let _ = hot_engine::flush_log_buf();
+    tick += 1;
+    if tick % 20 == 0 {
+        try_hot_reload_tls_pki();
+    }
+    if tick % 40 == 0 {
+        hot_engine::flush_all(g_srv_db);
+    }
+    if tick >= 100 {
+        tick = 0;
+        let now_us: u64 = (kboot_ddd::now_ms() as! u64) * 1000;
+        let _ = identity_service::cmd_sweep_expired_pats(g_srv_db, now_us);
+        let _ = topology_service::cmd_sweep_retention(g_srv_db, g_srv_ctx.data_dir[..], now_us);
+    }
+}
+
 async fn bg_cleaner_task() {
     var tick: i64 = 0;
     while !is_cancelled() {
         let _ = await delay_ms(50);
         if is_cancelled() { break; }
-        let _ = hot_engine::flush_log_buf();
-        tick += 1;
-        if tick % 20 == 0 {
-            try_hot_reload_tls_pki();
-        }
-        if tick % 40 == 0 {
-            hot_engine::flush_all(g_srv_db);
-        }
-        if tick >= 100 {
-            tick = 0;
-            let now_us: u64 = (kboot_ddd::now_ms() as! u64) * 1000;
-            let _ = identity_service::cmd_sweep_expired_pats(g_srv_db, now_us);
-            let _ = topology_service::cmd_sweep_retention(g_srv_db, g_srv_ctx.data_dir[..], now_us);
-        }
+        cleaner_step(tick);
     }
     hot_engine::flush_all(g_srv_db);
 }
@@ -848,8 +853,17 @@ fn cmd_server(app: cordis_cli::App&, inv: cordis_cli::Invocation&) -> i64 {
         g_tls_cert_mtime = stat_mtime(str(tls_dir[..], "/server.crt")[..], false);
     }
 
+    var reactor: u8[>..] = [];
+    let _ = env("KMQ_REACTOR",reactor);
+    let use_kboot = reactor[..] == "kboot";
+    if reactor.len > 0 && (!use_kboot || http_port <= 0 || https_port != 0 ||
+        tcp_port != 0 || ws_port != 0 || cluster_cfg.peer_count != 0 || cluster_cfg.quorum != 1 ||
+        init_role != cluster_ctx::NODE_ROLE_LEADER) {
+        write_stderr("KMQ_REACTOR=kboot requires single-node HTTP with TCP and WS ports set to 0\n");
+        return 1;
+    }
     var http_fd: i64 = 0;
-    if http_port > 0 {
+    if http_port > 0 && !use_kboot {
         http_fd = net::listen_tcp(host, http_port);
         if http_fd <= 0 { write_stderr(str("fatal: failed binding HTTP port ", http_port, "\n")); return 1; }
     }
@@ -891,6 +905,17 @@ fn cmd_server(app: cordis_cli::App&, inv: cordis_cli::Invocation&) -> i64 {
         max_batch_bytes: if max_batch_i > 0 { max_batch_i as! u64 } else { 0 },
     };
 
+    if use_kboot {
+        var settings = kboot::configure("KMQ",VERSION);
+        settings.host = kboot_ddd::clip(host,63);
+        settings.port = http_port;
+        var ticks: i64 = 0;
+        defer hot_engine::flush_all(g_srv_db);
+        return kboot::serve_forever(settings,50) { tick, req, resp, now =>
+            if tick { cleaner_step(ticks); }
+            else { http_router::dispatch(g_srv_ctx,g_srv_db,req,resp); }
+        };
+    }
     write_stderr(str("kmq server (", VERSION, ") ready: node=", cluster_cfg.node_id,
         " role=", if init_role == cluster_ctx::NODE_ROLE_LEADER { "leader" } else { "follower" },
         " peers=", cluster_cfg.peer_count, " quorum=", cluster_cfg.quorum,
