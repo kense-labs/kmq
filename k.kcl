@@ -11,8 +11,8 @@ dependencies {
     kboot_auth = { path = "../kboot/packages/kboot-auth" }
     kboot_http = { path = "../kboot/packages/kboot-http" }
     kboot_orm = { path = "../kboot/packages/kboot-orm" }
-    cordis_cli = { path = "vendor/cordis" }
-    crypto_tls = { path = "vendor/k-crypto-tls" }
+    kcli = { git = "kense-labs/kcli" ref = "main" }
+    crypto_tls = { git = "kense-labs/k-crypto-tls" ref = "main" }
 }
 
 test {

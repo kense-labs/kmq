@@ -14,7 +14,21 @@ import kboot;
 import kboot_ddd;
 import kboot_http;
 import kboot_orm;
-import cordis_cli;
+import kcli;
+
+fn cli_get(inv: const kcli::Invocation&, flag_idx: i64) -> const u8[:] {
+    return kcli::resolved_text(inv, flag_idx);
+}
+
+fn cli_bool(inv: const kcli::Invocation&, flag_idx: i64) -> bool {
+    return kcli::resolved_active(inv, flag_idx);
+}
+
+fn cli_int(inv: const kcli::Invocation&, flag_idx: i64) -> i64, bool {
+    var v: i64 = 0;
+    let ok = kcli::strict_parse_i64(kcli::resolved_text(inv, flag_idx), v);
+    return v, ok;
+}
 import crypto_tls;
 import src.domain.identity_ctx;
 import src.domain.stream_ctx;
@@ -99,37 +113,37 @@ let F_FSYNC_MODE: i64     = 27;
 let F_RATE_LIMIT_RPS: i64 = 28;
 let F_MAX_BATCH_BYTES: i64 = 29;
 
-let CLI_FLAGS: const cordis_cli::Flag[30] = [
-    cordis_cli::Flag { name: "data-dir", short: 'd', kind: cordis_cli::TEXT, value_name: "DIR", default_value: "./local_data", has_default: true, inherit: true, summary: "Data root directory (streams/, meta.db, tls/)" },
-    cordis_cli::Flag { name: "host", kind: cordis_cli::TEXT, value_name: "ADDR", default_value: "127.0.0.1", has_default: true, inherit: true, summary: "Bind or target host address" },
-    cordis_cli::Flag { command: CMD_SERVER, name: "http-port", kind: cordis_cli::INTEGER, value_name: "PORT", default_value: "3000", has_default: true, summary: "HTTP REST API listen port (0 to disable)" },
-    cordis_cli::Flag { command: CMD_SERVER, name: "https-port", kind: cordis_cli::INTEGER, value_name: "PORT", default_value: "0", has_default: true, summary: "Pure-K TLS 1.3 HTTPS listen port (0 = disabled)" },
-    cordis_cli::Flag { name: "tcp-port", kind: cordis_cli::INTEGER, value_name: "PORT", default_value: "8090", has_default: true, inherit: true, summary: "TCP 256B VSR binary protocol port" },
-    cordis_cli::Flag { command: CMD_SERVER, name: "ws-port", kind: cordis_cli::INTEGER, value_name: "PORT", default_value: "8092", has_default: true, summary: "WebSocket 256B VSR binary protocol port (0 to disable)" },
-    cordis_cli::Flag { command: CMD_SERVER, name: "enable-tls", summary: "Enable Pure-K ECDSA P-256 TLS 1.3 HTTPS listener" },
-    cordis_cli::Flag { command: CMD_SERVER, name: "with-default-root-credentials", summary: "Create default root user (iggy/iggy) on first boot" },
-    cordis_cli::Flag { command: CMD_SERVER, name: "jwt-secret", kind: cordis_cli::TEXT, value_name: "SECRET", default_value: "kmq-default-hs256-jwt-secret-key!", has_default: true, summary: "HS256 JWT signing secret" },
-    cordis_cli::Flag { command: CMD_SERVER, name: "encryption-key", kind: cordis_cli::TEXT, value_name: "KEY", default_value: "", has_default: true, summary: "Optional encryption-at-rest master key (>= 16 bytes)" },
-    cordis_cli::Flag { name: "username", short: 'u', kind: cordis_cli::TEXT, value_name: "USER", default_value: "iggy", has_default: true, inherit: true, summary: "CLI login username" },
-    cordis_cli::Flag { name: "password", short: 'p', kind: cordis_cli::TEXT, value_name: "PASS", default_value: "iggy", has_default: true, inherit: true, summary: "CLI login password" },
-    cordis_cli::Flag { name: "name", kind: cordis_cli::TEXT, value_name: "NAME", inherit: true, summary: "Resource name (stream, topic, user, or cg)" },
-    cordis_cli::Flag { name: "stream", short: 's', kind: cordis_cli::TEXT, value_name: "ID", inherit: true, summary: "Stream numeric ID or name" },
-    cordis_cli::Flag { name: "topic", short: 't', kind: cordis_cli::TEXT, value_name: "ID", inherit: true, summary: "Topic numeric ID or name" },
-    cordis_cli::Flag { command: CMD_TOPIC_CREATE, name: "partitions", kind: cordis_cli::INTEGER, value_name: "N", default_value: "1", has_default: true, summary: "Initial partitions count" },
-    cordis_cli::Flag { name: "partition-id", kind: cordis_cli::INTEGER, value_name: "PID", default_value: "0", has_default: true, inherit: true, summary: "Target partition ID" },
-    cordis_cli::Flag { command: CMD_MESSAGE_SEND, name: "payload", kind: cordis_cli::TEXT, value_name: "DATA", summary: "Message payload text" },
-    cordis_cli::Flag { command: CMD_MESSAGE_POLL, name: "offset", kind: cordis_cli::INTEGER, value_name: "OFF", default_value: "0", has_default: true, summary: "Start offset for polling" },
-    cordis_cli::Flag { command: CMD_MESSAGE_POLL, name: "count", kind: cordis_cli::INTEGER, value_name: "N", default_value: "10", has_default: true, summary: "Max messages to poll" },
-    cordis_cli::Flag { command: CMD_SERVER, name: "node-id", kind: cordis_cli::INTEGER, value_name: "ID", default_value: "1", has_default: true, summary: "Cluster node ID (default: 1)" },
-    cordis_cli::Flag { command: CMD_SERVER, name: "role", kind: cordis_cli::TEXT, value_name: "ROLE", default_value: "leader", has_default: true, summary: "Initial cluster role: leader or follower" },
-    cordis_cli::Flag { command: CMD_SERVER, name: "peers", kind: cordis_cli::TEXT, value_name: "LIST", default_value: "", has_default: true, summary: "Peer TCP endpoints: id=host:port,..." },
-    cordis_cli::Flag { command: CMD_SERVER, name: "quorum", kind: cordis_cli::INTEGER, value_name: "N", default_value: "1", has_default: true, summary: "Required write quorum including primary" },
-    cordis_cli::Flag { command: CMD_USER_CREATE, name: "new-password", kind: cordis_cli::TEXT, value_name: "PASS", default_value: "secret123", has_default: true, summary: "Password for newly created user" },
-    cordis_cli::Flag { command: CMD_SERVER, name: "auto-failover", summary: "Enable automatic quorum-voted VSR failover & returning-node catch-up" },
-    cordis_cli::Flag { command: CMD_SERVER, name: "heartbeat-ms", kind: cordis_cli::INTEGER, value_name: "MS", default_value: "250", has_default: true, summary: "Cluster heartbeat & catch-up interval in milliseconds" },
-    cordis_cli::Flag { command: CMD_SERVER, name: "fsync-mode", kind: cordis_cli::TEXT, value_name: "MODE", default_value: "os", has_default: true, summary: "Durability fsync mode: os (default), interval, or always" },
-    cordis_cli::Flag { command: CMD_SERVER, name: "rate-limit-rps", kind: cordis_cli::INTEGER, value_name: "RPS", default_value: "0", has_default: true, summary: "Optional server-wide request rate limit per second (0 = unlimited)" },
-    cordis_cli::Flag { command: CMD_SERVER, name: "max-batch-bytes", kind: cordis_cli::INTEGER, value_name: "BYTES", default_value: "0", has_default: true, summary: "Optional max produce batch payload bytes (0 = default 64 MiB)" },
+let CLI_FLAGS: const kcli::FlagSpec[30] = [
+    kcli::FlagSpec { name: "data-dir", short: 'd', kind: kcli::KIND_TEXT, value_name: "DIR", default_value: "./local_data", has_default: true, inherit: true, summary: "Data root directory (streams/, meta.db, tls/)", .. },
+    kcli::FlagSpec { name: "host", kind: kcli::KIND_TEXT, value_name: "ADDR", default_value: "127.0.0.1", has_default: true, inherit: true, summary: "Bind or target host address", .. },
+    kcli::FlagSpec { command: CMD_SERVER, name: "http-port", kind: kcli::KIND_INTEGER, value_name: "PORT", default_value: "3000", has_default: true, summary: "HTTP REST API listen port (0 to disable)", .. },
+    kcli::FlagSpec { command: CMD_SERVER, name: "https-port", kind: kcli::KIND_INTEGER, value_name: "PORT", default_value: "0", has_default: true, summary: "Pure-K TLS 1.3 HTTPS listen port (0 = disabled)", .. },
+    kcli::FlagSpec { name: "tcp-port", kind: kcli::KIND_INTEGER, value_name: "PORT", default_value: "8090", has_default: true, inherit: true, summary: "TCP 256B VSR binary protocol port", .. },
+    kcli::FlagSpec { command: CMD_SERVER, name: "ws-port", kind: kcli::KIND_INTEGER, value_name: "PORT", default_value: "8092", has_default: true, summary: "WebSocket 256B VSR binary protocol port (0 to disable)", .. },
+    kcli::FlagSpec { command: CMD_SERVER, name: "enable-tls", summary: "Enable Pure-K ECDSA P-256 TLS 1.3 HTTPS listener", .. },
+    kcli::FlagSpec { command: CMD_SERVER, name: "with-default-root-credentials", summary: "Create default root user (iggy/iggy) on first boot", .. },
+    kcli::FlagSpec { command: CMD_SERVER, name: "jwt-secret", kind: kcli::KIND_TEXT, value_name: "SECRET", default_value: "kmq-default-hs256-jwt-secret-key!", has_default: true, summary: "HS256 JWT signing secret", .. },
+    kcli::FlagSpec { command: CMD_SERVER, name: "encryption-key", kind: kcli::KIND_TEXT, value_name: "KEY", default_value: "", has_default: true, summary: "Optional encryption-at-rest master key (>= 16 bytes)", .. },
+    kcli::FlagSpec { name: "username", short: 'u', kind: kcli::KIND_TEXT, value_name: "USER", default_value: "iggy", has_default: true, inherit: true, summary: "CLI login username", .. },
+    kcli::FlagSpec { name: "password", short: 'p', kind: kcli::KIND_TEXT, value_name: "PASS", default_value: "iggy", has_default: true, inherit: true, summary: "CLI login password", .. },
+    kcli::FlagSpec { name: "name", kind: kcli::KIND_TEXT, value_name: "NAME", inherit: true, summary: "Resource name (stream, topic, user, or cg)", .. },
+    kcli::FlagSpec { name: "stream", short: 's', kind: kcli::KIND_TEXT, value_name: "ID", inherit: true, summary: "Stream numeric ID or name", .. },
+    kcli::FlagSpec { name: "topic", short: 't', kind: kcli::KIND_TEXT, value_name: "ID", inherit: true, summary: "Topic numeric ID or name", .. },
+    kcli::FlagSpec { command: CMD_TOPIC_CREATE, name: "partitions", kind: kcli::KIND_INTEGER, value_name: "N", default_value: "1", has_default: true, summary: "Initial partitions count", .. },
+    kcli::FlagSpec { name: "partition-id", kind: kcli::KIND_INTEGER, value_name: "PID", default_value: "0", has_default: true, inherit: true, summary: "Target partition ID", .. },
+    kcli::FlagSpec { command: CMD_MESSAGE_SEND, name: "payload", kind: kcli::KIND_TEXT, value_name: "DATA", summary: "Message payload text", .. },
+    kcli::FlagSpec { command: CMD_MESSAGE_POLL, name: "offset", kind: kcli::KIND_INTEGER, value_name: "OFF", default_value: "0", has_default: true, summary: "Start offset for polling", .. },
+    kcli::FlagSpec { command: CMD_MESSAGE_POLL, name: "count", kind: kcli::KIND_INTEGER, value_name: "N", default_value: "10", has_default: true, summary: "Max messages to poll", .. },
+    kcli::FlagSpec { command: CMD_SERVER, name: "node-id", kind: kcli::KIND_INTEGER, value_name: "ID", default_value: "1", has_default: true, summary: "Cluster node ID (default: 1)", .. },
+    kcli::FlagSpec { command: CMD_SERVER, name: "role", kind: kcli::KIND_TEXT, value_name: "ROLE", default_value: "leader", has_default: true, summary: "Initial cluster role: leader or follower", .. },
+    kcli::FlagSpec { command: CMD_SERVER, name: "peers", kind: kcli::KIND_TEXT, value_name: "LIST", default_value: "", has_default: true, summary: "Peer TCP endpoints: id=host:port,...", .. },
+    kcli::FlagSpec { command: CMD_SERVER, name: "quorum", kind: kcli::KIND_INTEGER, value_name: "N", default_value: "1", has_default: true, summary: "Required write quorum including primary", .. },
+    kcli::FlagSpec { command: CMD_USER_CREATE, name: "new-password", kind: kcli::KIND_TEXT, value_name: "PASS", default_value: "secret123", has_default: true, summary: "Password for newly created user", .. },
+    kcli::FlagSpec { command: CMD_SERVER, name: "auto-failover", summary: "Enable automatic quorum-voted VSR failover & returning-node catch-up", .. },
+    kcli::FlagSpec { command: CMD_SERVER, name: "heartbeat-ms", kind: kcli::KIND_INTEGER, value_name: "MS", default_value: "250", has_default: true, summary: "Cluster heartbeat & catch-up interval in milliseconds", .. },
+    kcli::FlagSpec { command: CMD_SERVER, name: "fsync-mode", kind: kcli::KIND_TEXT, value_name: "MODE", default_value: "os", has_default: true, summary: "Durability fsync mode: os (default), interval, or always", .. },
+    kcli::FlagSpec { command: CMD_SERVER, name: "rate-limit-rps", kind: kcli::KIND_INTEGER, value_name: "RPS", default_value: "0", has_default: true, summary: "Optional server-wide request rate limit per second (0 = unlimited)", .. },
+    kcli::FlagSpec { command: CMD_SERVER, name: "max-batch-bytes", kind: kcli::KIND_INTEGER, value_name: "BYTES", default_value: "0", has_default: true, summary: "Optional max produce batch payload bytes (0 = default 64 MiB)", .. },
 ];
 
 // Global immutable server context, DB handle, deferred poll slot state, and hot-reloadable TLS PKI buffers
@@ -729,27 +743,27 @@ fn cmd_doctor() -> i64 {
     return 0;
 }
 
-fn cmd_server(app: cordis_cli::App&, inv: cordis_cli::Invocation&) -> i64 {
+fn cmd_server(app: const kcli::AppSpec&, inv: const kcli::Invocation&) -> i64 {
     net_transport::install_signals();
-    let data_dir = cordis_cli::get(app, inv, F_DATA_DIR);
-    let host = cordis_cli::get(app, inv, F_HOST);
-    let http_i, _ = cordis_cli::get_int(app, inv, F_HTTP_PORT);
-    let https_i, _ = cordis_cli::get_int(app, inv, F_HTTPS_PORT);
-    let tcp_i, _ = cordis_cli::get_int(app, inv, F_TCP_PORT);
-    let ws_i, _ = cordis_cli::get_int(app, inv, F_WS_PORT);
-    let enable_tls = cordis_cli::get_bool(app, inv, F_ENABLE_TLS) || https_i > 0;
-    let allow_default_root = cordis_cli::get_bool(app, inv, F_DEFAULT_ROOT);
-    let jwt_secret = cordis_cli::get(app, inv, F_JWT_SECRET);
-    let enc_key = cordis_cli::get(app, inv, F_ENC_KEY);
-    let node_id_i, _ = cordis_cli::get_int(app, inv, F_NODE_ID);
-    let role_s = cordis_cli::get(app, inv, F_ROLE);
-    let peers_s = cordis_cli::get(app, inv, F_PEERS);
-    let quorum_i, _ = cordis_cli::get_int(app, inv, F_QUORUM);
-    let auto_failover = cordis_cli::get_bool(app, inv, F_AUTO_FAILOVER);
-    let hb_ms_i, _ = cordis_cli::get_int(app, inv, F_HEARTBEAT_MS);
-    let fsync_s = cordis_cli::get(app, inv, F_FSYNC_MODE);
-    let rl_rps_i, _ = cordis_cli::get_int(app, inv, F_RATE_LIMIT_RPS);
-    let max_batch_i, _ = cordis_cli::get_int(app, inv, F_MAX_BATCH_BYTES);
+    let data_dir = cli_get(inv, F_DATA_DIR);
+    let host = cli_get(inv, F_HOST);
+    let http_i, _ = cli_int(inv, F_HTTP_PORT);
+    let https_i, _ = cli_int(inv, F_HTTPS_PORT);
+    let tcp_i, _ = cli_int(inv, F_TCP_PORT);
+    let ws_i, _ = cli_int(inv, F_WS_PORT);
+    let enable_tls = cli_bool(inv, F_ENABLE_TLS) || https_i > 0;
+    let allow_default_root = cli_bool(inv, F_DEFAULT_ROOT);
+    let jwt_secret = cli_get(inv, F_JWT_SECRET);
+    let enc_key = cli_get(inv, F_ENC_KEY);
+    let node_id_i, _ = cli_int(inv, F_NODE_ID);
+    let role_s = cli_get(inv, F_ROLE);
+    let peers_s = cli_get(inv, F_PEERS);
+    let quorum_i, _ = cli_int(inv, F_QUORUM);
+    let auto_failover = cli_bool(inv, F_AUTO_FAILOVER);
+    let hb_ms_i, _ = cli_int(inv, F_HEARTBEAT_MS);
+    let fsync_s = cli_get(inv, F_FSYNC_MODE);
+    let rl_rps_i, _ = cli_int(inv, F_RATE_LIMIT_RPS);
+    let max_batch_i, _ = cli_int(inv, F_MAX_BATCH_BYTES);
 
     let fsync_mode = stream_ctx::parse_fsync_mode(fsync_s);
     hot_engine::set_fsync_mode(fsync_mode);
@@ -955,11 +969,11 @@ fn cmd_server(app: cordis_cli::App&, inv: cordis_cli::Invocation&) -> i64 {
     return 0;
 }
 
-fn cmd_client_sub(app: cordis_cli::App&, inv: cordis_cli::Invocation&) -> i64 {
-    let host = cordis_cli::get(app, inv, F_HOST);
-    let tcp_i, _ = cordis_cli::get_int(app, inv, F_TCP_PORT);
-    let uname = cordis_cli::get(app, inv, F_USERNAME);
-    let pw = cordis_cli::get(app, inv, F_PASSWORD);
+fn cmd_client_sub(app: const kcli::AppSpec&, inv: const kcli::Invocation&) -> i64 {
+    let host = cli_get(inv, F_HOST);
+    let tcp_i, _ = cli_int(inv, F_TCP_PORT);
+    let uname = cli_get(inv, F_USERNAME);
+    let pw = cli_get(inv, F_PASSWORD);
 
     var c = client_sdk::TcpClient { .. };
     if !client_sdk::connect(host, tcp_i as! i32, c) {
@@ -991,7 +1005,7 @@ fn cmd_client_sub(app: cordis_cli::App&, inv: cordis_cli::Invocation&) -> i64 {
         return 0;
     }
     if inv.command == CMD_STREAM_CREATE {
-        let nm = cordis_cli::get(app, inv, F_NAME);
+        let nm = cli_get(inv, F_NAME);
         var sid: u32 = 0;
         let st = client_sdk::create_stream(c, nm, sid);
         if st != 0 { write_stderr(str("error: create stream failed code=", st, "\n")); return 1; }
@@ -1008,7 +1022,7 @@ fn cmd_client_sub(app: cordis_cli::App&, inv: cordis_cli::Invocation&) -> i64 {
         return 0;
     }
     if inv.command == CMD_STREAM_DELETE {
-        let s_arg = cordis_cli::get(app, inv, F_STREAM);
+        let s_arg = cli_get(inv, F_STREAM);
         let sid = stream_ctx::id_from_str(s_arg);
         var body: u8[>..] = [];
         wire_ctx::write_wire_identifier(body, sid);
@@ -1020,9 +1034,9 @@ fn cmd_client_sub(app: cordis_cli::App&, inv: cordis_cli::Invocation&) -> i64 {
         return 0;
     }
     if inv.command == CMD_TOPIC_CREATE {
-        let s_arg = cordis_cli::get(app, inv, F_STREAM);
-        let nm = cordis_cli::get(app, inv, F_NAME);
-        let pcnt, _ = cordis_cli::get_int(app, inv, F_PARTITIONS);
+        let s_arg = cli_get(inv, F_STREAM);
+        let nm = cli_get(inv, F_NAME);
+        let pcnt, _ = cli_int(inv, F_PARTITIONS);
         let sid = stream_ctx::id_from_str(s_arg);
         var tid: u32 = 0;
         let st = client_sdk::create_topic(c, sid, nm, pcnt as! u32, tid);
@@ -1031,7 +1045,7 @@ fn cmd_client_sub(app: cordis_cli::App&, inv: cordis_cli::Invocation&) -> i64 {
         return 0;
     }
     if inv.command == CMD_TOPIC_LIST {
-        let s_arg = cordis_cli::get(app, inv, F_STREAM);
+        let s_arg = cli_get(inv, F_STREAM);
         let sid = stream_ctx::id_from_str(s_arg);
         var body: u8[>..] = [];
         wire_ctx::write_wire_identifier(body, sid);
@@ -1043,10 +1057,10 @@ fn cmd_client_sub(app: cordis_cli::App&, inv: cordis_cli::Invocation&) -> i64 {
         return 0;
     }
     if inv.command == CMD_MESSAGE_SEND {
-        let s_arg = cordis_cli::get(app, inv, F_STREAM);
-        let t_arg = cordis_cli::get(app, inv, F_TOPIC);
-        let pid_i, _ = cordis_cli::get_int(app, inv, F_PARTITION_ID);
-        let pl = cordis_cli::get(app, inv, F_PAYLOAD);
+        let s_arg = cli_get(inv, F_STREAM);
+        let t_arg = cli_get(inv, F_TOPIC);
+        let pid_i, _ = cli_int(inv, F_PARTITION_ID);
+        let pl = cli_get(inv, F_PAYLOAD);
         let sid = stream_ctx::id_from_str(s_arg);
         let tid = stream_ctx::id_from_str(t_arg);
         let part = stream_ctx::Partitioning { kind: stream_ctx::PART_KIND_PARTITION_ID, partition_id: pid_i as! u32, .. };
@@ -1057,11 +1071,11 @@ fn cmd_client_sub(app: cordis_cli::App&, inv: cordis_cli::Invocation&) -> i64 {
         return 0;
     }
     if inv.command == CMD_MESSAGE_POLL {
-        let s_arg = cordis_cli::get(app, inv, F_STREAM);
-        let t_arg = cordis_cli::get(app, inv, F_TOPIC);
-        let pid_i, _ = cordis_cli::get_int(app, inv, F_PARTITION_ID);
-        let off_i, _ = cordis_cli::get_int(app, inv, F_OFFSET);
-        let cnt_i, _ = cordis_cli::get_int(app, inv, F_COUNT);
+        let s_arg = cli_get(inv, F_STREAM);
+        let t_arg = cli_get(inv, F_TOPIC);
+        let pid_i, _ = cli_int(inv, F_PARTITION_ID);
+        let off_i, _ = cli_int(inv, F_OFFSET);
+        let cnt_i, _ = cli_int(inv, F_COUNT);
         let sid = stream_ctx::id_from_str(s_arg);
         let tid = stream_ctx::id_from_str(t_arg);
         var out = message_ctx::MessageList { .. };
@@ -1081,8 +1095,8 @@ fn cmd_client_sub(app: cordis_cli::App&, inv: cordis_cli::Invocation&) -> i64 {
         return 0;
     }
     if inv.command == CMD_USER_CREATE {
-        let nm = cordis_cli::get(app, inv, F_NAME);
-        let npw = cordis_cli::get(app, inv, F_NEW_PASSWORD);
+        let nm = cli_get(inv, F_NAME);
+        let npw = cli_get(inv, F_NEW_PASSWORD);
         var body: u8[>..] = [];
         wire_ctx::write_wire_name(body, nm);
         wire_ctx::write_wire_name(body, npw);
@@ -1096,7 +1110,7 @@ fn cmd_client_sub(app: cordis_cli::App&, inv: cordis_cli::Invocation&) -> i64 {
         return 0;
     }
     if inv.command == CMD_USER_DELETE {
-        let nm = cordis_cli::get(app, inv, F_NAME);
+        let nm = cli_get(inv, F_NAME);
         let uid = stream_ctx::id_from_str(nm);
         var body: u8[>..] = [];
         wire_ctx::write_wire_identifier(body, uid);
@@ -1108,8 +1122,8 @@ fn cmd_client_sub(app: cordis_cli::App&, inv: cordis_cli::Invocation&) -> i64 {
         return 0;
     }
     if inv.command == CMD_CG_LIST {
-        let sid = stream_ctx::id_from_str(cordis_cli::get(app, inv, F_STREAM));
-        let tid = stream_ctx::id_from_str(cordis_cli::get(app, inv, F_TOPIC));
+        let sid = stream_ctx::id_from_str(cli_get(inv, F_STREAM));
+        let tid = stream_ctx::id_from_str(cli_get(inv, F_TOPIC));
         var body: u8[>..] = [];
         wire_ctx::write_wire_identifier(body, sid);
         wire_ctx::write_wire_identifier(body, tid);
@@ -1121,9 +1135,9 @@ fn cmd_client_sub(app: cordis_cli::App&, inv: cordis_cli::Invocation&) -> i64 {
         return 0;
     }
     if inv.command == CMD_CG_CREATE {
-        let sid = stream_ctx::id_from_str(cordis_cli::get(app, inv, F_STREAM));
-        let tid = stream_ctx::id_from_str(cordis_cli::get(app, inv, F_TOPIC));
-        let nm = cordis_cli::get(app, inv, F_NAME);
+        let sid = stream_ctx::id_from_str(cli_get(inv, F_STREAM));
+        let tid = stream_ctx::id_from_str(cli_get(inv, F_TOPIC));
+        let nm = cli_get(inv, F_NAME);
         var body: u8[>..] = [];
         wire_ctx::write_wire_identifier(body, sid);
         wire_ctx::write_wire_identifier(body, tid);
@@ -1136,9 +1150,9 @@ fn cmd_client_sub(app: cordis_cli::App&, inv: cordis_cli::Invocation&) -> i64 {
         return 0;
     }
     if inv.command == CMD_CG_DELETE {
-        let sid = stream_ctx::id_from_str(cordis_cli::get(app, inv, F_STREAM));
-        let tid = stream_ctx::id_from_str(cordis_cli::get(app, inv, F_TOPIC));
-        let gid = stream_ctx::id_from_str(cordis_cli::get(app, inv, F_NAME));
+        let sid = stream_ctx::id_from_str(cli_get(inv, F_STREAM));
+        let tid = stream_ctx::id_from_str(cli_get(inv, F_TOPIC));
+        let gid = stream_ctx::id_from_str(cli_get(inv, F_NAME));
         var body: u8[>..] = [];
         wire_ctx::write_wire_identifier(body, sid);
         wire_ctx::write_wire_identifier(body, tid);
@@ -1147,7 +1161,7 @@ fn cmd_client_sub(app: cordis_cli::App&, inv: cordis_cli::Invocation&) -> i64 {
         if !client_sdk::call_vsr(c, wire_ctx::CMD_DELETE_CONSUMER_GROUP, body[..], st, pay) || st != 0 {
             write_stderr(str("error: delete consumer group failed code=", st, "\n")); return 1;
         }
-        print("deleted consumer_group ", cordis_cli::get(app, inv, F_NAME));
+        print("deleted consumer_group ", cli_get(inv, F_NAME));
         return 0;
     }
     if inv.command == CMD_CLUSTER_IDENTITY {
@@ -1178,44 +1192,53 @@ fn cmd_client_sub(app: cordis_cli::App&, inv: cordis_cli::Invocation&) -> i64 {
         print("promoted node_id=", binary::u32le(pay[..], 0), " view=", binary::u32le(pay[..], 4));
         return 0;
     }
-    return cordis_cli::USAGE_ERROR;
+    return kcli::EXIT_USAGE;
 }
 
 fn main_cli(argv: const u8[:][:]) -> i64 {
     let commands = [
-        cordis_cli::Command { name: "kmq", summary: "100% Pure-K Equivalent of Apache Iggy (Multi-Node VSR + TCP/WS + HTTP REST + TLS 1.3 + TLA+ Verified).", require_subcommand: true },
-        cordis_cli::Command { name: "server", summary: "Run the KMQ multi-protocol streaming server (HTTP, TLS 1.3, TCP VSR, WebSocket VSR, Cluster VSR)." },
-        cordis_cli::Command { name: "doctor", summary: "Run XxHash, Batch Checksum, Crypto, and SQLite WAL self-diagnostics." },
-        cordis_cli::Command { name: "version", summary: "Print KMQ version and architecture info." },
-        cordis_cli::Command { name: "ping", summary: "Ping a running KMQ server over TCP VSR binary protocol." },
-        cordis_cli::Command { name: "stats", summary: "Fetch live server stats over TCP VSR binary protocol." },
-        cordis_cli::Command { name: "stream", summary: "Manage streams.", require_subcommand: true },
-        cordis_cli::Command { name: "create", parent: CMD_STREAM, summary: "Create a stream." },
-        cordis_cli::Command { name: "list", parent: CMD_STREAM, summary: "List streams." },
-        cordis_cli::Command { name: "delete", parent: CMD_STREAM, summary: "Delete a stream." },
-        cordis_cli::Command { name: "topic", summary: "Manage topics.", require_subcommand: true },
-        cordis_cli::Command { name: "create", parent: CMD_TOPIC, summary: "Create a topic." },
-        cordis_cli::Command { name: "list", parent: CMD_TOPIC, summary: "List topics." },
-        cordis_cli::Command { name: "message", summary: "Send and poll messages.", require_subcommand: true },
-        cordis_cli::Command { name: "send", parent: CMD_MESSAGE, summary: "Send a message to a topic." },
-        cordis_cli::Command { name: "poll", parent: CMD_MESSAGE, summary: "Poll messages from a topic." },
-        cordis_cli::Command { name: "user", summary: "Manage users.", require_subcommand: true },
-        cordis_cli::Command { name: "list", parent: CMD_USER, summary: "List users." },
-        cordis_cli::Command { name: "create", parent: CMD_USER, summary: "Create a user." },
-        cordis_cli::Command { name: "delete", parent: CMD_USER, summary: "Delete a user." },
-        cordis_cli::Command { name: "cg", summary: "Manage consumer groups.", require_subcommand: true },
-        cordis_cli::Command { name: "list", parent: CMD_CG, summary: "List consumer groups." },
-        cordis_cli::Command { name: "create", parent: CMD_CG, summary: "Create a consumer group." },
-        cordis_cli::Command { name: "delete", parent: CMD_CG, summary: "Delete a consumer group." },
-        cordis_cli::Command { name: "cluster", summary: "Inspect and manage VSR cluster.", require_subcommand: true },
-        cordis_cli::Command { name: "identity", parent: CMD_CLUSTER, summary: "Show cluster identity." },
-        cordis_cli::Command { name: "members", parent: CMD_CLUSTER, summary: "Show cluster members and view." },
-        cordis_cli::Command { name: "promote", parent: CMD_CLUSTER, summary: "Promote node to VSR Primary (view change)." },
+        kcli::CommandSpec { name: "kmq", summary: "100% Pure-K Equivalent of Apache Iggy (Multi-Node VSR + TCP/WS + HTTP REST + TLS 1.3 + TLA+ Verified).", require_subcommand: true, .. },
+        kcli::CommandSpec { name: "server", summary: "Run the KMQ multi-protocol streaming server (HTTP, TLS 1.3, TCP VSR, WebSocket VSR, Cluster VSR).", .. },
+        kcli::CommandSpec { name: "doctor", summary: "Run XxHash, Batch Checksum, Crypto, and SQLite WAL self-diagnostics.", .. },
+        kcli::CommandSpec { name: "version", summary: "Print KMQ version and architecture info.", .. },
+        kcli::CommandSpec { name: "ping", summary: "Ping a running KMQ server over TCP VSR binary protocol.", .. },
+        kcli::CommandSpec { name: "stats", summary: "Fetch live server stats over TCP VSR binary protocol.", .. },
+        kcli::CommandSpec { name: "stream", summary: "Manage streams.", require_subcommand: true, .. },
+        kcli::CommandSpec { name: "create", parent: CMD_STREAM, summary: "Create a stream.", .. },
+        kcli::CommandSpec { name: "list", parent: CMD_STREAM, summary: "List streams.", .. },
+        kcli::CommandSpec { name: "delete", parent: CMD_STREAM, summary: "Delete a stream.", .. },
+        kcli::CommandSpec { name: "topic", summary: "Manage topics.", require_subcommand: true, .. },
+        kcli::CommandSpec { name: "create", parent: CMD_TOPIC, summary: "Create a topic.", .. },
+        kcli::CommandSpec { name: "list", parent: CMD_TOPIC, summary: "List topics.", .. },
+        kcli::CommandSpec { name: "message", summary: "Send and poll messages.", require_subcommand: true, .. },
+        kcli::CommandSpec { name: "send", parent: CMD_MESSAGE, summary: "Send a message to a topic.", .. },
+        kcli::CommandSpec { name: "poll", parent: CMD_MESSAGE, summary: "Poll messages from a topic.", .. },
+        kcli::CommandSpec { name: "user", summary: "Manage users.", require_subcommand: true, .. },
+        kcli::CommandSpec { name: "list", parent: CMD_USER, summary: "List users.", .. },
+        kcli::CommandSpec { name: "create", parent: CMD_USER, summary: "Create a user.", .. },
+        kcli::CommandSpec { name: "delete", parent: CMD_USER, summary: "Delete a user.", .. },
+        kcli::CommandSpec { name: "cg", summary: "Manage consumer groups.", require_subcommand: true, .. },
+        kcli::CommandSpec { name: "list", parent: CMD_CG, summary: "List consumer groups.", .. },
+        kcli::CommandSpec { name: "create", parent: CMD_CG, summary: "Create a consumer group.", .. },
+        kcli::CommandSpec { name: "delete", parent: CMD_CG, summary: "Delete a consumer group.", .. },
+        kcli::CommandSpec { name: "cluster", summary: "Inspect and manage VSR cluster.", require_subcommand: true, .. },
+        kcli::CommandSpec { name: "identity", parent: CMD_CLUSTER, summary: "Show cluster identity.", .. },
+        kcli::CommandSpec { name: "members", parent: CMD_CLUSTER, summary: "Show cluster members and view.", .. },
+        kcli::CommandSpec { name: "promote", parent: CMD_CLUSTER, summary: "Promote node to VSR Primary (view change).", .. },
     ];
-    var app = cordis_cli::App { commands: commands[..], flags: CLI_FLAGS[..], version: VERSION };
-    var inv = cordis_cli::Invocation {};
-    if !cordis_cli::parse(app, argv[1..], inv) { return cordis_cli::report(app, inv); }
-    if inv.action != cordis_cli::EXECUTE { return cordis_cli::render_action(app, inv); }
+    var app = kcli::AppSpec { version: kcli::clip_str(VERSION, 63), .. };
+    for c in commands { let _ = kcli::app_add_command(app, c); }
+    for f in CLI_FLAGS { let _ = kcli::app_add_flag(app, f); }
+    var ctx = kcli::Context { .. };
+    kcli::ctx_init_stdio(ctx);
+    let empty_cfg: kcli::ConfigEntry[0] = [];
+    var inv = kcli::Invocation { .. };
+    var ok = kcli::parse_argv(app, argv[1..], inv);
+    if ok && inv.action == kcli::ACTION_EXECUTE {
+        ok = kcli::resolve_and_check(app, ctx, empty_cfg[..], inv);
+    }
+    let brc = kcli::handle_builtin_or_error(app, ctx, inv, ok);
+    if brc >= 0 { return brc; }
 
     if inv.command == CMD_VERSION { print("kmq ", VERSION); return 0; }
     if inv.command == CMD_DOCTOR { return cmd_doctor(); }

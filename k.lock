@@ -1,13 +1,13 @@
 KLOCK	1
-project	kmq	.	0.13.0	c47fcf52f3bc5613a614cff4b206361b4a422699da23336dc71295e769824095
+project	kmq	.	0.13.0	de76919767c7bb9f0bf0d8e46fdc47a08e27b5d4f7b9758532520c3c122c1753
 path	kboot	../kboot/packages/kboot	0.6.0		57f9434b70e8e44c364c8ffd3ef0dc697e0e5e5f5f6777287a18e7d4cf3f2e18	
 path	kboot_ddd	../kboot/packages/kboot-ddd	0.5.0		46352e8b827e2fdf0c9b9072b19723d83f7a1abe643363f00897914eb821f569	
 path	kboot_config	../kboot/packages/kboot-config	0.5.0		581ddcc68d6c5b31270f5186ef63ff264ade4739bbcd9aa279bd01c7054bc71c	
 path	kboot_auth	../kboot/packages/kboot-auth	0.5.0		33f9af53d09c04afb7976a88311e5cb78993527df5f5d6d3c419b96acffdeba0	
 path	kboot_http	../kboot/packages/kboot-http	0.5.0		1eab4f20d10bdc714fcd5864ead982e791db0406e1231a94580b346abfbc8548	
 path	kboot_orm	../kboot/packages/kboot-orm	0.5.0		8695944165c180ab22378b827c263dc4f12bde8b384448006e49525232c501fe	
-path	cordis_cli	vendor/cordis	1.0.0		f6fa62ff4c137de8c356581123272e5c121a41a74b9e623e0f6b93f934466c07	
-path	crypto_tls	vendor/k-crypto-tls	0.1.0		8f55bb78f0b9478447bc4052c44c34f50c1c33b02edc4fe30c5ee36bbb8b73dc	
+git	kcli	https://github.com/kense-labs/kcli	1.0.0	d6cab72b2f38af7b4a11cbb1b8cb967410cd448a	6d8274daedd2c704ef150d3edc21f5a4644271b2977234ba2f9d76846491c79b	main
+git	crypto_tls	https://github.com/kense-labs/k-crypto-tls	0.2.3	29f2e0da2bf881c4fae6deb760835d9bec8971a6	181768012a4382d478aac5039008ca791509b123025338d88ead100cd4225745	main
 path	kboot_validation	../kboot/packages/kboot-validation	0.5.0		03e0faf6cf08021837ad014ba0857f7e43f278088991c960383da700aa65b272	
 path	kboot_realtime	../kboot/packages/kboot-realtime	0.5.0		2af939742ee7eb5d850f50916f2ac9915dbd08befdf263a270cedbbda2151971	
 path	kboot_queue	../kboot/packages/kboot-queue	0.5.0		92b1a71c2d6c0727abf6ea2a023c9d460ca47f25d6045bf6fec9b3b114783cdc	
@@ -21,8 +21,8 @@ edge	0	3	run
 edge	0	4	run	
 edge	0	5	run	
 edge	0	6	run	
-edge	0	7	run	
-edge	0	8	run	
+edge	0	7	run	main
+edge	0	8	run	main
 edge	1	2	run	
 edge	1	3	run	
 edge	1	4	run	
@@ -59,4 +59,4 @@ edge	15	4	run
 edge	15	9	run	
 edge	15	5	run	
 edge	15	6	run	
-checksum	b2c3ca5c27175d7ed47faa9789eefb589fdc1ac410d70613367a15cdd49ae97e
+checksum	ed76393708a761f2656f1360219ab66c736bc92e504ed4abb1da0331a1963495
