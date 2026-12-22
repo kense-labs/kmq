@@ -25,11 +25,11 @@ def run(data):
         http_sock.bind((HOST, 0))
         http_port = http_sock.getsockname()[1]
 
-    def request(token=None):
+    def request(token=None, path="/streams"):
         conn = http.client.HTTPConnection(HOST, http_port, timeout=5)
         try:
             if token:
-                conn.request("GET", "/streams", headers={"Authorization": f"Bearer {token}"})
+                conn.request("GET", path, headers={"Authorization": f"Bearer {token}"})
             else:
                 body = json.dumps({"username": "iggy", "password": "iggy"})
                 conn.request("POST", "/users/login", body, {"Content-Type": "application/json"})
@@ -151,8 +151,22 @@ def run(data):
                 assert log.read_bytes() == saved, "failed append leaked into the log"
                 marker.rmdir()
                 marker.write_bytes(original_marker)
+                with contextlib.closing(sqlite3.connect(data / "meta.db")) as db:
+                    db.execute("""CREATE TRIGGER reject_checkpoint BEFORE UPDATE ON kmq_partitions
+                                  BEGIN SELECT RAISE(ABORT,'checkpoint'); END""")
             result = cli("message", "send", *target, "--payload", f"event-{i}")
             assert f"sent offset={i}" in result, result
+        reads = ("/stats", "/metrics", "/streams", "/streams/orders", "/streams/orders/topics",
+                 "/streams/orders/topics/updates")
+        for route in reads:
+            status = request(token, route)
+            assert status == 500, (route, status)
+        with contextlib.closing(sqlite3.connect(data / "meta.db")) as db:
+            db.execute("DROP TRIGGER reject_checkpoint")
+            for route in reads:
+                status = request(token, route)
+                assert status == 200, (route, status)
+            assert db.execute("SELECT messages_count FROM kmq_partitions").fetchone() == (2,)
 
     log = next(partition.glob("*.log"))
     index = log.with_suffix(".index")
@@ -258,6 +272,7 @@ def run(data):
         assert status == 201 and reply["base_offset"] == 2, (status, reply)
         assert log.read_bytes() == appended, "replayed producer appended duplicate frame"
     print("PASS producer write fault and replay between fsync and SQLite commit")
+    print("PASS failed SQLite checkpoints reject stale metadata reads and retry on recovery")
     print("PASS startup guards, ephemeral and configured JWT keys, key rotation")
     print("PASS encrypted restart, key rejection, corruption, rollback, index repair and idempotent replay")
 

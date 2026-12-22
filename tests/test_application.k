@@ -162,7 +162,7 @@ fn test_topology_messaging_segment_roll_and_idempotent_dedup() {
 
     // Stats check
     var stats = system_service::SystemStats { .. };
-    system_service::qry_stats(db, 1000, 5000, stats);
+    assert(system_service::qry_stats(db, 1000, 5000, stats));
     assert(stats.streams_count == 1 && stats.topics_count == 1 && stats.partitions_count == 2);
 }
 
@@ -250,7 +250,7 @@ fn test_vsr_quorum_vote_persistence_and_cg_lag_metrics() {
     assert(!kboot_ddd::is_err(messaging_service::cmd_store_consumer_offset(db, cref, 0, 0, sid, tid, true, 0, 1, 2100)));
 
     var stats = system_service::SystemStats { .. };
-    system_service::qry_stats(db, 1000, 3000, stats);
+    assert(system_service::qry_stats(db, 1000, 3000, stats));
     assert(stats.cg_lag_total == 3 && stats.cg_lag_max == 3);
     var prom: u8[>..] = [];
     system_service::format_prometheus_metrics(stats, prom);

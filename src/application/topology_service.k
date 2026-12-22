@@ -18,42 +18,34 @@ fn col_str(stmt: u64, col: i32, out: u8[>..]&) {
     kboot_orm::stmt_text(stmt, col, out);
 }
 
-fn fill_stream_totals(db: const kboot_orm::Db&, s: stream_ctx::StreamAggregate&) {
-    hot_engine::flush_all(db);
-    let st1, e1 = kboot_orm::db_prepare(db, "SELECT COUNT(*) FROM kmq_topics WHERE stream_id = ?");
-    if !kboot_ddd::is_err(e1) {
-        let _ = kboot_orm::sqlite_bind_int(st1, 1, s.stream_id);
-        if kboot_orm::sqlite_step(st1) == kboot_orm::SQLITE_ROW {
-            s.topics_count = kboot_orm::sqlite_col_int(st1, 0) as! u32;
-        }
-        kboot_orm::sqlite_finalize(st1);
-    }
-    let st2, e2 = kboot_orm::db_prepare(db,
-        "SELECT COALESCE(SUM(size_bytes), 0), COALESCE(SUM(messages_count), 0) FROM kmq_partitions WHERE stream_id = ?");
-    if !kboot_ddd::is_err(e2) {
-        let _ = kboot_orm::sqlite_bind_int(st2, 1, s.stream_id);
-        if kboot_orm::sqlite_step(st2) == kboot_orm::SQLITE_ROW {
-            s.size_bytes = kboot_orm::sqlite_col_int(st2, 0) as! u64;
-            s.messages_count = kboot_orm::sqlite_col_int(st2, 1) as! u64;
-        }
-        kboot_orm::sqlite_finalize(st2);
-    }
+fn fill_stream_totals(db: const kboot_orm::Db&, s: stream_ctx::StreamAggregate&) -> bool {
+    using var totals = kboot_orm::db_stmt_using(db, """
+        SELECT (SELECT COUNT(*) FROM kmq_topics WHERE stream_id=?1),
+               COALESCE(SUM(size_bytes), 0), COALESCE(SUM(messages_count), 0)
+        FROM kmq_partitions WHERE stream_id=?1
+        """);
+    let st = totals.stmt;
+    if st == 0 || kboot_orm::sqlite_bind_int(st, 1, s.stream_id) != kboot_orm::SQLITE_OK ||
+       kboot_orm::sqlite_step(st) != kboot_orm::SQLITE_ROW { return false; }
+    s.topics_count = kboot_orm::sqlite_col_int(st, 0) as! u32;
+    s.size_bytes = kboot_orm::sqlite_col_int(st, 1) as! u64;
+    s.messages_count = kboot_orm::sqlite_col_int(st, 2) as! u64;
+    return true;
 }
 
-fn fill_topic_totals(db: const kboot_orm::Db&, t: stream_ctx::TopicAggregate&) {
-    hot_engine::flush_all(db);
-    let st, err = kboot_orm::db_prepare(db,
-        "SELECT COALESCE(SUM(size_bytes), 0), COALESCE(SUM(messages_count), 0), COUNT(*) FROM kmq_partitions WHERE stream_id = ? AND topic_id = ?");
-    if !kboot_ddd::is_err(err) {
-        let _ = kboot_orm::sqlite_bind_int(st, 1, t.stream_id);
-        let _ = kboot_orm::sqlite_bind_int(st, 2, t.topic_id);
-        if kboot_orm::sqlite_step(st) == kboot_orm::SQLITE_ROW {
-            t.size_bytes = kboot_orm::sqlite_col_int(st, 0) as! u64;
-            t.messages_count = kboot_orm::sqlite_col_int(st, 1) as! u64;
-            t.partitions_count = kboot_orm::sqlite_col_int(st, 2) as! u32;
-        }
-        kboot_orm::sqlite_finalize(st);
-    }
+fn fill_topic_totals(db: const kboot_orm::Db&, t: stream_ctx::TopicAggregate&) -> bool {
+    using var totals = kboot_orm::db_stmt_using(db, """
+        SELECT COALESCE(SUM(size_bytes), 0), COALESCE(SUM(messages_count), 0), COUNT(*)
+        FROM kmq_partitions WHERE stream_id=? AND topic_id=?
+        """);
+    let st = totals.stmt;
+    if st == 0 || kboot_orm::sqlite_bind_int(st, 1, t.stream_id) != kboot_orm::SQLITE_OK ||
+       kboot_orm::sqlite_bind_int(st, 2, t.topic_id) != kboot_orm::SQLITE_OK ||
+       kboot_orm::sqlite_step(st) != kboot_orm::SQLITE_ROW { return false; }
+    t.size_bytes = kboot_orm::sqlite_col_int(st, 0) as! u64;
+    t.messages_count = kboot_orm::sqlite_col_int(st, 1) as! u64;
+    t.partitions_count = kboot_orm::sqlite_col_int(st, 2) as! u32;
+    return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -99,7 +91,9 @@ fn qry_get_stream(db: const kboot_orm::Db&, id: const stream_ctx::Identifier&,
         options_json: kboot_ddd::clip(opts[..], 1023),
         ..
     };
-    fill_stream_totals(db, s);
+    if !hot_engine::flush_all(db) || !fill_stream_totals(db, s) {
+        return identity_ctx::err_iggy(identity_ctx::ERR_ERROR, "stream totals unavailable");
+    }
     out = s;
     return kboot_ddd::ok_err();
 }
@@ -108,6 +102,9 @@ fn qry_get_stream(db: const kboot_orm::Db&, id: const stream_ctx::Identifier&,
 fn qry_list_streams(db: const kboot_orm::Db&, page: const cluster_ctx::PageQuery&,
                     out: stream_ctx::StreamAggregate[>..]&, next_cursor: u8[>..]&) -> kboot_ddd::DomainError {
     next_cursor.clear();
+    if !hot_engine::flush_all(db) {
+        return identity_ctx::err_iggy(identity_ctx::ERR_ERROR, "partition checkpoint failed");
+    }
     let lim = cluster_ctx::page_limit_clamped(page);
     var sql: u8[>..] = [];
     format(sql, "SELECT stream_id, agg_id, name, created_at_us, options_json FROM kmq_streams ORDER BY ",
@@ -140,9 +137,12 @@ fn qry_list_streams(db: const kboot_orm::Db&, page: const cluster_ctx::PageQuery
     kboot_orm::sqlite_finalize(st);
     for i in raw_list.len {
         var s = raw_list[i];
-        fill_stream_totals(db, s);
-        out.push(s);
+        if !fill_stream_totals(db, s) {
+            return identity_ctx::err_iggy(identity_ctx::ERR_ERROR, "stream totals unavailable");
+        }
+        raw_list[i] = s;
     }
+    for i in raw_list.len { out.push(raw_list[i]); }
     if has_more && out.len > 0 {
         let last = out[out.len - 1];
         cluster_ctx::encode_cursor_str(cluster_ctx::CURSOR_KIND_ID, last.created_at_us, last.stream_id, next_cursor);
@@ -403,7 +403,9 @@ fn qry_get_topic(db: const kboot_orm::Db&, stream_id: const stream_ctx::Identifi
     }
     var t = read_topic_row(st);
     kboot_orm::sqlite_finalize(st);
-    fill_topic_totals(db, t);
+    if !fill_topic_totals(db, t) {
+        return identity_ctx::err_iggy(identity_ctx::ERR_ERROR, "topic totals unavailable");
+    }
     out = t;
     return kboot_ddd::ok_err();
 }
@@ -441,9 +443,12 @@ fn qry_list_topics(db: const kboot_orm::Db&, stream_id: const stream_ctx::Identi
     kboot_orm::sqlite_finalize(st);
     for i in raw_list.len {
         var t = raw_list[i];
-        fill_topic_totals(db, t);
-        out.push(t);
+        if !fill_topic_totals(db, t) {
+            return identity_ctx::err_iggy(identity_ctx::ERR_ERROR, "topic totals unavailable");
+        }
+        raw_list[i] = t;
     }
+    for i in raw_list.len { out.push(raw_list[i]); }
     if has_more && out.len > 0 {
         let last = out[out.len - 1];
         cluster_ctx::encode_cursor_str(cluster_ctx::CURSOR_KIND_ID, last.created_at_us, last.topic_id, next_cursor);

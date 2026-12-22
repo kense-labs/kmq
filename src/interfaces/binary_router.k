@@ -658,7 +658,9 @@ fn dispatch(ctx: const broker_runtime::ServerCtx&, db: const schema::BrokerStore
             write_reply(db, req_h, identity_ctx::ERR_UNAUTHORIZED, "", now_us, out_frame); return;
         }
         var st = system_service::SystemStats { .. };
-        system_service::qry_stats(db.connection, ctx.start_time_us, now_us, st);
+        if !system_service::qry_stats(db.connection, ctx.start_time_us, now_us, st) {
+            write_reply(db, req_h, identity_ctx::ERR_ERROR, "", now_us, out_frame); return;
+        }
         var pay: u8[>..] = [];
         binary::write_u32le(pay, st.process_id);
         binary::write_f32le(pay, 0.0);

@@ -48,52 +48,54 @@ struct SystemStats {
     runtime: hot_engine::RuntimeMetrics = hot_engine::RuntimeMetrics { .. },
 }
 
-fn count_table(db: const kboot_orm::Db&, sql: const u8[:]) -> u64 {
-    let st, err = kboot_orm::db_prepare(db, sql);
-    if kboot_ddd::is_err(err) { return 0; }
-    var v: u64 = 0;
-    if kboot_orm::sqlite_step(st) == kboot_orm::SQLITE_ROW {
-        v = kboot_orm::sqlite_col_int(st, 0) as! u64;
-    }
-    kboot_orm::sqlite_finalize(st);
-    return v;
-}
-
 @kboot_ddd::QueryHandlerSync("cluster.get_stats")
-fn qry_stats(db: const kboot_orm::Db&, start_time_us: u64, now_us: u64, out: SystemStats&) {
-    hot_engine::flush_all(db);
-    var view: u32 = 0; var op: u64 = 0; var cm: u64 = 0;
-    schema::read_meta_view_op(db, view, op, cm);
+fn qry_stats(db: const kboot_orm::Db&, start_time_us: u64, now_us: u64, out: SystemStats&) -> bool {
+    if !hot_engine::flush_all(db) { return false; }
+    // Keep metadata, partition totals and consumer lag in one SQLite read
+    // snapshot. A failed read must never be published as zero queue depth.
+    using var result = kboot_orm::db_stmt_using(db, """
+        WITH totals AS (
+            SELECT COUNT(*) AS parts, COALESCE(SUM(messages_count), 0) AS msgs,
+                   COALESCE(SUM(size_bytes), 0) AS bytes
+            FROM kmq_partitions
+        ), lags AS (
+            SELECT CASE WHEN p.has_messages = 1 AND p.current_offset > c.stored_offset
+                        THEN p.current_offset - c.stored_offset ELSE 0 END AS lag
+            FROM kmq_consumer_offsets c JOIN kmq_partitions p
+              USING (stream_id, topic_id, partition_id)
+        )
+        SELECT (SELECT COUNT(*) FROM kmq_streams), (SELECT COUNT(*) FROM kmq_topics),
+               totals.parts, (SELECT COUNT(*) FROM kmq_segments), totals.msgs, totals.bytes,
+               (SELECT COUNT(*) FROM kmq_clients WHERE evicted = 0),
+               (SELECT COUNT(*) FROM kmq_consumer_groups), m.view, m.op,
+               delays.total_lag, delays.max_lag
+        FROM kmq_meta_state m CROSS JOIN totals CROSS JOIN
+            (SELECT COALESCE(SUM(lag), 0) AS total_lag, COALESCE(MAX(lag), 0) AS max_lag FROM lags) delays
+        WHERE m.id = 1
+        """);
+    let st = result.stmt;
+    if st == 0 || kboot_orm::sqlite_step(st) != kboot_orm::SQLITE_ROW { return false; }
     var rt = hot_engine::RuntimeMetrics { .. };
     hot_engine::read_runtime_metrics(rt);
-    var lag_tot: u64 = 0; var lag_max: u64 = 0;
-    let qlag, lerr = kboot_orm::db_prepare(db,
-        "SELECT COALESCE(SUM(CASE WHEN p.has_messages = 1 AND p.current_offset > c.stored_offset THEN p.current_offset - c.stored_offset ELSE 0 END), 0), COALESCE(MAX(CASE WHEN p.has_messages = 1 AND p.current_offset > c.stored_offset THEN p.current_offset - c.stored_offset ELSE 0 END), 0) FROM kmq_consumer_offsets c JOIN kmq_partitions p ON c.stream_id = p.stream_id AND c.topic_id = p.topic_id AND c.partition_id = p.partition_id");
-    if !kboot_ddd::is_err(lerr) {
-        if kboot_orm::sqlite_step(qlag) == kboot_orm::SQLITE_ROW {
-            lag_tot = kboot_orm::sqlite_col_int(qlag, 0) as! u64;
-            lag_max = kboot_orm::sqlite_col_int(qlag, 1) as! u64;
-        }
-        kboot_orm::sqlite_finalize(qlag);
-    }
     out = SystemStats {
         process_id: 1,
         start_time_us: start_time_us,
         run_time_us: if now_us >= start_time_us { now_us - start_time_us } else { 0 },
-        streams_count: count_table(db, "SELECT COUNT(*) FROM kmq_streams") as! u32,
-        topics_count: count_table(db, "SELECT COUNT(*) FROM kmq_topics") as! u32,
-        partitions_count: count_table(db, "SELECT COUNT(*) FROM kmq_partitions") as! u32,
-        segments_count: count_table(db, "SELECT COUNT(*) FROM kmq_segments") as! u32,
-        messages_count: count_table(db, "SELECT COALESCE(SUM(messages_count), 0) FROM kmq_partitions"),
-        messages_size_bytes: count_table(db, "SELECT COALESCE(SUM(size_bytes), 0) FROM kmq_partitions"),
-        clients_count: count_table(db, "SELECT COUNT(*) FROM kmq_clients WHERE evicted = 0") as! u32,
-        consumer_groups_count: count_table(db, "SELECT COUNT(*) FROM kmq_consumer_groups") as! u32,
-        view: view,
-        op: op,
-        cg_lag_total: lag_tot,
-        cg_lag_max: lag_max,
+        streams_count: kboot_orm::sqlite_col_int(st, 0) as! u32,
+        topics_count: kboot_orm::sqlite_col_int(st, 1) as! u32,
+        partitions_count: kboot_orm::sqlite_col_int(st, 2) as! u32,
+        segments_count: kboot_orm::sqlite_col_int(st, 3) as! u32,
+        messages_count: kboot_orm::sqlite_col_int(st, 4) as! u64,
+        messages_size_bytes: kboot_orm::sqlite_col_int(st, 5) as! u64,
+        clients_count: kboot_orm::sqlite_col_int(st, 6) as! u32,
+        consumer_groups_count: kboot_orm::sqlite_col_int(st, 7) as! u32,
+        view: kboot_orm::sqlite_col_int(st, 8) as! u32,
+        op: kboot_orm::sqlite_col_int(st, 9) as! u64,
+        cg_lag_total: kboot_orm::sqlite_col_int(st, 10) as! u64,
+        cg_lag_max: kboot_orm::sqlite_col_int(st, 11) as! u64,
         runtime: rt,
     };
+    return true;
 }
 
 fn format_prometheus_metrics(s: const SystemStats&, out: u8[>..]&) {

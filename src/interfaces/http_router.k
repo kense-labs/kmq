@@ -699,7 +699,9 @@ fn dispatch(ctx: const broker_runtime::ServerCtx&, db: const schema::BrokerStore
     // System & Observability routes
     if method == "GET" && path == "/metrics" {
         var st = system_service::SystemStats { .. };
-        system_service::qry_stats(db.connection, ctx.start_time_us, now_us, st);
+        if !system_service::qry_stats(db.connection, ctx.start_time_us, now_us, st) {
+            resp_code_err(resp, identity_ctx::ERR_ERROR, "statistics unavailable"); return;
+        }
         var prom: u8[>..] = [];
         system_service::format_prometheus_metrics(st, prom);
         kboot_http::resp_bytes(resp, 200, "text/plain; version=0.0.4", prom[..]);
@@ -710,7 +712,9 @@ fn dispatch(ctx: const broker_runtime::ServerCtx&, db: const schema::BrokerStore
             resp_code_err(resp, identity_ctx::ERR_UNAUTHORIZED, "read_servers permission required"); return;
         }
         var st = system_service::SystemStats { .. };
-        system_service::qry_stats(db.connection, ctx.start_time_us, now_us, st);
+        if !system_service::qry_stats(db.connection, ctx.start_time_us, now_us, st) {
+            resp_code_err(resp, identity_ctx::ERR_ERROR, "statistics unavailable"); return;
+        }
         var j: u8[>..] = [];
         format(j, "{\"process_id\":", st.process_id, ",\"cpu_usage\":0.0,\"total_cpu_usage\":0.0,",
                "\"memory_usage\":0,\"total_memory\":0,\"available_memory\":0,",
