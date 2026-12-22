@@ -13,6 +13,7 @@ import src.domain.cluster_ctx;
 import src.domain.wire_ctx;
 import src.infrastructure.crypto_kmq;
 import src.infrastructure.schema;
+import src.infrastructure.metadata_store;
 import src.infrastructure.hot_engine;
 
 fn col_str(stmt: u64, col: i32, out: u8[>..]&) {
@@ -235,14 +236,14 @@ fn cmd_create_user(db: const kboot_orm::Db&, username: const u8[:], password: co
     let eb = kboot_orm::db_begin(db);
     if kboot_ddd::is_err(eb) { return eb; }
 
-    let id_st, e1 = kboot_orm::db_prepare(db, "SELECT next_user_id FROM kmq_meta_state WHERE id = 1");
-    if kboot_ddd::is_err(e1) { let _ = kboot_orm::db_rollback(db); return e1; }
-    var uid: u32 = 1;
-    if kboot_orm::sqlite_step(id_st) == kboot_orm::SQLITE_ROW {
-        uid = kboot_orm::sqlite_col_int(id_st, 0) as! u32;
+    let owner: i64[1] = [1];
+    let uid = metadata_store::reserve_id(db, owner[..],
+        "SELECT next_user_id FROM kmq_meta_state WHERE id=?",
+        "UPDATE kmq_meta_state SET next_user_id=next_user_id+1 WHERE id=? AND next_user_id=?");
+    if uid == 0 {
+        let _ = kboot_orm::db_rollback(db);
+        return identity_ctx::err_iggy(identity_ctx::ERR_ERROR, "failed allocating user id");
     }
-    kboot_orm::sqlite_finalize(id_st);
-    let _ = kboot_orm::db_exec(db, "UPDATE kmq_meta_state SET next_user_id = next_user_id + 1 WHERE id = 1");
 
     var evs = kboot_ddd::EventCollector { .. };
     var u, derr = identity_ctx::user_create(uid, username, pwh[..], status, perms, now_us, evs, corr);
@@ -262,7 +263,7 @@ fn cmd_create_user(db: const kboot_orm::Db&, username: const u8[:], password: co
     let _ = kboot_orm::sqlite_bind_text(st, 8, u.options_json[..]);
     let rc = kboot_orm::sqlite_step(st);
     kboot_orm::sqlite_finalize(st);
-    if rc != kboot_orm::SQLITE_DONE {
+    if rc != kboot_orm::SQLITE_DONE || kboot_orm::sqlite_changes(db.handle) != 1 {
         let _ = kboot_orm::db_rollback(db);
         return identity_ctx::err_iggy(identity_ctx::ERR_USER_ALREADY_EXISTS, "username already exists");
     }

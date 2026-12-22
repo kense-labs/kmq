@@ -19,6 +19,35 @@ fn update_one(db: const kboot_orm::Db&, sql: const u8[:], args: const i64[:]) ->
     return execute_count(db, sql, args) == 1;
 }
 
+fn valid_allocated_id(value: i64) -> bool {
+    return value > 0 && value <= 4294967295;
+}
+
+// Resolve a single owner row, validate the wire ID before conversion, then
+// reserve exactly that value in the caller's writer transaction. All five
+// allocators use zero for failure. The root user is created separately.
+fn reserve_id(db: const kboot_orm::Db&, owner: const i64[:],
+              lookup: const u8[:], advance: const u8[:]) -> u32 {
+    if owner.len < 1 || owner.len > 2 { return 0; }
+    var args: i64[3] = [0; 3];
+    var value: i64 = 0;
+    {
+        using var state = kboot_orm::db_stmt_using(db, lookup);
+        let st = state.stmt;
+        if st == 0 { return 0; }
+        for i in owner.len {
+            args[i] = owner[i];
+            if kboot_orm::sqlite_bind_int(st, (i + 1) as! i32, args[i]) != kboot_orm::SQLITE_OK { return 0; }
+        }
+        if kboot_orm::sqlite_step(st) != kboot_orm::SQLITE_ROW { return 0; }
+        value = kboot_orm::sqlite_col_int(st, 0);
+    }
+    if !valid_allocated_id(value) { return 0; }
+    args[owner.len] = value;
+    if !update_one(db, advance, args[..owner.len + 1]) { return 0; }
+    return value as! u32;
+}
+
 // Match the affected rows against the same predicate in the caller's
 // transaction. SQLite reports SQLITE_DONE for ignored trigger writes.
 fn delete_matching(db: const kboot_orm::Db&, predicate: const u8[:], args: const i64[:]) -> bool {

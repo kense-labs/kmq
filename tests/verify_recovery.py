@@ -188,6 +188,43 @@ def prove_vote():
             print("Z3 can_grant_view_vote unsat")
 
 
+def prove_identifier():
+    source = (ROOT / "src/infrastructure/metadata_store.k").read_text()
+    matches = re.findall(r"fn valid_allocated_id\(value: i64\) -> bool \{\s*return ([^;]+);\s*\}", source)
+    checked(len(matches) == 1, "Missing or ambiguous ID guard")
+    operators = {">": "bvsgt", ">=": "bvsge", "<": "bvslt", "<=": "bvsle"}
+    guards = []
+    for clause in matches[0].split(" && "):
+        match = re.fullmatch(r"value (>=?|<=?) (\d+)", clause)
+        checked(match and int(match[2]) <= 2**63 - 1, f"Unexpected ID guard {clause}")
+        guards.append(f"({operators[match[1]]} value (_ bv{match[2]} 64))")
+    checked(len(set(guards)) == len(guards) == 2, "Expected two distinct ID bounds")
+    # A successful narrow-to-u32 conversion must be nonzero and invertible
+    # by zero extension, including for every negative signed SQLite value.
+    for omit in [None, *guards]:
+        conditions = " ".join(g for g in guards if g != omit)
+        query = f"""(set-logic QF_BV)
+(declare-const value (_ BitVec 64))
+(define-fun narrowed () (_ BitVec 32) ((_ extract 31 0) value))
+(assert (and {conditions}))
+(assert (or (= narrowed (_ bv0 32)) (not (= ((_ zero_extend 32) narrowed) value))))
+(check-sat)
+"""
+        if omit:
+            query += "(get-value (value))\n"
+        proc = subprocess.run(["z3", "-in"], input=query, capture_output=True, text=True, timeout=15)
+        checked(proc.returncode == 0 and not proc.stderr, proc.stderr or proc.stdout)
+        if not omit:
+            checked(proc.stdout.strip() == "unsat", proc.stdout)
+            print("Z3 valid_allocated_id unsat")
+        else:
+            match = re.fullmatch(r"sat\n\(\(value #x([a-f0-9]{16})\)\)", proc.stdout.strip())
+            checked(match, proc.stdout)
+            value = int(match[1], 16)
+            checked(not 0 < value <= 2**32 - 1, f"Spurious ID witness {value}")
+            print(f"Z3 valid_allocated_id removed {omit} sat value={value}")
+
+
 def prove_retirement():
     # Translate the actual SQL UPDATE and both parameter positions. Integer
     # inputs are SQLite row counts / byte counts, bounded to signed int64.
@@ -305,6 +342,7 @@ if __name__ == "__main__":
     prove_checkpoint()
     prove_vote()
     prove_retirement()
+    prove_identifier()
     verify_tlc("SegmentRecovery", "RecoveryTerminates", {
         "InvalidInputPreserved": ("IF authentic", "IF TRUE"),
         "AtomicPublication": ("segment' = IF sqlOK THEN verified ELSE segment", "segment' = verified"),

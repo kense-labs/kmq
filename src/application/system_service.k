@@ -136,21 +136,11 @@ fn cmd_register_session(db: const kboot_orm::Db&, user_id: u32, transport: u8,
     let eb = kboot_orm::db_begin(db);
     if kboot_ddd::is_err(eb) { return eb; }
 
-    var cid: u32 = 0;
-    {
-        using var state = kboot_orm::db_stmt_using(db, """
-            SELECT next_client_id FROM kmq_meta_state
-            WHERE id=1 AND next_client_id BETWEEN 1 AND 4294967295
-            """);
-        if state.stmt == 0 || kboot_orm::sqlite_step(state.stmt) != kboot_orm::SQLITE_ROW {
-            let _ = kboot_orm::db_rollback(db);
-            return identity_ctx::err_iggy(identity_ctx::ERR_ERROR, "client allocator unavailable");
-        }
-        cid = kboot_orm::sqlite_col_int(state.stmt, 0) as! u32;
-    }
-    let key: i64[1] = [cid];
-    if !metadata_store::update_one(db,
-        "UPDATE kmq_meta_state SET next_client_id=next_client_id+1 WHERE id=1 AND next_client_id=?", key[..]) {
+    let owner: i64[1] = [1];
+    let cid = metadata_store::reserve_id(db, owner[..],
+        "SELECT next_client_id FROM kmq_meta_state WHERE id=?",
+        "UPDATE kmq_meta_state SET next_client_id=next_client_id+1 WHERE id=? AND next_client_id=?");
+    if cid == 0 {
         let _ = kboot_orm::db_rollback(db);
         return identity_ctx::err_iggy(identity_ctx::ERR_ERROR, "failed allocating client id");
     }

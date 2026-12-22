@@ -223,6 +223,12 @@ fn test_consumer_group_cooperative_rebalance_and_fencing_service() {
     assert(!kboot_ddd::is_err(consumer_group_service::cmd_sync_cg(db, sid, tid, gid, 10, g1, st1, a1, r1)));
     assert(g1 == 2 && a1.len == 4 && r1.len == 0);
 
+    // Reject a partial or malformed assignment list before any rewrite.
+    assert(!kboot_ddd::is_err(kboot_orm::db_begin(db)));
+    assert(!kboot_ddd::is_err(kboot_orm::db_exec(db, "UPDATE kmq_cg_members SET assigned_csv='0,,2'")));
+    assert(kboot_ddd::is_err(consumer_group_service::qry_get_cg(db, sid, tid, gid, cg)));
+    assert(!kboot_ddd::is_err(kboot_orm::db_rollback(db)));
+
     // A partial member rewrite must roll back the new generation.
     assert(!kboot_ddd::is_err(kboot_orm::db_exec(db,
         "CREATE TRIGGER reject_join BEFORE INSERT ON kmq_cg_members WHEN NEW.client_id=20 BEGIN SELECT RAISE(ABORT,'join'); END")));

@@ -15,6 +15,7 @@ import kmq.src.domain.message_ctx;
 import kmq.src.domain.wire_ctx;
 import kmq.src.infrastructure.crypto_kmq;
 import kmq.src.infrastructure.schema;
+import kmq.src.infrastructure.metadata_store;
 import kmq.src.infrastructure.segment_store;
 import kmq.src.infrastructure.hot_engine;
 import kmq.src.infrastructure.net_transport;
@@ -151,6 +152,36 @@ fn test_segment_store_index_bitrot_encryption_and_crash_recovery() {
     message_ctx::msg_list_clear(out);
     assert(!kboot_ddd::is_err(segment_store::read_segment_messages(tmp[..], 1, 1, 1, 0, 0, false, 0, 10, enc, out)));
     assert(out.metas.len == 1 && message_ctx::msg_payload(out, 0) == "SECRET_AT_REST_MARKER_42");
+}
+
+fn test_checked_sqlite_id_reservation() {
+    var uid: u8[>..] = [];
+    kboot_ddd::uuid_v4(uid);
+    let tmp = str("/tmp/kmq-id-reservation-", uid[..]);
+    assert(segment_store::mkdir_p(tmp[..]));
+    defer segment_store::rm_rf(tmp[..]);
+    var db, open_err = kboot_orm::db_open_sqlite(str(tmp[..], "/meta.db")[..]);
+    assert(!kboot_ddd::is_err(open_err));
+    defer kboot_orm::db_close(db);
+    assert(!kboot_ddd::is_err(schema::migrate_all(db)));
+    let owner: i64[1] = [1];
+    let lookup = "SELECT next_stream_id FROM kmq_meta_state WHERE id=?";
+    let advance = "UPDATE kmq_meta_state SET next_stream_id=next_stream_id+1 WHERE id=? AND next_stream_id=?";
+    assert(!kboot_ddd::is_err(kboot_orm::db_begin(db)));
+    assert(!kboot_ddd::is_err(kboot_orm::db_exec(db, "UPDATE kmq_meta_state SET next_stream_id=0")));
+    assert(metadata_store::reserve_id(db, owner[..], lookup, advance) == 0);
+    assert(!kboot_ddd::is_err(kboot_orm::db_exec(db, "UPDATE kmq_meta_state SET next_stream_id=4294967295")));
+    assert(metadata_store::reserve_id(db, owner[..], lookup, advance) == 0xffffffff);
+    assert(metadata_store::reserve_id(db, owner[..], lookup, advance) == 0);
+    assert(!kboot_ddd::is_err(kboot_orm::db_rollback(db)));
+    assert(!kboot_ddd::is_err(kboot_orm::db_begin(db)));
+    assert(!kboot_ddd::is_err(kboot_orm::db_exec(db,
+        "CREATE TRIGGER ignore_id BEFORE UPDATE OF next_stream_id ON kmq_meta_state BEGIN SELECT RAISE(IGNORE); END")));
+    assert(metadata_store::reserve_id(db, owner[..], lookup, advance) == 0);
+    assert(!kboot_ddd::is_err(kboot_orm::db_exec(db, "DROP TRIGGER ignore_id")));
+    assert(metadata_store::reserve_id(db, owner[..], lookup, advance) == 1);
+    assert(metadata_store::reserve_id(db, owner[..], lookup, advance) == 2);
+    assert(!kboot_ddd::is_err(kboot_orm::db_commit(db)));
 }
 
 fn test_schema_and_ws_vsr_framing() {

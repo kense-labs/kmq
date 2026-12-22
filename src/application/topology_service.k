@@ -164,18 +164,11 @@ fn cmd_create_stream(db: const kboot_orm::Db&, name: const u8[:], options_json: 
     let eb = kboot_orm::db_begin(db);
     if kboot_ddd::is_err(eb) { return eb; }
 
-    var sid: u32 = 0;
-    {
-        using var state = kboot_orm::db_stmt_using(db, "SELECT next_stream_id FROM kmq_meta_state WHERE id=1 AND next_stream_id BETWEEN 1 AND 4294967295");
-        if state.stmt == 0 || kboot_orm::sqlite_step(state.stmt) != kboot_orm::SQLITE_ROW {
-            let _ = kboot_orm::db_rollback(db);
-            return identity_ctx::err_iggy(identity_ctx::ERR_ERROR, "stream allocator unavailable");
-        }
-        sid = kboot_orm::sqlite_col_int(state.stmt, 0) as! u32;
-    }
-    let key: i64[1] = [sid];
-    if !metadata_store::update_one(db,
-        "UPDATE kmq_meta_state SET next_stream_id=next_stream_id+1 WHERE id=1 AND next_stream_id=?", key[..]) {
+    let owner: i64[1] = [1];
+    let sid = metadata_store::reserve_id(db, owner[..],
+        "SELECT next_stream_id FROM kmq_meta_state WHERE id=?",
+        "UPDATE kmq_meta_state SET next_stream_id=next_stream_id+1 WHERE id=? AND next_stream_id=?");
+    if sid == 0 {
         let _ = kboot_orm::db_rollback(db);
         return identity_ctx::err_iggy(identity_ctx::ERR_ERROR, "failed allocating stream id");
     }
@@ -508,20 +501,11 @@ fn cmd_create_topic(db: const kboot_orm::Db&, data_dir: const u8[:], stream_id: 
     let eb = kboot_orm::db_begin(db);
     if kboot_ddd::is_err(eb) { return eb; }
 
-    var tid: u32 = 0;
-    {
-        using var state = kboot_orm::db_stmt_using(db,
-            "SELECT next_topic_id FROM kmq_streams WHERE stream_id=? AND next_topic_id BETWEEN 1 AND 4294967295");
-        if state.stmt == 0 || kboot_orm::sqlite_bind_int(state.stmt, 1, s.stream_id) != kboot_orm::SQLITE_OK ||
-           kboot_orm::sqlite_step(state.stmt) != kboot_orm::SQLITE_ROW {
-            let _ = kboot_orm::db_rollback(db);
-            return identity_ctx::err_iggy(identity_ctx::ERR_ERROR, "topic allocator unavailable");
-        }
-        tid = kboot_orm::sqlite_col_int(state.stmt, 0) as! u32;
-    }
-    let key: i64[2] = [s.stream_id, tid];
-    if !metadata_store::update_one(db,
-        "UPDATE kmq_streams SET next_topic_id=next_topic_id+1 WHERE stream_id=? AND next_topic_id=?", key[..]) {
+    let owner: i64[1] = [s.stream_id];
+    let tid = metadata_store::reserve_id(db, owner[..],
+        "SELECT next_topic_id FROM kmq_streams WHERE stream_id=?",
+        "UPDATE kmq_streams SET next_topic_id=next_topic_id+1 WHERE stream_id=? AND next_topic_id=?");
+    if tid == 0 {
         let _ = kboot_orm::db_rollback(db);
         return identity_ctx::err_iggy(identity_ctx::ERR_ERROR, "failed allocating topic id");
     }

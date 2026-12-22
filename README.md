@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md) · [Architecture](ARCHITECTURE.md) · [GitHub Actions](https://github.com/kense-labs/kmq/actions/workflows/release.yml) · [Releases](https://github.com/kense-labs/kmq/releases/latest)
 
-KMQ is a standalone Pure K message broker built on KBoot. Its live suite covers a declared inventory of 161 HTTP, VSR, CLI, engine and transport cases plus three-node failover and encrypted crash recovery. The formal checks include 17 bounded TLA+ models and three source-derived Z3 proofs.
+KMQ is a standalone Pure K message broker built on KBoot. Its live suite covers a declared inventory of 161 HTTP, VSR, CLI, engine and transport cases plus three-node failover and encrypted crash recovery. The formal checks include 17 bounded TLA+ models and four source-derived Z3 proofs.
 
 ---
 
@@ -75,7 +75,7 @@ make bench         # Reproducible head-to-head benchmark vs upstream iggy-server
 make e2e           # Live multi-protocol E2E + 3-node quorum-VSR E2E + 100% surface coverage audit
 make e2e-cluster   # Live 3-node VSR replication, follower fencing, quorum auto-failover, catch-up, minority refusal
 make e2e-coverage  # Full-platform surface coverage ledger (52/52 HTTP, 61/61 VSR, 21/21 CLI, 27/27 Enterprise/Chaos = 161/161)
-make verify-recovery  # Recovery, producer, cleanup and session models with three Z3 proofs
+make verify-recovery  # Recovery, producer, cleanup and session models with four Z3 proofs
 make verify-ci        # Portable TLC and Z3 suite from CI
 make verify           # Includes local action coverage and escape-hatch checks
 ```

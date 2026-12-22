@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文 · [架构与验证文档](ARCHITECTURE.md) · [GitHub Actions](https://github.com/kense-labs/kmq/actions/workflows/release.yml) · [Releases](https://github.com/kense-labs/kmq/releases/latest)
 
-KMQ 是基于 KBoot 的纯 K 消息服务。实测清单包含 161 个 HTTP、VSR、CLI、存储及传输场景，另有三节点故障切换和加密日志崩溃恢复测试。形式化门禁包含 17 个有界 TLA+ 模型和三项从 K 源码提取的 Z3 证明。
+KMQ 是基于 KBoot 的纯 K 消息服务。实测清单包含 161 个 HTTP、VSR、CLI、存储及传输场景，另有三节点故障切换和加密日志崩溃恢复测试。形式化门禁包含 17 个有界 TLA+ 模型和四项从 K 源码提取的 Z3 证明。
 
 ---
 
@@ -75,7 +75,7 @@ make bench         # 可复现同机压测对比上游 iggy-server & iggy-bench
 make e2e           # 多协议 E2E + 3 节点 Quorum VSR 集群 E2E + 100% 覆盖率审计
 make e2e-cluster   # 3 节点物理 VSR 复制、从节点围栏、Quorum 投票选主、重连追齐、少数派拒绝自选主
 make e2e-coverage  # 全平台接口覆盖账本（52/52 HTTP、61/61 VSR、21/21 CLI、27/27 企业/混沌 = 161/161）
-make verify-recovery  # 恢复、生产者、文件清理与会话模型及三项 Z3 证明
+make verify-recovery  # 恢复、生产者、文件清理与会话模型及四项 Z3 证明
 make verify-ci        # CI 使用的 TLC 与 Z3 验证
 make verify           # 包括本地动作覆盖检查与逃生舱审计
 ```
