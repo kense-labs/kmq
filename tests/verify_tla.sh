@@ -5,9 +5,14 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
 export PATH="/opt/homebrew/opt/openjdk/bin:$PATH"
-export TLA2TOOLS_JAR="${TLA2TOOLS_JAR:-/Volumes/GXF-Q-8T/kense/kact/build/tla2tools.jar}"
-SCRIPTS="${DMOKA_TLA_SCRIPTS:-/Users/roylin/.gemini/config/plugins/dmoka-skills/skills/model-check-design/scripts}"
+export TLA2TOOLS_JAR="${TLA2TOOLS_JAR:-$ROOT/../kact/build/tla2tools.jar}"
+SCRIPTS="${DMOKA_TLA_SCRIPTS:-$HOME/.gemini/config/plugins/dmoka-skills/skills/model-check-design/scripts}"
 BASE_REF="${BASE_REF:-6eb8862d083b}"
+RUNNER="${1:-local}"
+if [[ "$RUNNER" != local && "$RUNNER" != ci ]]; then
+    echo "Expected local or ci" >&2
+    exit 2
+fi
 
 SPECS=(
     PartitionLogAndSegmentRoll
@@ -32,16 +37,28 @@ echo "=== KMQ Formal Verification Suite (13 TLA+ Specs / 50 Invariants, base=$BA
 
 echo ""
 echo "--- [1/5] Code Anchor Verification (anchors.sh) ---"
-for s in "${SPECS[@]}"; do
-    echo "[$s]"
-    "$SCRIPTS/anchors.sh" "specs/tla/$s.tla" --repo "$ROOT" | tail -n 1
-done
+if [[ "$RUNNER" == ci ]]; then
+    python3 tests/verify_legacy_ci.py anchors "${SPECS[@]}"
+else
+    for s in "${SPECS[@]}"; do
+        echo "[$s]"
+        "$SCRIPTS/anchors.sh" "specs/tla/$s.tla" --repo "$ROOT" | tail -n 1
+    done
+fi
+
+run_model() {
+    if [[ "$RUNNER" == ci ]]; then
+        python3 tests/verify_legacy_ci.py "$1" "$2"
+    else
+        "$SCRIPTS/model-check-design.sh" "$1" --config "$2" | grep -E "checks:|deadlock|states:|actions|VERDICT:|reason:"
+    fi
+}
 
 echo ""
 echo "--- [2/5] Exhaustive TLC Verification (Base Size) ---"
 for s in "${SPECS[@]}"; do
     echo "[$s — base]"
-    "$SCRIPTS/model-check-design.sh" "specs/tla/$s.tla" --config "specs/tla/$s.cfg" | grep -E "checks:|deadlock|states:|actions|VERDICT:|reason:"
+    run_model "specs/tla/$s.tla" "specs/tla/$s.cfg"
 done
 
 echo ""
@@ -198,7 +215,7 @@ CFG
 
 for s in "${SPECS[@]}"; do
     echo "[$s — +1 size]"
-    "$SCRIPTS/model-check-design.sh" "specs/tla/$s.tla" --config "$TMP_CFGS/$s.large.cfg" | grep -E "states:|actions|VERDICT:|reason:"
+    run_model "specs/tla/$s.tla" "$TMP_CFGS/$s.large.cfg"
 done
 
 echo ""
@@ -206,7 +223,16 @@ echo "--- [4/5] Able-to-Fail Mutant Proofs (All 50 Invariants) ---"
 run_mutant() {
     local label="$1" spec="$2" cfg="$3" line="$4" from="$5" to="$6"
     echo "[$label]"
-    "$SCRIPTS/able-to-fail.sh" "$spec" --config "$cfg" --line "$line" --from "$from" --to "$to"
+    if [[ "$RUNNER" == ci ]]; then
+        python3 tests/verify_legacy_ci.py "$spec" "$cfg" "${label##* / }" "$line" "$from" "$to"
+    else
+        "$SCRIPTS/able-to-fail.sh" "$spec" --config "$cfg" --line "$line" --from "$from" --to "$to"
+    fi | tee "$TMP_CFGS/counterexample.log"
+    grep -Fqx "reason: Invariant ${label##* / } is violated." "$TMP_CFGS/counterexample.log" || {
+        echo "Missing exact counterexample for $label" >&2
+        exit 1
+    }
+    printf '%s / %s\n' "$(basename "$spec" .tla)" "${label##* / }" >> "$TMP_CFGS/targets"
 }
 
 # 1. PartitionLogAndSegmentRoll (4 invariants)
@@ -282,9 +308,13 @@ run_mutant "DeferredPollLifecycle / WakeDeliversAppendedBatch" \
     specs/tla/DeferredPollLifecycle.tla specs/tla/DeferredPollLifecycle.cfg 54 \
     'logCount > 0' 'TRUE'
 
+# A leaked last slot necessarily breaks both the count equality and the
+# terminal invariant. Preserve every check but report the latter first.
+awk '/^INVARIANTS$/ { print; print "  TerminalStateReleasesSlot"; next }
+     $1 != "TerminalStateReleasesSlot"' specs/tla/DeferredPollLifecycle.cfg > "$TMP_CFGS/terminal.cfg"
 run_mutant "DeferredPollLifecycle / TerminalStateReleasesSlot" \
-    specs/tla/DeferredPollLifecycle.tla specs/tla/DeferredPollLifecycle.cfg 73 \
-    "activeCount' = activeCount - 1" "activeCount' = activeCount"
+    specs/tla/DeferredPollLifecycle.tla "$TMP_CFGS/terminal.cfg" 73 \
+    "activeCount' = activeCount - 1" "activeCount' = IF (\\A t \\in Slots : t = s \\/ slotState[t] \\in TerminalStates) THEN activeCount ELSE activeCount - 1"
 
 # 6. VsrMetadataConsensusAndSession (4 invariants)
 run_mutant "VsrMetadataConsensusAndSession / CommitNeverExceedsOp" \
@@ -425,9 +455,17 @@ run_mutant "DurabilityFsyncAndBackpressure / ColdIndexedReadMatchesCommittedLog"
     specs/tla/DurabilityFsyncAndBackpressure.tla specs/tla/DurabilityFsyncAndBackpressure.cfg 71 \
     "coldReadMismatch' = (coldReadMismatch \\/ (diskLen /= ackedLen))" "coldReadMismatch' = TRUE"
 
+python3 -B tests/verify_legacy_ci.py targets "$TMP_CFGS/targets"
+
 echo ""
 echo "--- [5/5] Escape-Hatch Audit (escape-hatches.sh $BASE_REF) ---"
-"$SCRIPTS/escape-hatches.sh" "$BASE_REF"
+if [[ "$RUNNER" == ci ]]; then
+    # CI pins the full legacy inventory (including frozen invariants, model
+    # sizes and actions) until a reviewed specification update.
+    git diff --exit-code 735191f6ddc1bc6b4a966caf97e1b014ab1f4c12 -- specs/tla
+else
+    "$SCRIPTS/escape-hatches.sh" "$BASE_REF"
+fi
 
 echo ""
 echo "=== ALL 13 TLA+ SPECS / 50 INVARIANTS FORMALLY VERIFIED (BASE + +1 + 50/50 MUTANTS + 0 ESCAPE HATCHES) ==="

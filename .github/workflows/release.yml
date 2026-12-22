@@ -23,7 +23,7 @@ concurrency:
 
 jobs:
   verify-tla:
-    name: Formal Verification (13 TLA+ Specs / 50 Invariants)
+    name: Formal Verification (16 TLA+ Specs and Z3)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -38,28 +38,12 @@ jobs:
         run: |
           mkdir -p .tools
           curl -fsSL https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar -o .tools/tla2tools.jar
-      - name: Verify All 13 TLA+ Specs with TLC
+          echo "b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7  .tools/tla2tools.jar" | sha256sum -c -
+      - name: Check all model sizes, targeted mutants and source-derived Z3 proofs
         run: |
-          set -euo pipefail
-          for spec in \
-            PartitionLogAndSegmentRoll \
-            IdempotentProducerDedup \
-            ConsumerGroupRebalanceFencing \
-            ConsumerOffsetMonotonicityAndCommit \
-            DeferredPollLifecycle \
-            VsrMetadataConsensusAndSession \
-            AuthJwtPatAndRbacSafety \
-            SegmentBitrotAndCrashRecovery \
-            MultiNodeVsrReplicationAndFailover \
-            AutoElectionAndNodeCatchUp \
-            HotCacheCoherencyAndLogRecovery \
-            VsrQuorumViewChangeAndFencing \
-            DurabilityFsyncAndBackpressure; do
-            echo "=== Checking $spec ==="
-            java -XX:+UseParallelGC -cp .tools/tla2tools.jar tlc2.TLC \
-              -workers auto -cleanup \
-              -config "specs/tla/${spec}.cfg" "specs/tla/${spec}.tla"
-          done
+          sudo apt-get -qq update
+          sudo apt-get -qq install -y --no-install-recommends z3
+          make verify-ci TLA2TOOLS_JAR="$PWD/.tools/tla2tools.jar"
 
   build:
     needs: verify-tla
@@ -85,7 +69,7 @@ jobs:
           persist-credentials: false
       - name: Install SQLite3 headers (Linux)
         if: runner.os == 'Linux'
-        run: sudo apt-get -qq update && sudo apt-get -qq install -y --no-install-recommends libsqlite3-dev
+        run: sudo apt-get -qq update && sudo apt-get -qq install -y --no-install-recommends libsqlite3-dev openssl
       - name: Resolve release tag
         id: ver
         shell: bash

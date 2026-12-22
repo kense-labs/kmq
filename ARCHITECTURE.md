@@ -7,9 +7,9 @@ KMQ is a **100% Pure-K** equivalent implementation of **Apache Iggy (`0.12.1-edg
 ```mermaid
 flowchart TD
     I["Interfaces Layer (src/interfaces/)<br/>http_router.k · binary_router.k · client_sdk.k · cli.k"]
-    A["Application Layer (src/application/)<br/>identity_service.k · topology_service.k · consumer_group_service.k · messaging_service.k · system_service.k"]
+    A["Application Layer (src/application/)<br/>broker_runtime.k · identity_service.k · topology_service.k · consumer_group_service.k · messaging_service.k · system_service.k"]
     D["Domain Layer (src/domain/) — 100% PURE (Zero I/O, SQL, HTTP, OS/FFI)<br/>identity_ctx.k · stream_ctx.k · message_ctx.k · consumer_group_ctx.k · cluster_ctx.k · wire_ctx.k"]
-    F["Infrastructure Layer (src/infrastructure/)<br/>crypto_kmq.k · schema.k · segment_store.k · hot_engine.k · net_transport.k · vsr_replicator.k"]
+    F["Infrastructure Layer (src/infrastructure/)<br/>crypto_kmq.k · schema.k · metadata_store.k · segment_store.k · hot_engine.k · net_transport.k · vsr_replicator.k"]
 
     I --> A
     I --> F
@@ -41,11 +41,27 @@ flowchart TD
 - **Segment Layout (Apache Iggy compatible)**:
   `{data_dir}/streams/{stream_id}/topics/{topic_id}/partitions/{partition_id}/{start_offset:020}.log` & `.index`
 - **24-Byte Sparse Index**: `(offset: u64 LE, timestamp: u64 LE, position: u64 LE)` enabling binary-search offset seeks.
-- **Bitrot & Crash Safety**: Every batch carries `XxHash3_64` header & payload checksums verified on every read; startup runs `recover_segment_tail` to atomically truncate any torn tail and rebuild `.index`.
-- **Encryption-at-Rest (`KMQE1`)**: Optional `KMQE1SEG` authenticated segment framing (SHA-256-CTR + Encrypt-then-MAC HMAC-SHA256); zero plaintext on disk when enabled.
-- **Transport Security**: Pure-K ECDSA P-256 X.509v3 PKI & TLS 1.3 (`kense-labs/k-crypto-tls`) for HTTPS (`:3000`) and TLS VSR.
+- `schema::BrokerStore` owns the SQLite connections and holds an immediate SQLite transaction on a separate `kmq.lock` file before it opens `meta.db`. This prevents two brokers using the same data directory from maintaining competing write buffers. A killed process releases the lock. Keep this file in place while the server runs.
+- `hot_engine` retains pending buffers, index updates and metadata until each step succeeds. A failed flush blocks eviction, snapshot publication and ballot decisions that rely on that checkpoint. The `always` mode syncs the log before atomically replacing its commit marker.
+- Startup verifies active segments against SQLite sizes, message counts and synced lengths. A missing key, failed authentication, invalid frame or loss of checkpointed bytes stops startup. A short uncommitted suffix may be removed. Indexes are derived and can be rebuilt before SQLite publishes segment and partition rows in one transaction. File repair and SQL publication are separate operations, so restart must safely repeat them. Sealed segments are checked on cold reads.
+- Topic quota and roll decisions use the exact encrypted frame that will be stored. Index appends require aligned entries, and the broker retains unflushed entries on error.
+- `metadata_store` checks SQLite binding, execution and affected rows for checkpoint and view updates. Both decoded and direct poll paths use its offset writer. A failed auto-commit returns an error.
+- Idempotent sends stage their producer row in a transaction before log I/O. The broker syncs the frame and commit marker, then commits the row. If commit fails the partition requires recovery. At startup the broker replays producer records beyond the previous checkpoint in the same transaction as the partition metadata. This covers a crash between log sync and SQLite commit.
+- A deletion removes metadata and queues numeric identifiers in `kmq_pending_deletions` within one SQLite transaction. `segment_gc` checks for live references under a writer lock, unlinks the requested files and acknowledges cleanup. Startup and retention retry pending work. Reused partitions must have an unoccupied path. An empty partition creates files on its first append.
+- `broker_runtime` shares node role and replication decisions between the HTTP and binary routers. The CLI opens the store before starting its listeners, and commits startup only after binding the configured sockets in the native reactor. The KBoot reactor binds its own HTTP listener.
+- Optional `KMQE1SEG` framing authenticates encrypted segment data. HTTPS uses TLS 1.3 via `kense-labs/k-crypto-tls` on port 3443 when enabled. The TCP and WebSocket VSR listeners require a protected network.
 
-## 4. Formal Verification (TLA+ / TLC)
+## 4. Formal verification
+
+`make verify-recovery` runs TLC on three models in `specs/recovery/` and translates K and embedded SQL guards into Z3 queries. Every anchored file is checked against `anchors.sha256` before either solver runs. Review changed source and the property correspondence before updating hashes.
+
+The recovery model varies the verified prefix, both checkpoints, authentication, and transaction success independently. It explores 3,210 distinct states for up to four batches. Each of the two invariants and the liveness property has a separate mutant with a required counterexample and an empty TLC queue. `ProducerRecovery` checks a single partition with two producers, a fixed epoch, four attempts and three sequence numbers. Its 1,164 distinct states cover rejected writes, acknowledgements after sync, interrupted commits and replay. Its three invariants and one liveness property each have an independent, fully explored counterexample.
+
+`FileReclamation` explores 5,184 distinct states across three paths, three generations per path and two transient failures. It checks that live files survive, detached files remain scheduled and paths cannot be reused until acknowledgment. Cleanup must finish under weak fairness and bounded failures. All four properties have separate counterexamples with an empty TLC queue.
+
+The three Z3 proofs cover `covers_checkpoint` and `can_grant_view_vote` across their full input widths, and the embedded SQL in `retire_segment_tx` for nonnegative signed 64-bit counts and sizes. Each has three independently checked counterexamples. These results cover the stated guards and bounded models. They do not establish whole-program refinement or physical storage durability.
+
+`make verify-ci` also checks both sizes of the following 13 models, their historical code anchors, the unchanged model files, and 50 exact invariant failures. `make verify` runs the local model-check-design toolchain, including its action and escape-hatch audits.
 
 All 13 specifications under `specs/tla/` are code-anchored to git commits (`127823fb00df` / `dcbbdcecfcc5` / `6eb8862d083b` / `6e91a407e8dc` / `dc9e9b04335c`) via `anchors.sh`, exhaustively verified with deadlock checking enabled at both **Base** and **`+1` Larger** bounds (`model-check-design.sh`), proven non-vacuous via **50/50** planted able-to-fail mutants (`able-to-fail.sh`), and audited for **0 escape hatches** (`escape-hatches.sh`).
 

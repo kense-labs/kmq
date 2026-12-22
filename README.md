@@ -2,9 +2,7 @@
 
 English | [简体中文](README.zh-CN.md) · [Architecture](ARCHITECTURE.md) · [GitHub Actions](https://github.com/kense-labs/kmq/actions/workflows/release.yml) · [Releases](https://github.com/kense-labs/kmq/releases/latest)
 
-**A standalone, single-binary, formally verified Enterprise GA equivalent of Apache Iggy written in 100% Pure K — architected with strict 4-Layer KBoot DDD, zero C shims, zero Rust, and zero OpenSSL.**
-
-> **1.0 MB native binary · 12–20 ms cold boot · 33.5 MB idle RSS · 2.17M+ msg/s TCP poll (5.8× vs `iggy-server --release`) · 11/11 head-to-head benchmark victories · 161/161 (100.00%) full-platform live E2E coverage · 3-Node Quorum-Voted VSR HA + Uncommitted Log Truncation · Bounded Streaming Cold Reader · Configurable `--fsync-mode` · Live TLS 1.3 Cert Hot-Reload · 13 TLA+ Formal Specs (50/50 Invariants, 50/50 Mutants Killed, 0 Escape Hatches)**
+KMQ is a standalone Pure K message broker built on KBoot. Its live suite covers a declared inventory of 161 HTTP, VSR, CLI, engine and transport cases plus three-node failover and encrypted crash recovery. The formal checks include 16 bounded TLA+ models and three source-derived Z3 proofs.
 
 ---
 
@@ -39,9 +37,9 @@ tar xzf "kmq-${TAG}-${PLATFORM}.tar.gz"
 
 ---
 
-## Head-to-Head Performance vs. Apache Iggy (`--release`)
+## Historical comparison with Apache Iggy (`--release`)
 
-Measured back-to-back on Apple Silicon macOS via `make bench` ([bench_vs_iggy.sh](tests/bench_vs_iggy.sh)) against upstream Rust `iggy-server` (`--release`) and `iggy-bench`:
+The figures below are historical Apple Silicon measurements for v0.13.0. Use `make bench-live` for current throughput and latency with a fresh local broker. It checks batch sizes and offsets, compares 11,000 stored messages against SQLite and the segment files, and verifies listener teardown. `make bench` also requires a release build of Apache Iggy at `../iggy` or `IGGY_DIR`.
 
 | Dimension / Workload | `iggy-server` (Rust `--release`) | **`kmq` v0.13.0 (Pure-K `-O2`)** | KMQ Advantage |
 | :--- | :---: | :---: | :---: |
@@ -65,18 +63,33 @@ Measured back-to-back on Apple Silicon macOS via `make bench` ([bench_vs_iggy.sh
 # K 0.8.5 or newer, fetch the pinned dependencies once
 k install --locked
 # Run lockfile check, audit, unit tests, offline locked -O2 build,
-# 161/161 (100%) full-platform E2E + 3-node VSR cluster E2E, and 13-spec TLA+ verification
+# 161/161 (100%) full-platform E2E + 3-node VSR cluster E2E, and TLA+ / Z3 verification
 make all
 
 # Individual targets
+make audit-architecture  # Audit the real tree using the pinned KBoot CLI
 make test          # unit tests across domain, infrastructure, application, interfaces
 make build         # Compile ./build/kmq & ./build/kmq-bench (-O2)
+make bench-live    # Check real VSR throughput and SQLite totals
 make bench         # Reproducible head-to-head benchmark vs upstream iggy-server & iggy-bench
 make e2e           # Live multi-protocol E2E + 3-node quorum-VSR E2E + 100% surface coverage audit
 make e2e-cluster   # Live 3-node VSR replication, follower fencing, quorum auto-failover, catch-up, minority refusal
 make e2e-coverage  # Full-platform surface coverage ledger (52/52 HTTP, 61/61 VSR, 21/21 CLI, 27/27 Enterprise/Chaos = 161/161)
-make verify        # 13 TLA+ specs / 50 invariants (Base + +1 + 50/50 mutants + 0 escape hatches)
+make verify-recovery  # Recovery, producer and file cleanup models with three Z3 proofs
+make verify-ci        # Portable TLC and Z3 suite from CI
+make verify           # Includes local action coverage and escape-hatch checks
 ```
+
+The E2E suite uses curl and an independent OpenSSL 3+ client for mutual TLS. Formal verification requires Java, Python 3, Z3 and `TLA2TOOLS_JAR` pointing to the TLC jar. The CI workflow pins its version and digest. The local `make verify` and `make all` targets also use the model-check-design scripts under `TLA_SKILL`.
+
+### Server settings and recovery
+
+- Use `IGGY_ROOT_USERNAME` and `IGGY_ROOT_PASSWORD` at first boot. The default root option below is for isolated local testing. CLI user creation requires `KMQ_NEW_PASSWORD` or `--new-password`. Set `KMQ_PASSWORD` for CLI login.
+- Set `KMQ_JWT_SECRET` to a random 32–127 byte secret for sessions that must survive restarts. Otherwise the server generates an ephemeral key at each start. Use `KMQ_ENCRYPTION_KEY` for the optional 16–127 byte storage key. Keep the key with your protected backups.
+- Encrypted quotas and segment rolls use the full stored frame size. File deletions are queued in SQLite and retried after a crash. If cleanup fails, preserve the database and log directory together and check storage permissions.
+- Run one server per data directory. If recovery fails, preserve the original files and check the key, permissions, log and commit markers before retrying. Do not delete the lock or marker files. Automatic failover requires a majority and distinct peer IDs and addresses.
+
+For mutual TLS, provision P-256 PEM files `tls/ca.crt`, `tls/server.crt`, and `tls/server.key` under the data directory. Use `--require-client-cert --https-port 3443 --http-port 0 --tcp-port 0 --ws-port 0`. Each client must present a certificate signed by that CA with clientAuth usage and a common name. The HTTP API still requires a JWT.
 
 ### Running the Server & CLI
 
@@ -84,7 +97,7 @@ make verify        # 13 TLA+ specs / 50 invariants (Base + +1 + 50/50 mutants + 
 # Built-in self-diagnostics
 ./build/kmq doctor
 
-# Start multi-protocol broker (strict zero-RPO durability + rate limit + TLS 1.3 hot-reload)
+# Start multi-protocol broker (local test credentials, sync before acknowledgement, TLS 1.3)
 ./build/kmq server \
   --data-dir ./local_data \
   --with-default-root-credentials \
@@ -115,4 +128,4 @@ make verify        # 13 TLA+ specs / 50 invariants (Base + +1 + 50/50 mutants + 
 - **`kboot_queue`**: An **in-process SQLite background Job Queue & Cron Scheduler** (Sidekiq/Celery/River model) for single-consumer point-to-point tasks inside a KBoot service (leases, retries/backoff, DLQ, job chains, `@Scheduled` cron).
 - **`kmq`**: A **standalone multi-protocol persistent Event Streaming Broker** (Kafka/Redpanda/Iggy model) for decoupled pub/sub streaming, partitioned append-only segment logs, historical offset/timestamp replay, multiple independent Consumer Groups with cooperative rebalancing, deferred long-polling, idempotent producers, quorum-voted VSR clustering, and multi-tenant RBAC/JWT/PAT isolation.
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for the full 4-Layer DDD design and 13-spec TLA+ formal verification matrix.
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the full 4-Layer DDD design and the TLA+ and Z3 verification scope.

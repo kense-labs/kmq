@@ -6,6 +6,7 @@ trap 'rm -rf "$work"' EXIT
 
 case "$PLATFORM" in
   macos-arm64)
+    export PATH="$(brew --prefix openssl@3)/bin:$PATH"
     target=macos-arm64-core
     digest=08dde9e040447171f2d3bdc4cbd449c7f700de3eaab607868d45339b2facbe70
     ;;
