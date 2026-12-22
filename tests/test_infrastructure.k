@@ -350,6 +350,11 @@ fn test_checkpoint_retries_pending_writes_and_rolls_back_failed_rolls() {
     assert(!hot_engine::flush_all(db));
     assert(stat_size(lp[..], false) == batch.len * 2);
     assert(delete_dir(ip[..]));
+    // A torn index entry cannot be the base of another append. Keep the
+    // pending pair intact until recovery (simulated here by restoring it).
+    assert(write_file(ip[..], "partial"));
+    assert(!hot_engine::flush_all(db));
+    assert(stat_size(ip[..], false) == 7 && delete_file(ip[..]));
     assert(!kboot_ddd::is_err(kboot_orm::db_exec(db,
         "CREATE TRIGGER reject_checkpoint BEFORE UPDATE ON kmq_partitions BEGIN SELECT RAISE(ABORT,'checkpoint'); END")));
     assert(!hot_engine::flush_all(db));
@@ -381,6 +386,48 @@ fn test_checkpoint_retries_pending_writes_and_rolls_back_failed_rolls() {
     assert(hot_engine::flush_all(db));
     assert(hot_engine::slot_next_base_offset(slot) == 3);
     assert(kboot_ddd::is_err(hot_engine::append_placed_batch(db, tmp[..], slot, 2, 1, 1000, batch[..], no_enc, written)));
+}
+
+fn test_encrypted_frame_size_controls_quota_and_roll() {
+    var uid: u8[>..] = [];
+    kboot_ddd::uuid_v4(uid);
+    let tmp = str("/tmp/kmq-encrypted-size-", uid[..]);
+    assert(segment_store::mkdir_p(tmp[..]));
+    defer segment_store::rm_rf(tmp[..]);
+    var db, oerr = kboot_orm::db_open_sqlite(str(tmp[..], "/meta.db")[..]);
+    assert(!kboot_ddd::is_err(oerr));
+    defer kboot_orm::db_close(db);
+    assert(!kboot_ddd::is_err(schema::migrate_all(db)));
+    assert(!kboot_ddd::is_err(kboot_orm::db_exec(db,
+        "INSERT INTO kmq_partitions (stream_id,topic_id,partition_id,created_at_us) VALUES (7,8,0,1)")));
+    defer hot_engine::invalidate_partition(7, 8, 0);
+    let enc = crypto_kmq::EncryptionConfig { enabled: true, key: "kmq-test-encrypted-size", key_id: "active" };
+    var topic = stream_ctx::TopicAggregate { stream_id: 7, topic_id: 8, partitions_count: 1, .. };
+    var msgs = message_ctx::MessageList { .. };
+    message_ctx::msg_list_push(msgs, 0, 1000, 1000, 0, 1, 0, "encrypted", "");
+    var batch: u8[>..] = [];
+    assert(!kboot_ddd::is_err(message_ctx::build_canonical_batch(0, 0, 1000, 0, 0, 0, 0, msgs, batch)));
+    var env: u8[>..] = [];
+    assert(!kboot_ddd::is_err(crypto_kmq::encrypt_envelope(enc.key[..], enc.key_id[..], batch[..], env)));
+    let frame_size = (env.len + 16) as u64;
+    topic.max_topic_size = frame_size - 1;
+    topic.segment_max_bytes = frame_size * 2 - 1;
+    let slot = hot_engine::load_or_get_partition(db, tmp[..], topic, 0);
+    assert(slot >= 0);
+    var written: u64 = 0;
+    assert(kboot_ddd::is_err(hot_engine::append_placed_batch(db, tmp[..], slot, 0, 1, 1000, batch[..], enc, written)));
+    assert(written == 0 && hot_engine::slot_next_base_offset(slot) == 0);
+    for i in 2 {
+        topic.max_topic_size = frame_size * ((i + 1) as u64);
+        assert(hot_engine::load_or_get_partition(db, tmp[..], topic, 0) == slot);
+        batch.clear();
+        assert(!kboot_ddd::is_err(message_ctx::build_canonical_batch(0, i as u64, 1000, 0, 0, 0, 0, msgs, batch)));
+        assert(!kboot_ddd::is_err(hot_engine::append_placed_batch(db, tmp[..], slot, i as u64, 1, 1000, batch[..], enc, written)));
+        assert(written == frame_size && hot_engine::flush_all(db));
+        var lp: u8[>..] = []; var ip: u8[>..] = [];
+        segment_store::segment_paths(tmp[..], 7, 8, 0, i as u64, lp, ip);
+        assert(stat_size(lp[..], false) == (frame_size as i64) && stat_size(ip[..], false) == 24);
+    }
 }
 
 fn test_http_framing_rejects_incomplete_or_ambiguous_input() {

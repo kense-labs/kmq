@@ -190,6 +190,30 @@ fn rollback_append(path: const u8[:], expected_size: u64, data: const u8[:]) {
     }
 }
 
+// The quota, roll policy and disk append must use the same framed bytes.
+fn encrypt_frame(batch: const u8[:], enc: const crypto_kmq::EncryptionConfig&,
+                 frame: u8[>..]&) -> kboot_ddd::DomainError {
+    frame.clear();
+    var env: u8[>..] = [];
+    let err = crypto_kmq::encrypt_envelope(enc.key[..], enc.key_id[..], batch, env);
+    if kboot_ddd::is_err(err) { return err; }
+    frame.append(ENC_SEG_MAGIC);
+    binary::write_u64le(frame, env.len as u64);
+    frame.append(env[..]);
+    return kboot_ddd::ok_err();
+}
+
+// Return the original index size for callers rolling back a paired log write.
+fn append_index(path: const u8[:], entries: const u8[:]) -> u64, bool {
+    let size = stat_size(path, false);
+    let pos: u64 = if size > 0 { size as u64 } else { 0 };
+    if pos % (stream_ctx::INDEX_ENTRY_SIZE as u64) != 0 ||
+       entries.len == 0 || entries.len % stream_ctx::INDEX_ENTRY_SIZE != 0 {
+        return pos, false;
+    }
+    return pos, append_log(path, pos, entries, false, 0);
+}
+
 // Append a canonical batch to segment .log + 24-byte sparse index entry to .index.
 // Anchored in SegmentBitrotAndCrashRecovery.tla (`NoPlaintextWhenEncryptionEnabled`, `CommittedBatchDurable`).
 fn append_batch(data_dir: const u8[:], stream_id: u32, topic_id: u32, partition_id: u32,
@@ -205,12 +229,8 @@ fn append_batch(data_dir: const u8[:], stream_id: u32, topic_id: u32, partition_
 
     var to_write: u8[>..] = [];
     if enc.enabled {
-        var env: u8[>..] = [];
-        let eerr = crypto_kmq::encrypt_envelope(enc.key[..], enc.key_id[..], batch_bytes, env);
+        let eerr = encrypt_frame(batch_bytes, enc, to_write);
         if kboot_ddd::is_err(eerr) { return eerr; }
-        to_write.append(ENC_SEG_MAGIC);
-        binary::write_u64le(to_write, env.len as u64);
-        to_write.append(env[..]);
     } else {
         to_write.append(batch_bytes);
     }
@@ -224,10 +244,8 @@ fn append_batch(data_dir: const u8[:], stream_id: u32, topic_id: u32, partition_
     stream_ctx::encode_index_entry(ie, idx_bytes);
     // Publish the derived index first. A crash between writes is repaired
     // by reconcile_segment, and a failed index write cannot orphan a log.
-    let old_len = stat_size(ip[..], false);
-    let idx_pos: u64 = if old_len > 0 { old_len as u64 } else { 0 };
-    if idx_pos % (stream_ctx::INDEX_ENTRY_SIZE as u64) != 0 ||
-       !append_log(ip[..], idx_pos, idx_bytes[..], false, 0) {
+    let idx_pos, index_ok = append_index(ip[..], idx_bytes[..]);
+    if !index_ok {
         return identity_ctx::err_iggy(identity_ctx::ERR_CANNOT_APPEND_MESSAGE, "failed appending to segment .index");
     }
     if !append_log(lp[..], current_log_pos, to_write[..], fsync_durable, base_offset) {

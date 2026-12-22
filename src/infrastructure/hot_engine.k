@@ -10,7 +10,6 @@ namespace hot_engine;
 import std;
 import os;
 import ffi;
-import binary;
 import base64;
 import kboot_ddd;
 import kboot_orm;
@@ -635,7 +634,8 @@ fn flush_slot_idx(slot: i64) -> bool {
     if slot < 0 || slot >= MAX_HOT_PARTITIONS { return false; }
     if !g_hot_parts[slot].active || !g_hot_parts[slot].dirty_idx { return true; }
     if g_hot_parts[slot].pending_idx.len > 0 {
-        if !append_file(g_hot_parts[slot].idx_path[..], g_hot_parts[slot].pending_idx[..]) { return false; }
+        let _, index_ok = segment_store::append_index(g_hot_parts[slot].idx_path[..], g_hot_parts[slot].pending_idx[..]);
+        if !index_ok { return false; }
         g_hot_parts[slot].pending_idx = "";
     }
     g_hot_parts[slot].dirty_idx = false;
@@ -919,8 +919,7 @@ fn live_topic_size_bytes(db: const kboot_orm::Db&, stream_id: u32, topic_id: u32
     return n as u64, true;
 }
 
-// Write-through append of an ALREADY-stamped canonical placed batch to `.log` + hot batch slab.
-// Immediate `.log` write guarantees zero data loss on crash + zero plaintext when encrypted.
+// Append a placed batch, coalescing only eligible non-durable plain writes.
 // Anchored in HotCacheCoherencyAndLogRecovery.tla (`HotReadMatchesCommittedLog`, `CrashLogRecoveryRebuildsMetadata`).
 fn append_placed_batch(db: const kboot_orm::Db&, data_dir: const u8[:], slot: i64,
                        base_offset: u64, msg_cnt: u32, now_us: u64,
@@ -942,18 +941,25 @@ fn append_placed_batch(db: const kboot_orm::Db&, data_dir: const u8[:], slot: i6
        msg_cnt == 0 || base_offset != slot_next_base_offset(slot) {
         return identity_ctx::err_iggy(identity_ctx::ERR_CANNOT_APPEND_MESSAGE, "stale append offset or empty batch");
     }
+    var to_write: u8[>..] = [];
+    if enc.enabled {
+        let eerr = segment_store::encrypt_frame(batch_bytes, enc, to_write);
+        if kboot_ddd::is_err(eerr) { return eerr; }
+    }
+    let frame_size = if enc.enabled { to_write.len as u64 } else { batch_bytes.len as u64 };
     if g_hot_parts[slot].max_topic_size > 0 {
         let cur_topic_sz, complete = live_topic_size_bytes(db, g_hot_parts[slot].stream_id, g_hot_parts[slot].topic_id);
         if !complete {
             return identity_ctx::err_iggy(identity_ctx::ERR_CANNOT_APPEND_MESSAGE, "cannot verify topic quota");
         }
-        if cur_topic_sz + (batch_bytes.len as u64) > g_hot_parts[slot].max_topic_size {
+        let quota = g_hot_parts[slot].max_topic_size;
+        if cur_topic_sz > quota || frame_size > quota - cur_topic_sz {
             return identity_ctx::err_iggy(identity_ctx::ERR_MAX_TOPIC_SIZE_EXCEEDED, "max_topic_size exceeded");
         }
     }
 
     // Roll segment if active segment would exceed seg_max_bytes
-    if stream_ctx::should_roll_segment(g_hot_parts[slot].active_seg_size, batch_bytes.len as u64, g_hot_parts[slot].seg_max_bytes) {
+    if stream_ctx::should_roll_segment(g_hot_parts[slot].active_seg_size, frame_size, g_hot_parts[slot].seg_max_bytes) {
         if (g_wbuf_slot == slot && !flush_log_buf()) || !flush_slot_idx(slot) {
             return identity_ctx::err_iggy(identity_ctx::ERR_CANNOT_APPEND_MESSAGE, "failed flushing before segment roll");
         }
@@ -1027,13 +1033,6 @@ fn append_placed_batch(db: const kboot_orm::Db&, data_dir: const u8[:], slot: i6
                 return identity_ctx::err_iggy(identity_ctx::ERR_CANNOT_APPEND_MESSAGE, "failed flushing segment .log before encrypted write");
             }
         }
-        var env: u8[>..] = [];
-        let eerr = crypto_kmq::encrypt_envelope(enc.key[..], enc.key_id[..], batch_bytes, env);
-        if kboot_ddd::is_err(eerr) { return eerr; }
-        var to_write: u8[>..] = [];
-        to_write.append(segment_store::ENC_SEG_MAGIC);
-        binary::write_u64le(to_write, env.len as u64);
-        to_write.append(env[..]);
         if !segment_store::append_log(g_hot_parts[slot].log_path[..], log_pos, to_write[..], imm_fsync, base_offset + msg_cnt - 1) {
             return identity_ctx::err_iggy(identity_ctx::ERR_CANNOT_APPEND_MESSAGE, "failed writing segment or durability marker");
         }
