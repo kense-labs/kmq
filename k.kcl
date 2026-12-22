@@ -5,18 +5,22 @@ package {
 }
 
 dependencies {
-    kboot = { path = "../kboot/packages/kboot" }
-    kboot_ddd = { path = "../kboot/packages/kboot-ddd" }
-    kboot_config = { path = "../kboot/packages/kboot-config" }
-    kboot_auth = { path = "../kboot/packages/kboot-auth" }
-    kboot_http = { path = "../kboot/packages/kboot-http" }
-    kboot_orm = { path = "../kboot/packages/kboot-orm" }
+    kboot = { git = "kense-labs/kboot" ref = "main" }
+    kboot_ddd = { git = "kense-labs/kboot-ddd" ref = "main" }
+    kboot_config = { git = "kense-labs/kboot-config" ref = "main" }
+    kboot_auth = { git = "kense-labs/kboot-auth" ref = "main" }
+    kboot_http = { git = "kense-labs/kboot-http" ref = "main" }
+    kboot_orm = { git = "kense-labs/kboot-orm" ref = "main" }
     kcli = { git = "kense-labs/kcli" ref = "main" }
     crypto_tls = { git = "kense-labs/k-crypto-tls" ref = "main" }
+}
+
+dev_dependencies {
+    kboot_cli = { git = "kense-labs/kboot-cli" ref = "main" }
 }
 
 test {
     directory = "tests"
 }
 
-toolchain { version = ">=0.8.3" }
+toolchain { version = ">=0.8.5" }

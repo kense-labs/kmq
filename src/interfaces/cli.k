@@ -11,9 +11,10 @@ import net;
 import channel;
 import binary;
 import kboot;
+import kboot_auth;
 import kboot_ddd;
 import kboot_http;
-import kboot_orm;
+import src.application.broker_runtime;
 import kcli;
 
 fn cli_get(inv: const kcli::Invocation&, flag_idx: i64) -> const u8[:] {
@@ -38,6 +39,7 @@ import src.domain.wire_ctx;
 import src.infrastructure.crypto_kmq;
 import src.infrastructure.schema;
 import src.infrastructure.segment_store;
+import src.infrastructure.segment_gc;
 import src.infrastructure.hot_engine;
 import src.infrastructure.net_transport;
 import src.infrastructure.vsr_replicator;
@@ -49,7 +51,7 @@ import src.interfaces.http_router;
 import src.interfaces.binary_router;
 import src.interfaces.client_sdk;
 
-let VERSION: const u8[:] = "v0.13.0-kmq (100% Pure-K Enterprise GA Equivalent of Apache Iggy · 4-Layer KBoot DDD · Hot Zero-Copy Engine · Quorum VSR + TCP/WS + HTTP REST + Hot-Reload TLS 1.3 · 13 TLA+ Specs)";
+let VERSION: const u8[:] = "v0.13.0-kmq (Pure K, KBoot DDD, VSR over TCP and WebSocket, HTTP REST, TLS 1.3 HTTPS)";
 
 // Command indices
 let CMD_ROOT: i64           = 0;
@@ -112,7 +114,8 @@ let F_HEARTBEAT_MS: i64   = 26;
 let F_FSYNC_MODE: i64     = 27;
 let F_RATE_LIMIT_RPS: i64 = 28;
 let F_MAX_BATCH_BYTES: i64 = 29;
-let F_REQUIRE_MTLS: i64 = 30;
+
+let F_REQUIRE_CLIENT_CERT: i64 = 30;
 
 let CLI_FLAGS: const kcli::FlagSpec[31] = [
     kcli::FlagSpec { name: "data-dir", short: 'd', kind: kcli::KIND_TEXT, value_name: "DIR", default_value: "./local_data", has_default: true, inherit: true, summary: "Data root directory (streams/, meta.db, tls/)", .. },
@@ -123,10 +126,10 @@ let CLI_FLAGS: const kcli::FlagSpec[31] = [
     kcli::FlagSpec { command: CMD_SERVER, name: "ws-port", kind: kcli::KIND_INTEGER, value_name: "PORT", default_value: "8092", has_default: true, summary: "WebSocket 256B VSR binary protocol port (0 to disable)", .. },
     kcli::FlagSpec { command: CMD_SERVER, name: "enable-tls", summary: "Enable Pure-K ECDSA P-256 TLS 1.3 HTTPS listener", .. },
     kcli::FlagSpec { command: CMD_SERVER, name: "with-default-root-credentials", summary: "Create default root user (iggy/iggy) on first boot", .. },
-    kcli::FlagSpec { command: CMD_SERVER, name: "jwt-secret", kind: kcli::KIND_TEXT, value_name: "SECRET", default_value: "kmq-default-hs256-jwt-secret-key!", has_default: true, summary: "HS256 JWT signing secret", .. },
-    kcli::FlagSpec { command: CMD_SERVER, name: "encryption-key", kind: kcli::KIND_TEXT, value_name: "KEY", default_value: "", has_default: true, summary: "Optional encryption-at-rest master key (>= 16 bytes)", .. },
+    kcli::FlagSpec { command: CMD_SERVER, name: "jwt-secret", kind: kcli::KIND_TEXT, value_name: "SECRET", env_var: "KMQ_JWT_SECRET", sensitive: true, summary: "HS256 signing key (32 to 127 bytes, random per boot if omitted)", .. },
+    kcli::FlagSpec { command: CMD_SERVER, name: "encryption-key", kind: kcli::KIND_TEXT, value_name: "KEY", env_var: "KMQ_ENCRYPTION_KEY", sensitive: true, summary: "Optional encryption-at-rest master key (16 to 127 bytes)", .. },
     kcli::FlagSpec { name: "username", short: 'u', kind: kcli::KIND_TEXT, value_name: "USER", default_value: "iggy", has_default: true, inherit: true, summary: "CLI login username", .. },
-    kcli::FlagSpec { name: "password", short: 'p', kind: kcli::KIND_TEXT, value_name: "PASS", default_value: "iggy", has_default: true, inherit: true, summary: "CLI login password", .. },
+    kcli::FlagSpec { name: "password", short: 'p', kind: kcli::KIND_TEXT, value_name: "PASS", default_value: "iggy", has_default: true, inherit: true, env_var: "KMQ_PASSWORD", sensitive: true, summary: "CLI login password", .. },
     kcli::FlagSpec { name: "name", kind: kcli::KIND_TEXT, value_name: "NAME", inherit: true, summary: "Resource name (stream, topic, user, or cg)", .. },
     kcli::FlagSpec { name: "stream", short: 's', kind: kcli::KIND_TEXT, value_name: "ID", inherit: true, summary: "Stream numeric ID or name", .. },
     kcli::FlagSpec { name: "topic", short: 't', kind: kcli::KIND_TEXT, value_name: "ID", inherit: true, summary: "Topic numeric ID or name", .. },
@@ -139,19 +142,18 @@ let CLI_FLAGS: const kcli::FlagSpec[31] = [
     kcli::FlagSpec { command: CMD_SERVER, name: "role", kind: kcli::KIND_TEXT, value_name: "ROLE", default_value: "leader", has_default: true, summary: "Initial cluster role: leader or follower", .. },
     kcli::FlagSpec { command: CMD_SERVER, name: "peers", kind: kcli::KIND_TEXT, value_name: "LIST", default_value: "", has_default: true, summary: "Peer TCP endpoints: id=host:port,...", .. },
     kcli::FlagSpec { command: CMD_SERVER, name: "quorum", kind: kcli::KIND_INTEGER, value_name: "N", default_value: "1", has_default: true, summary: "Required write quorum including primary", .. },
-    kcli::FlagSpec { command: CMD_USER_CREATE, name: "new-password", kind: kcli::KIND_TEXT, value_name: "PASS", default_value: "secret123", has_default: true, summary: "Password for newly created user", .. },
+    kcli::FlagSpec { command: CMD_USER_CREATE, name: "new-password", kind: kcli::KIND_TEXT, value_name: "PASS", env_var: "KMQ_NEW_PASSWORD", sensitive: true, required: true, summary: "Password for newly created user", .. },
     kcli::FlagSpec { command: CMD_SERVER, name: "auto-failover", summary: "Enable automatic quorum-voted VSR failover & returning-node catch-up", .. },
     kcli::FlagSpec { command: CMD_SERVER, name: "heartbeat-ms", kind: kcli::KIND_INTEGER, value_name: "MS", default_value: "250", has_default: true, summary: "Cluster heartbeat & catch-up interval in milliseconds", .. },
     kcli::FlagSpec { command: CMD_SERVER, name: "fsync-mode", kind: kcli::KIND_TEXT, value_name: "MODE", default_value: "os", has_default: true, summary: "Durability fsync mode: os (default), interval, or always", .. },
     kcli::FlagSpec { command: CMD_SERVER, name: "rate-limit-rps", kind: kcli::KIND_INTEGER, value_name: "RPS", default_value: "0", has_default: true, summary: "Optional server-wide request rate limit per second (0 = unlimited)", .. },
     kcli::FlagSpec { command: CMD_SERVER, name: "max-batch-bytes", kind: kcli::KIND_INTEGER, value_name: "BYTES", default_value: "0", has_default: true, summary: "Optional max produce batch payload bytes (0 = default 64 MiB)", .. },
-    kcli::FlagSpec { command: CMD_SERVER, name: "require-mtls", summary: "Require TLS 1.3 client identity and disable all plaintext entry points", .. },
+    kcli::FlagSpec { command: CMD_SERVER, name: "require-client-cert", summary: "Require a verified TLS client certificate with a common name (HTTPS only)", .. },
 ];
 
 // Global immutable server context, DB handle, deferred poll slot state, and hot-reloadable TLS PKI buffers
-var g_require_mtls: bool = false;
-var g_srv_ctx: http_router::ServerCtx = http_router::ServerCtx { .. };
-var g_srv_db: kboot_orm::Db = kboot_orm::Db { .. };
+var g_srv_ctx: broker_runtime::ServerCtx = broker_runtime::ServerCtx { .. };
+var g_srv_db: schema::BrokerStore = schema::BrokerStore { .. };
 var g_defer_specs: binary_router::DeferredPollSpec[256] = [binary_router::DeferredPollSpec { .. }; 256];
 var g_defer_sess: binary_router::BinarySession[256] = [binary_router::BinarySession { .. }; 256];
 var g_tls_dir: u8[..255] = "";
@@ -224,8 +226,13 @@ async fn tls_write_chunked_async(fd: i64, ch: crypto_tls::Channel&, data: const 
     return true;
 }
 
-fn process_http_frame(db: const kboot_orm::Db&, rbuf: u8[>..]&, wbuf: u8[>..]&,
-                      req: kboot_http::Request&, resp: kboot_http::Response&, want_close: bool&) -> i32 {
+fn framing_error(code: i32) -> const u8[:] {
+    if code == -2 { return "HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"; }
+    return "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+}
+
+fn process_http_frame(db: const schema::BrokerStore&, rbuf: u8[>..]&, wbuf: u8[>..]&,
+                      req: kboot_http::RequestSync&, resp: kboot_http::ResponseSync&, want_close: bool&) -> i32 {
     let parsed = net_transport::try_parse_http_request(rbuf, req, want_close);
     if parsed <= 0 { return parsed; }
     resp.status = 200;
@@ -246,8 +253,8 @@ async fn handle_http_conn(fd: i64) {
     let _ = net::raw_set_nonblock((fd - 1) as! u64, true);
     var rbuf: u8[>..] = [];
     var wbuf: u8[>..] = [];
-    var req = kboot_http::Request { .. };
-    var resp = kboot_http::Response { .. };
+    var req = kboot_http::RequestSync { .. };
+    var resp = kboot_http::ResponseSync { .. };
     while !is_cancelled() {
         var want_close = false;
         var parsed = process_http_frame(g_srv_db, rbuf, wbuf, req, resp, want_close);
@@ -260,7 +267,7 @@ async fn handle_http_conn(fd: i64) {
             parsed = process_http_frame(g_srv_db, rbuf, wbuf, req, resp, want_close);
         }
         if parsed < 0 {
-            let _ = await net::write_async(fd, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", 5000);
+            let _ = await net::write_async(fd, framing_error(parsed), 5000);
             return;
         }
         let sent = try_write_hot(fd, wbuf[..]);
@@ -289,7 +296,7 @@ fn try_hot_reload_tls_pki() {
     if mt <= 0 || mt == g_tls_cert_mtime { return; }
     var nca: u8[>..] = []; var nsrv: u8[>..] = []; var nkey: u8[>..] = [];
     if net_transport::load_pki_der(g_tls_dir[..], nca, nsrv, nkey) &&
-       (!g_require_mtls || nca.len > 0) && nca.len <= 4095 && nsrv.len > 0 && nsrv.len <= 4095 && nkey.len > 0 && nkey.len <= 4095 {
+       (!g_srv_ctx.require_client_cert || nca.len > 0) && nca.len <= 4095 && nsrv.len > 0 && nsrv.len <= 4095 && nkey.len > 0 && nkey.len <= 4095 {
         g_tls_ca_der = kboot_ddd::clip(nca[..], 4095);
         g_tls_srv_der = kboot_ddd::clip(nsrv[..], 4095);
         g_tls_srv_key = kboot_ddd::clip(nkey[..], 4095);
@@ -312,11 +319,15 @@ async fn handle_tls_conn(fd: i64) {
     if !(await crypto_tls::tls13_server_handshake_async(fd, l_srv[..], l_key[..], l_ca[..], ch, cli_cn, cli_org, 10000)) {
         return;
     }
-    // Anonymous handshakes must never reach the HTTP parser in strict mode.
-    if g_require_mtls && cli_cn.len == 0 { return; }
+    // The TLS library only returns a client identity after a verified
+    // CertificateVerify. Enforce its presence before reading HTTP bytes.
+    if g_srv_ctx.require_client_cert && cli_cn.len == 0 {
+        await crypto_tls::shutdown_async(fd, ch, 2000);
+        return;
+    }
     var rbuf: u8[>..] = []; var wbuf: u8[>..] = [];
-    var req = kboot_http::Request { .. };
-    var resp = kboot_http::Response { .. };
+    var req = kboot_http::RequestSync { .. };
+    var resp = kboot_http::ResponseSync { .. };
     while !is_cancelled() {
         var want_close = false;
         var parsed = process_http_frame(g_srv_db, rbuf, wbuf, req, resp, want_close);
@@ -324,7 +335,10 @@ async fn handle_tls_conn(fd: i64) {
             if !(await crypto_tls::receive_app_async(fd, ch, rbuf, 30000)) { return; }
             parsed = process_http_frame(g_srv_db, rbuf, wbuf, req, resp, want_close);
         }
-        if parsed < 0 { break; }
+        if parsed < 0 {
+            let _ = await tls_write_chunked_async(fd, ch, framing_error(parsed));
+            break;
+        }
         if !(await tls_write_chunked_async(fd, ch, wbuf[..])) { break; }
         if want_close || is_cancelled() { break; }
     }
@@ -332,12 +346,12 @@ async fn handle_tls_conn(fd: i64) {
 }
 
 // Sync helper called from async deferred wait loop
-fn probe_deferred_slot(db: const kboot_orm::Db&, slot: i64) -> bool {
+fn probe_deferred_slot(db: const schema::BrokerStore&, slot: i64) -> bool {
     if slot < 0 || slot >= 256 { return true; }
     var pr = messaging_service::PollResult { .. };
     var probe = message_ctx::MessageList { .. };
     let now_us: u64 = (kboot_ddd::now_ms() as! u64) * 1000;
-    let perr = messaging_service::qry_poll_messages(db, g_srv_ctx.data_dir[..], g_srv_ctx.enc,
+    let perr = messaging_service::qry_poll_messages(db.connection, g_srv_ctx.data_dir[..], g_srv_ctx.enc,
         g_defer_specs[slot].consumer, g_defer_sess[slot].client_id,
         g_defer_specs[slot].req_hdr.owner_generation as! u32,
         g_defer_specs[slot].stream_id, g_defer_specs[slot].topic_id,
@@ -374,13 +388,13 @@ async fn wait_deferred_slot_async(slot: i64, wait_ms: i64) -> bool {
     return cancelled;
 }
 
-fn finish_deferred_slot(db: const kboot_orm::Db&, slot: i64, cancelled: bool, out_frame: u8[>..]&) {
+fn finish_deferred_slot(db: const schema::BrokerStore&, slot: i64, cancelled: bool, out_frame: u8[>..]&) {
     if slot < 0 || slot >= 256 { return; }
     binary_router::finish_deferred_poll(g_srv_ctx, db, g_defer_sess[slot], g_defer_specs[slot], cancelled, out_frame);
     g_defer_specs[slot] = binary_router::DeferredPollSpec { .. };
 }
 
-fn dispatch_vsr_step(db: const kboot_orm::Db&, sess: binary_router::BinarySession&,
+fn dispatch_vsr_step(db: const schema::BrokerStore&, sess: binary_router::BinarySession&,
                      rbuf: u8[>..]&, rpos: i64&, wbuf: u8[>..]&, defer_slot: i64&, defer_wait_ms: i64&) -> i32 {
     defer_slot = -1;
     defer_wait_ms = 0;
@@ -400,19 +414,24 @@ fn dispatch_vsr_step(db: const kboot_orm::Db&, sess: binary_router::BinarySessio
     return 1;
 }
 
+fn disconnect_session(client_id: u32) {
+    if client_id > 0 {
+        if !system_service::cmd_disconnect_client(g_srv_db.connection, client_id, (kboot_ddd::now_ms() as! u64) * 1000) {
+            write_stderr("kmq: deferred disconnected client cleanup\n");
+        }
+    }
+}
+
 async fn handle_tcp_vsr_conn(fd: i64) {
     hot_engine::conn_opened();
     defer hot_engine::conn_closed();
     defer net::close(fd);
     let _ = net::raw_set_nodelay((fd - 1) as! u64, true);
     let _ = net::raw_set_nonblock((fd - 1) as! u64, true);
-    var sess = binary_router::BinarySession { transport: cluster_ctx::TRANSPORT_TCP, .. };
-    defer if sess.client_id > 0 {
-        system_service::cmd_disconnect_client(g_srv_db, sess.client_id, (kboot_ddd::now_ms() as! u64) * 1000);
-    };
     var rbuf: u8[>..] = [];
     var rpos: i64 = 0;
     var wbuf: u8[>..] = [];
+    var sess = binary_router::BinarySession { transport: cluster_ctx::TRANSPORT_TCP, .. };
     while !is_cancelled() {
         var dslot: i64 = -1; var dwait: i64 = 0;
         var rc = dispatch_vsr_step(g_srv_db, sess, rbuf, rpos, wbuf, dslot, dwait);
@@ -421,23 +440,24 @@ async fn handle_tcp_vsr_conn(fd: i64) {
             if n == -2 {
                 n = await net::read_async(fd, rbuf, 1048576, 60000);
             }
-            if n <= 0 { return; }
+            if n <= 0 { rc = -1; break; }
             rc = dispatch_vsr_step(g_srv_db, sess, rbuf, rpos, wbuf, dslot, dwait);
         }
-        if rc < 0 { return; }
+        if rc < 0 { break; }
         if dslot >= 0 {
             let cancelled = await wait_deferred_slot_async(dslot, dwait);
             finish_deferred_slot(g_srv_db, dslot, cancelled, wbuf);
         }
         if wbuf.len > 0 {
             let sent = try_write_hot(fd, wbuf[..]);
-            if sent < 0 { return; }
+            if sent < 0 { break; }
             if sent < wbuf.len {
-                if !(await write_chunked_async(fd, wbuf[sent..], 30000)) { return; }
+                if !(await write_chunked_async(fd, wbuf[sent..], 30000)) { break; }
             }
         }
-        if sess.evicted { return; }
+        if sess.evicted { break; }
     }
+    disconnect_session(sess.client_id);
 }
 
 async fn handle_ws_vsr_conn(fd: i64) {
@@ -457,26 +477,24 @@ async fn handle_ws_vsr_conn(fd: i64) {
     if hs != 1 { return; }
     if !(await write_chunked_async(fd, hs_resp[..], 10000)) { return; }
 
-    var sess = binary_router::BinarySession { transport: cluster_ctx::TRANSPORT_WS, .. };
-    defer if sess.client_id > 0 {
-        system_service::cmd_disconnect_client(g_srv_db, sess.client_id, (kboot_ddd::now_ms() as! u64) * 1000);
-    };
     var payload: u8[>..] = [];
     var reply_raw: u8[>..] = [];
     var ws_out: u8[>..] = [];
+    var sess = binary_router::BinarySession { transport: cluster_ctx::TRANSPORT_WS, .. };
     while !is_cancelled() {
         var op: u8 = 0;
         var fr = net_transport::try_decode_ws_frame(rbuf, op, payload);
         while fr == 0 {
             let n = await net::read_async(fd, rbuf, 65536, 60000);
-            if n <= 0 { return; }
+            if n <= 0 { break; }
             fr = net_transport::try_decode_ws_frame(rbuf, op, payload);
         }
+        if fr == 0 { break; }
         if fr < 0 || op == net_transport::WS_OP_CLOSE {
             ws_out.clear();
             net_transport::encode_ws_frame(net_transport::WS_OP_CLOSE, "", ws_out);
             let _ = await write_chunked_async(fd, ws_out[..], 5000);
-            return;
+            break;
         }
         if op == net_transport::WS_OP_PING {
             ws_out.clear();
@@ -487,17 +505,18 @@ async fn handle_ws_vsr_conn(fd: i64) {
         if op == net_transport::WS_OP_BINARY && payload.len >= wire_ctx::VSR_HEADER_SIZE {
             var dslot: i64 = -1; var dwait: i64 = 0; var ws_rpos: i64 = 0;
             let rc = dispatch_vsr_step(g_srv_db, sess, payload, ws_rpos, reply_raw, dslot, dwait);
-            if rc != 1 { return; }
+            if rc != 1 { break; }
             if dslot >= 0 {
                 let cancelled = await wait_deferred_slot_async(dslot, dwait);
                 finish_deferred_slot(g_srv_db, dslot, cancelled, reply_raw);
             }
             ws_out.clear();
             net_transport::encode_ws_frame(net_transport::WS_OP_BINARY, reply_raw[..], ws_out);
-            if !(await write_chunked_async(fd, ws_out[..], 30000)) { return; }
-            if sess.evicted { return; }
+            if !(await write_chunked_async(fd, ws_out[..], 30000)) { break; }
+            if sess.evicted { break; }
         }
     }
+    disconnect_session(sess.client_id);
 }
 
 async fn accept_loop(listen_fd: i64, ch: channel::Channel<i64>) {
@@ -555,13 +574,18 @@ fn cleaner_step(tick: i64&) {
         try_hot_reload_tls_pki();
     }
     if tick % 40 == 0 {
-        hot_engine::flush_all(g_srv_db);
+        hot_engine::flush_all(g_srv_db.connection);
     }
     if tick >= 100 {
         tick = 0;
         let now_us: u64 = (kboot_ddd::now_ms() as! u64) * 1000;
-        let _ = identity_service::cmd_sweep_expired_pats(g_srv_db, now_us);
-        let _ = topology_service::cmd_sweep_retention(g_srv_db, g_srv_ctx.data_dir[..], now_us);
+        if !system_service::retry_evicted_sessions(g_srv_db.connection, now_us) {
+            write_stderr("kmq: evicted client cleanup failed, retrying on next sweep\n");
+        }
+        let _ = identity_service::cmd_sweep_expired_pats(g_srv_db.connection, now_us);
+        if topology_service::cmd_sweep_retention(g_srv_db.connection, g_srv_ctx.data_dir[..], now_us) < 0 {
+            write_stderr("kmq: retention checkpoint failed, retrying on next sweep\n");
+        }
     }
 }
 
@@ -572,20 +596,20 @@ async fn bg_cleaner_task() {
         if is_cancelled() { break; }
         cleaner_step(tick);
     }
-    hot_engine::flush_all(g_srv_db);
+    hot_engine::flush_all(g_srv_db.connection);
 }
 
 // Synchronous one-tick cluster heartbeat probe, step-down, catch-up sync, and deterministic auto-election.
 // Anchored in AutoElectionAndNodeCatchUp.tla (`AtMostOneLeaderPerView`, `OldLeaderStepsDownOnHigherView`, `CatchUpPreservesLogPrefix`).
-fn cluster_tick_step(db: const kboot_orm::Db&, auto_failover: bool,
+fn cluster_tick_step(db: const schema::BrokerStore&, auto_failover: bool,
                      missed_ticks: u32&, needs_catchup: bool&, tick_no: u32&) {
     if g_srv_ctx.cluster.peer_count <= 0 { return; }
     tick_no += 1;
     let now_us: u64 = (kboot_ddd::now_ms() as! u64) * 1000;
     var local_vsr = cluster_ctx::VsrMetadataState { .. };
-    system_service::qry_local_vsr_state(db, local_vsr);
+    if !system_service::qry_local_vsr_state(db.connection, local_vsr) { return; }
     let local_id = g_srv_ctx.cluster.node_id;
-    let initial_role = http_router::local_node_role(db, g_srv_ctx.cluster);
+    let initial_role = broker_runtime::local_node_role(db, g_srv_ctx.cluster);
 
     // An established Primary only probes peers on startup ticks (1..3) to detect if it restarted behind a higher-view Primary.
     // Avoiding steady-state leader->follower heartbeat probes eliminates mutual blocking with incoming replication frames.
@@ -623,17 +647,17 @@ fn cluster_tick_step(db: const kboot_orm::Db&, auto_failover: bool,
 
     // 1. Step down / advance view if a higher-view active leader is observed (returning old leader!)
     if highest_leader_id > 0 && cluster_ctx::should_step_down_to_follower(local_vsr.view, highest_view, local_id, highest_leader_id) {
-        let _ = system_service::cmd_sync_view(db, highest_view, highest_leader_id);
+        if kboot_ddd::is_err(system_service::cmd_sync_view(db.connection, highest_view, highest_leader_id)) { return; }
         missed_ticks = 0;
         needs_catchup = true;
     }
 
-    let cur_role = http_router::local_node_role(db, g_srv_ctx.cluster);
+    let cur_role = broker_runtime::local_node_role(db, g_srv_ctx.cluster);
     if cur_role == cluster_ctx::NODE_ROLE_FOLLOWER {
         if leader_alive && leader_peer_idx >= 0 {
             missed_ticks = 0;
             if needs_catchup {
-                let synced = system_service::cmd_catchup_from_leader(db, g_srv_ctx.data_dir[..], g_srv_ctx.enc,
+                let synced = system_service::cmd_catchup_from_leader(db.connection, g_srv_ctx.data_dir[..], g_srv_ctx.enc,
                     g_srv_ctx.cluster.peers[leader_peer_idx], g_srv_ctx.root_user[..], g_srv_ctx.root_pass[..], now_us);
                 if synced == 0 { needs_catchup = false; }
             }
@@ -643,10 +667,12 @@ fn cluster_tick_step(db: const kboot_orm::Db&, auto_failover: bool,
                     missed_ticks, 3, live_nodes, g_srv_ctx.cluster.quorum) {
                 // Quorum-voted VSR View-Change handshake (prevents asymmetric partition split-brain!)
                 // Anchored in VsrQuorumViewChangeAndFencing.tla (`QuorumIntersectionPreventsSplitBrain`, `MinorityPartitionNeverElects`).
+                if local_vsr.view == 0xffffffff { return; }
                 let cand_view: u32 = local_vsr.view + 1;
-                let cand_log_len: u64 = system_service::qry_total_committed_messages(db);
+                let cand_log_len, complete = system_service::qry_total_committed_messages(db.connection);
+                if !complete { return; }
                 var self_v: u32 = 0;
-                if system_service::cmd_vote_view(db, cand_view, local_id, cand_log_len, now_us, self_v) {
+                if system_service::cmd_vote_view(db.connection, cand_view, local_id, cand_log_len, now_us, self_v) {
                     var votes: u32 = 1;
                     for pi in g_srv_ctx.cluster.peer_count {
                         if !peer_alive[pi] { continue; }
@@ -665,7 +691,7 @@ fn cluster_tick_step(db: const kboot_orm::Db&, auto_failover: bool,
                     }
                     if cluster_ctx::has_view_change_quorum(votes, g_srv_ctx.cluster.quorum) {
                         var new_v: u32 = 0;
-                        if !kboot_ddd::is_err(system_service::cmd_promote_local_node(db, local_id, now_us, new_v)) {
+                        if !kboot_ddd::is_err(system_service::cmd_promote_local_node(db.connection, local_id, now_us, new_v)) {
                             missed_ticks = 0;
                             needs_catchup = false;
                             write_stderr(str("kmq cluster: quorum-elected node=", local_id, " as primary at view=", new_v, " (votes=", votes, ")\n"));
@@ -740,11 +766,19 @@ fn cmd_doctor() -> i64 {
     }
     print("  [OK]   Pure-K Crypto (SHA-1 WS, PBKDF2, HS256 JWT, KMQE1 Envelope) verified");
 
-    // 4. SQLite WAL schema check
-    var db, oerr = kboot_orm::db_open_sqlite(":memory:");
-    if kboot_ddd::is_err(oerr) { print("  [FAIL] SQLite WAL open failed"); return 1; }
-    defer kboot_orm::db_close(db);
-    if kboot_ddd::is_err(schema::migrate_all(db)) { print("  [FAIL] schema migration failed"); return 1; }
+    // 4. Exercise the same real file-backed WAL startup as the broker.
+    var uid: u8[>..] = [];
+    kboot_ddd::uuid_v4(uid);
+    let probe = str("/tmp/kmq-doctor-", uid[..]);
+    if !make_dir(probe[..]) { print("  [FAIL] temporary store creation failed"); return 1; }
+    defer segment_store::rm_rf(probe[..]);
+    var store = schema::BrokerStore { .. };
+    if kboot_ddd::is_err(schema::open_store(probe[..], store)) {
+        print("  [FAIL] SQLite WAL open or schema migration failed");
+        return 1;
+    }
+    defer schema::close_store(store);
+    if !schema::commit_startup(store) { print("  [FAIL] SQLite WAL commit failed"); return 1; }
     print("  [OK]   SQLite3 WAL + KBoot 4-Layer DDD metadata schema migrated");
     return 0;
 }
@@ -758,8 +792,13 @@ fn cmd_server(app: const kcli::AppSpec&, inv: const kcli::Invocation&) -> i64 {
     let tcp_i, _ = cli_int(inv, F_TCP_PORT);
     let ws_i, _ = cli_int(inv, F_WS_PORT);
     let enable_tls = cli_bool(inv, F_ENABLE_TLS) || https_i > 0;
+    let require_client_cert = cli_bool(inv, F_REQUIRE_CLIENT_CERT);
+    if require_client_cert && (!enable_tls || http_i != 0 || tcp_i != 0 || ws_i != 0) {
+        write_stderr("fatal: --require-client-cert requires HTTPS with HTTP, TCP and WS ports set to 0\n");
+        return 1;
+    }
     let allow_default_root = cli_bool(inv, F_DEFAULT_ROOT);
-    let jwt_secret = cli_get(inv, F_JWT_SECRET);
+    let configured_secret = cli_get(inv, F_JWT_SECRET);
     let enc_key = cli_get(inv, F_ENC_KEY);
     let node_id_i, _ = cli_int(inv, F_NODE_ID);
     let role_s = cli_get(inv, F_ROLE);
@@ -771,6 +810,58 @@ fn cmd_server(app: const kcli::AppSpec&, inv: const kcli::Invocation&) -> i64 {
     let rl_rps_i, _ = cli_int(inv, F_RATE_LIMIT_RPS);
     let max_batch_i, _ = cli_int(inv, F_MAX_BATCH_BYTES);
 
+    if data_dir.len == 0 || data_dir.len + 8 > 255 || host.len == 0 || host.len > 63 ||
+       http_i < 0 || http_i > 65535 || https_i < 0 || https_i > 65535 ||
+       tcp_i < 0 || tcp_i > 65535 || ws_i < 0 || ws_i > 65535 ||
+       rl_rps_i < 0 || max_batch_i < 0 || hb_ms_i <= 0 || hb_ms_i > 2147483647 {
+        write_stderr("fatal: invalid data directory, host, listener port or service limit\n");
+        return 1;
+    }
+    if node_id_i < 1 || node_id_i > 127 || quorum_i < 1 || quorum_i > 9 ||
+       (role_s != "leader" && role_s != "follower") {
+        write_stderr("fatal: invalid node id, role or quorum\n");
+        return 1;
+    }
+    let init_role: u8 = if role_s == "follower" { cluster_ctx::NODE_ROLE_FOLLOWER } else { cluster_ctx::NODE_ROLE_LEADER };
+    var nname: u8[>..] = [];
+    format(nname, "kmq-node-", node_id_i);
+    var cluster_cfg = cluster_ctx::ClusterRuntimeConfig {
+        node_id: node_id_i as! u32,
+        node_name: kboot_ddd::clip(nname[..], 63),
+        role: init_role,
+        quorum: quorum_i as! u32,
+        ..
+    };
+    if !cluster_ctx::parse_peers_spec(peers_s, cluster_cfg) ||
+       quorum_i > cluster_cfg.peer_count + 1 ||
+       (auto_failover && 2 * quorum_i <= cluster_cfg.peer_count + 1) {
+        write_stderr("fatal: invalid peer set or quorum, automatic failover requires a majority\n");
+        return 1;
+    }
+
+    var jwt_secret: u8[>..] = [];
+    if configured_secret.len == 0 {
+        var key: u8[32] = [0; 32];
+        if !random_bytes(key[..]) {
+            write_stderr("fatal: failed generating ephemeral JWT signing key\n");
+            return 1;
+        }
+        kboot_auth::hex_encode(key[..], jwt_secret);
+    } else if configured_secret.len < 32 || configured_secret.len > 127 {
+        write_stderr("fatal: JWT signing key must contain 32 to 127 bytes\n");
+        return 1;
+    } else {
+        jwt_secret.append(configured_secret);
+    }
+    if enc_key.len > 0 && (enc_key.len < 16 || enc_key.len > 127) {
+        write_stderr("fatal: encryption key must contain 16 to 127 bytes\n");
+        return 1;
+    }
+    if fsync_s != "os" && fsync_s != "interval" && fsync_s != "periodic" &&
+       fsync_s != "always" && fsync_s != "sync" {
+        write_stderr("fatal: invalid fsync mode\n");
+        return 1;
+    }
     let fsync_mode = stream_ctx::parse_fsync_mode(fsync_s);
     hot_engine::set_fsync_mode(fsync_mode);
     hot_engine::set_rate_limit_rps(if rl_rps_i > 0 { rl_rps_i as! u64 } else { 0 });
@@ -779,37 +870,26 @@ fn cmd_server(app: const kcli::AppSpec&, inv: const kcli::Invocation&) -> i64 {
     let https_port = if https_i > 0 { https_i as! i32 } else if enable_tls { 3443 } else { 0 };
     let tcp_port = tcp_i as! i32;
     let ws_port = ws_i as! i32;
-    g_require_mtls = cli_bool(inv, F_REQUIRE_MTLS);
-    if g_require_mtls && (https_port <= 0 || http_i != 0 || tcp_i != 0 || ws_i != 0) {
-        write_stderr("fatal: --require-mtls needs HTTPS and --http-port 0 --tcp-port 0 --ws-port 0\n");
-        return 1;
-    }
 
     if !segment_store::mkdir_p(data_dir) {
         write_stderr("fatal: failed creating data directory\n");
         return 1;
     }
 
-    var db_path: u8[>..] = [];
-    format(db_path, data_dir, "/meta.db");
-    var db, oerr = kboot_orm::db_open_sqlite(db_path[..]);
-    if kboot_ddd::is_err(oerr) {
-        write_stderr(str("fatal: sqlite open failed: ", oerr.message[..], "\n"));
+    let open_err = schema::open_store(data_dir, g_srv_db);
+    if kboot_ddd::is_err(open_err) {
+        write_stderr(str("fatal: ", open_err.message[..], "\n"));
         return 1;
     }
-    defer kboot_orm::db_close(db);
-    let merr = schema::migrate_all(db);
-    if kboot_ddd::is_err(merr) {
-        write_stderr(str("fatal: schema migrate failed: ", merr.message[..], "\n"));
-        return 1;
-    }
+    defer schema::close_store(g_srv_db);
+    let db_path = str(data_dir, "/meta.db");
 
     // Enforce Apache Iggy first-boot root credential requirement
     var root_u: u8[>..] = []; var root_p: u8[>..] = [];
     let _ = env("IGGY_ROOT_USERNAME", root_u);
     let _ = env("IGGY_ROOT_PASSWORD", root_p);
     let now_us: u64 = (kboot_ddd::now_ms() as! u64) * 1000;
-    let berr = identity_service::cmd_bootstrap_root(db, root_u[..], root_p[..], allow_default_root, now_us);
+    let berr = identity_service::cmd_bootstrap_root(g_srv_db.connection, root_u[..], root_p[..], allow_default_root, now_us);
     if kboot_ddd::is_err(berr) {
         write_stderr(str("fatal: ", berr.message[..], "\n"));
         return 1;
@@ -821,53 +901,33 @@ fn cmd_server(app: const kcli::AppSpec&, inv: const kcli::Invocation&) -> i64 {
         key_id: "k1",
     };
 
-    // Crash recovery: verify open segments & truncate any torn tails
-    let recovered = system_service::cmd_recover_all_segments(db, data_dir, enc_cfg);
-
-    let init_role: u8 = if role_s == "follower" { cluster_ctx::NODE_ROLE_FOLLOWER } else { cluster_ctx::NODE_ROLE_LEADER };
-    var nname: u8[>..] = [];
-    format(nname, "kmq-node-", node_id_i);
-    var cluster_cfg = cluster_ctx::ClusterRuntimeConfig {
-        node_id: if node_id_i > 0 { node_id_i as! u32 } else { 1 },
-        node_name: kboot_ddd::clip(nname[..], 63),
-        role: init_role,
-        quorum: if quorum_i > 0 { quorum_i as! u32 } else { 1 },
-        ..
-    };
-    cluster_ctx::parse_peers_spec(peers_s, cluster_cfg);
-    // Align initial primary_node_id in kmq_meta_state if view == 0 (fresh cluster boot)
-    var vsr_boot = cluster_ctx::VsrMetadataState { .. };
-    system_service::qry_local_vsr_state(db, vsr_boot);
-    if vsr_boot.view == 0 {
-        let init_primary: u32 = if init_role == cluster_ctx::NODE_ROLE_LEADER {
-            cluster_cfg.node_id
-        } else if cluster_cfg.node_id != 1 {
-            1
-        } else {
-            2
-        };
-        let u_p, e_p = kboot_orm::db_prepare(db, "UPDATE kmq_meta_state SET primary_node_id = ? WHERE id = 1");
-        if !kboot_ddd::is_err(e_p) {
-            let _ = kboot_orm::sqlite_bind_int(u_p, 1, init_primary);
-            let _ = kboot_orm::sqlite_step(u_p);
-            kboot_orm::sqlite_finalize(u_p);
-        }
+    if !system_service::ensure_cluster_topology(g_srv_db.connection, cluster_cfg, host, tcp_port as! u16, http_port as! u16, ws_port as! u16) {
+        write_stderr("fatal: failed committing cluster topology\n");
+        return 1;
     }
-    system_service::ensure_cluster_topology(db, cluster_cfg, host, tcp_port as! u16, http_port as! u16, ws_port as! u16);
+
+    // Crash recovery: verify open segments & truncate any torn tails
+    let recovered = system_service::cmd_recover_all_segments(g_srv_db.connection, data_dir, enc_cfg);
+    if recovered < 0 {
+        write_stderr("fatal: segment recovery failed, check the key, log integrity and storage permissions\n");
+        return 1;
+    }
 
     g_tls_dir = "";
     g_tls_cert_mtime = 0;
     g_tls_ca_der = ""; g_tls_srv_der = ""; g_tls_srv_key = "";
     if https_port > 0 {
         let tls_dir = str(data_dir, "/tls");
-        let perr = net_transport::ensure_pki(tls_dir[..]);
-        if kboot_ddd::is_err(perr) {
-            write_stderr(str("fatal: TLS PKI setup failed: ", perr.message[..], "\n"));
-            return 1;
+        if !require_client_cert {
+            let perr = net_transport::ensure_pki(tls_dir[..]);
+            if kboot_ddd::is_err(perr) {
+                write_stderr(str("fatal: TLS PKI setup failed: ", perr.message[..], "\n"));
+                return 1;
+            }
         }
         var t_ca: u8[>..] = []; var t_srv: u8[>..] = []; var t_key: u8[>..] = [];
         if !net_transport::load_pki_der(tls_dir[..], t_ca, t_srv, t_key) ||
-           (g_require_mtls && t_ca.len == 0) || t_ca.len > 4095 || t_srv.len > 4095 || t_key.len > 4095 {
+           (require_client_cert && t_ca.len == 0) || t_ca.len > 4095 || t_srv.len > 4095 || t_key.len > 4095 {
             write_stderr("fatal: failed loading Pure-K TLS PKI\n");
             return 1;
         }
@@ -883,7 +943,7 @@ fn cmd_server(app: const kcli::AppSpec&, inv: const kcli::Invocation&) -> i64 {
     let use_kboot = reactor[..] == "kboot";
     if reactor.len > 0 && (!use_kboot || http_port <= 0 || https_port != 0 ||
         tcp_port != 0 || ws_port != 0 || cluster_cfg.peer_count != 0 || cluster_cfg.quorum != 1 ||
-        init_role != cluster_ctx::NODE_ROLE_LEADER) {
+        cluster_cfg.role != cluster_ctx::NODE_ROLE_LEADER) {
         write_stderr("KMQ_REACTOR=kboot requires single-node HTTP with TCP and WS ports set to 0\n");
         return 1;
     }
@@ -915,18 +975,31 @@ fn cmd_server(app: const kcli::AppSpec&, inv: const kcli::Invocation&) -> i64 {
     }
     defer if ws_fd > 0 { net::close(ws_fd); };
 
+    if !system_service::expire_sessions(g_srv_db.connection) {
+        write_stderr("fatal: session cleanup failed\n");
+        return 1;
+    }
+    if !segment_gc::drain(g_srv_db.connection, data_dir) {
+        write_stderr("fatal: pending file cleanup failed, check storage permissions and metadata\n");
+        return 1;
+    }
+    if !schema::commit_startup(g_srv_db) {
+        write_stderr("fatal: cannot commit startup transaction\n");
+        return 1;
+    }
+
     let eff_root_u: const u8[:] = if root_u.len > 0 { root_u[..] } else { identity_ctx::DEFAULT_ROOT_USERNAME };
     let eff_root_p: const u8[:] = if root_p.len > 0 { root_p[..] } else { identity_ctx::DEFAULT_ROOT_PASSWORD };
-    g_srv_db = db;
-    g_srv_ctx = http_router::ServerCtx {
+    g_srv_ctx = broker_runtime::ServerCtx {
         data_dir: kboot_ddd::clip(data_dir, 255),
         db_path: kboot_ddd::clip(db_path[..], 255),
-        jwt_secret: kboot_ddd::clip(jwt_secret, 127),
+        jwt_secret: kboot_ddd::clip(jwt_secret[..], 127),
         start_time_us: now_us,
         enc: enc_cfg,
         cluster: cluster_cfg,
         root_user: kboot_ddd::clip(eff_root_u, 63),
         root_pass: kboot_ddd::clip(eff_root_p, 63),
+        require_client_cert: require_client_cert,
         max_batch_bytes: if max_batch_i > 0 { max_batch_i as! u64 } else { 0 },
     };
 
@@ -935,14 +1008,18 @@ fn cmd_server(app: const kcli::AppSpec&, inv: const kcli::Invocation&) -> i64 {
         settings.host = kboot_ddd::clip(host,63);
         settings.port = http_port;
         var ticks: i64 = 0;
-        defer hot_engine::flush_all(g_srv_db);
-        return kboot::serve_forever(settings,50) { tick, req, resp, now =>
+        let exit_code = kboot::serve_forever(settings,50) { tick, req, resp, now =>
             if tick { cleaner_step(ticks); }
             else { http_router::dispatch(g_srv_ctx,g_srv_db,req,resp); }
         };
+        if !hot_engine::flush_all(g_srv_db.connection) {
+            write_stderr("fatal: failed flushing pending data during shutdown\n");
+            return 1;
+        }
+        return exit_code;
     }
     write_stderr(str("kmq server (", VERSION, ") ready: node=", cluster_cfg.node_id,
-        " role=", if init_role == cluster_ctx::NODE_ROLE_LEADER { "leader" } else { "follower" },
+        " role=", if cluster_cfg.role == cluster_ctx::NODE_ROLE_LEADER { "leader" } else { "follower" },
         " peers=", cluster_cfg.peer_count, " quorum=", cluster_cfg.quorum,
         " fsync=", fsync_s, " rps=", rl_rps_i,
         " recovered=", recovered,
@@ -976,7 +1053,10 @@ fn cmd_server(app: const kcli::AppSpec&, inv: const kcli::Invocation&) -> i64 {
     ) { scope =>
         scope.join();
     }
-    hot_engine::flush_all(db);
+    if !hot_engine::flush_all(g_srv_db.connection) {
+        write_stderr("fatal: failed flushing pending data during shutdown\n");
+        return 1;
+    }
     return 0;
 }
 

@@ -12,6 +12,7 @@ import src.domain.stream_ctx;
 import src.domain.consumer_group_ctx;
 import src.domain.cluster_ctx;
 import src.infrastructure.schema;
+import src.infrastructure.metadata_store;
 import src.application.topology_service;
 
 fn col_str(stmt: u64, col: i32, out: u8[>..]&) {
@@ -30,32 +31,35 @@ fn encode_u32_csv(vals: const u32[:], count: i64, out: u8[>..]&) {
 fn decode_u32_csv(csv: const u8[:], dst: u32[256]&) -> i64 {
     var cnt: i64 = 0;
     var pos: i64 = 0;
-    while pos < csv.len && cnt < 256 {
+    while pos < csv.len {
         let cm = find(csv[pos..], ",");
         let end = if cm < 0 { csv.len } else { pos + cm };
         let item = trim(csv[pos..end]);
-        if item.len > 0 {
-            let v, ok = parse_int(item, 10);
-            if ok && v >= 0 {
-                dst[cnt] = v as! u32;
-                cnt += 1;
-            }
-        }
+        let v, ok = parse_int(item, 10);
+        if item.len == 0 || !ok || v < 0 || v > 0xffffffff || cnt >= dst.len { return -1; }
+        dst[cnt] = v as! u32;
+        cnt += 1;
         if cm < 0 { break; }
         pos = end + 1;
+        if pos == csv.len { return -1; }
     }
     return cnt;
 }
 
-fn load_cg_members(db: const kboot_orm::Db&, cg: consumer_group_ctx::ConsumerGroupAggregate&) {
+fn load_cg_members(db: const kboot_orm::Db&, cg: consumer_group_ctx::ConsumerGroupAggregate&) -> bool {
     cg.member_count = 0;
-    let st, err = kboot_orm::db_prepare(db,
-        "SELECT client_id, session_id, generation, assigned_csv, revoked_csv FROM kmq_cg_members WHERE stream_id = ? AND topic_id = ? AND group_id = ? ORDER BY client_id ASC");
-    if kboot_ddd::is_err(err) { return; }
-    let _ = kboot_orm::sqlite_bind_int(st, 1, cg.stream_id);
-    let _ = kboot_orm::sqlite_bind_int(st, 2, cg.topic_id);
-    let _ = kboot_orm::sqlite_bind_int(st, 3, cg.group_id);
-    while kboot_orm::sqlite_step(st) == kboot_orm::SQLITE_ROW && cg.member_count < consumer_group_ctx::MAX_CG_MEMBERS {
+    using var rows = kboot_orm::db_stmt_using(db, """
+        SELECT client_id, session_id, generation, assigned_csv, revoked_csv FROM kmq_cg_members
+        WHERE stream_id=? AND topic_id=? AND group_id=? ORDER BY client_id
+        """);
+    let st = rows.stmt;
+    if st == 0 || kboot_orm::sqlite_bind_int(st, 1, cg.stream_id) != kboot_orm::SQLITE_OK ||
+       kboot_orm::sqlite_bind_int(st, 2, cg.topic_id) != kboot_orm::SQLITE_OK ||
+       kboot_orm::sqlite_bind_int(st, 3, cg.group_id) != kboot_orm::SQLITE_OK { return false; }
+    while true {
+        let rc = kboot_orm::sqlite_step(st);
+        if rc == kboot_orm::SQLITE_DONE { break; }
+        if rc != kboot_orm::SQLITE_ROW || cg.member_count >= consumer_group_ctx::MAX_CG_MEMBERS { return false; }
         var m = consumer_group_ctx::GroupMemberEntity {
             client_id: kboot_orm::sqlite_col_int(st, 0) as! u32,
             session_id: kboot_orm::sqlite_col_int(st, 1) as! u64,
@@ -66,32 +70,21 @@ fn load_cg_members(db: const kboot_orm::Db&, cg: consumer_group_ctx::ConsumerGro
         var rcsv: u8[>..] = []; col_str(st, 4, rcsv);
         m.assigned_count = decode_u32_csv(acsv[..], m.assigned_partitions);
         m.revoked_count = decode_u32_csv(rcsv[..], m.revoked_partitions);
+        if m.assigned_count < 0 || m.revoked_count < 0 { return false; }
         cg.members[cg.member_count] = m;
         cg.member_count += 1;
     }
-    kboot_orm::sqlite_finalize(st);
+    return true;
 }
 
 fn save_cg_state_tx(db: const kboot_orm::Db&, cg: const consumer_group_ctx::ConsumerGroupAggregate&) -> kboot_ddd::DomainError {
-    let u1, e1 = kboot_orm::db_prepare(db,
-        "UPDATE kmq_consumer_groups SET generation = ?, rebalancing = ? WHERE stream_id = ? AND topic_id = ? AND group_id = ?");
-    if kboot_ddd::is_err(e1) { return e1; }
-    let _ = kboot_orm::sqlite_bind_int(u1, 1, cg.generation);
-    let _ = kboot_orm::sqlite_bind_int(u1, 2, if cg.rebalancing { 1 } else { 0 });
-    let _ = kboot_orm::sqlite_bind_int(u1, 3, cg.stream_id);
-    let _ = kboot_orm::sqlite_bind_int(u1, 4, cg.topic_id);
-    let _ = kboot_orm::sqlite_bind_int(u1, 5, cg.group_id);
-    let _ = kboot_orm::sqlite_step(u1);
-    kboot_orm::sqlite_finalize(u1);
-
-    let d1, e2 = kboot_orm::db_prepare(db,
-        "DELETE FROM kmq_cg_members WHERE stream_id = ? AND topic_id = ? AND group_id = ?");
-    if kboot_ddd::is_err(e2) { return e2; }
-    let _ = kboot_orm::sqlite_bind_int(d1, 1, cg.stream_id);
-    let _ = kboot_orm::sqlite_bind_int(d1, 2, cg.topic_id);
-    let _ = kboot_orm::sqlite_bind_int(d1, 3, cg.group_id);
-    let _ = kboot_orm::sqlite_step(d1);
-    kboot_orm::sqlite_finalize(d1);
+    let args: i64[5] = [cg.generation, if cg.rebalancing { 1 } else { 0 }, cg.stream_id, cg.topic_id, cg.group_id];
+    if !metadata_store::update_one(db,
+           "UPDATE kmq_consumer_groups SET generation=?, rebalancing=? WHERE stream_id=? AND topic_id=? AND group_id=?", args[..]) ||
+       !metadata_store::delete_matching(db,
+           "kmq_cg_members WHERE stream_id=? AND topic_id=? AND group_id=?", args[2..]) {
+        return identity_ctx::err_iggy(identity_ctx::ERR_ERROR, "failed updating consumer group");
+    }
 
     for i in cg.member_count {
         let m = cg.members[i];
@@ -99,24 +92,28 @@ fn save_cg_state_tx(db: const kboot_orm::Db&, cg: const consumer_group_ctx::Cons
         var rcsv: u8[>..] = [];
         encode_u32_csv(m.assigned_partitions[..], m.assigned_count, acsv);
         encode_u32_csv(m.revoked_partitions[..], m.revoked_count, rcsv);
-        let ins, e3 = kboot_orm::db_prepare(db,
-            "INSERT INTO kmq_cg_members (stream_id, topic_id, group_id, client_id, session_id, generation, assigned_csv, revoked_csv) VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
-        if kboot_ddd::is_err(e3) { return e3; }
-        let _ = kboot_orm::sqlite_bind_int(ins, 1, cg.stream_id);
-        let _ = kboot_orm::sqlite_bind_int(ins, 2, cg.topic_id);
-        let _ = kboot_orm::sqlite_bind_int(ins, 3, cg.group_id);
-        let _ = kboot_orm::sqlite_bind_int(ins, 4, m.client_id);
-        let _ = kboot_orm::sqlite_bind_int(ins, 5, m.session_id as! i64);
-        let _ = kboot_orm::sqlite_bind_int(ins, 6, m.generation);
-        let _ = kboot_orm::sqlite_bind_text(ins, 7, acsv[..]);
-        let _ = kboot_orm::sqlite_bind_text(ins, 8, rcsv[..]);
-        let _ = kboot_orm::sqlite_step(ins);
-        kboot_orm::sqlite_finalize(ins);
+        using var row = kboot_orm::db_stmt_using(db, """
+            INSERT INTO kmq_cg_members
+                (stream_id, topic_id, group_id, client_id, session_id, generation, assigned_csv, revoked_csv)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """);
+        let ins = row.stmt;
+        if ins == 0 || kboot_orm::sqlite_bind_int(ins, 1, cg.stream_id) != kboot_orm::SQLITE_OK ||
+           kboot_orm::sqlite_bind_int(ins, 2, cg.topic_id) != kboot_orm::SQLITE_OK ||
+           kboot_orm::sqlite_bind_int(ins, 3, cg.group_id) != kboot_orm::SQLITE_OK ||
+           kboot_orm::sqlite_bind_int(ins, 4, m.client_id) != kboot_orm::SQLITE_OK ||
+           kboot_orm::sqlite_bind_int(ins, 5, m.session_id as! i64) != kboot_orm::SQLITE_OK ||
+           kboot_orm::sqlite_bind_int(ins, 6, m.generation) != kboot_orm::SQLITE_OK ||
+           kboot_orm::sqlite_bind_text(ins, 7, acsv[..]) != kboot_orm::SQLITE_OK ||
+           kboot_orm::sqlite_bind_text(ins, 8, rcsv[..]) != kboot_orm::SQLITE_OK ||
+           kboot_orm::sqlite_step(ins) != kboot_orm::SQLITE_DONE || kboot_orm::sqlite_changes(db.handle) != 1 {
+            return identity_ctx::err_iggy(identity_ctx::ERR_ERROR, "failed writing consumer group membership");
+        }
     }
     return kboot_ddd::ok_err();
 }
 
-@kboot_ddd::QueryHandler("GetConsumerGroup")
+@kboot_ddd::QueryHandlerSync("consumer_group.get_consumer_group")
 fn qry_get_cg(db: const kboot_orm::Db&, stream_id: const stream_ctx::Identifier&,
               topic_id: const stream_ctx::Identifier&, group_id: const stream_ctx::Identifier&,
               out: consumer_group_ctx::ConsumerGroupAggregate&) -> kboot_ddd::DomainError {
@@ -166,12 +163,14 @@ fn qry_get_cg(db: const kboot_orm::Db&, stream_id: const stream_ctx::Identifier&
         rebalancing: reb,
         ..
     };
-    load_cg_members(db, cg);
+    if !load_cg_members(db, cg) {
+        return identity_ctx::err_iggy(identity_ctx::ERR_ERROR, "failed loading consumer group members");
+    }
     out = cg;
     return kboot_ddd::ok_err();
 }
 
-@kboot_ddd::QueryHandler("ListConsumerGroups")
+@kboot_ddd::QueryHandlerSync("consumer_group.list_consumer_groups")
 fn qry_list_cgs(db: const kboot_orm::Db&, stream_id: const stream_ctx::Identifier&,
                 topic_id: const stream_ctx::Identifier&, page: const cluster_ctx::PageQuery&,
                 out: consumer_group_ctx::ConsumerGroupAggregate[>..]&,
@@ -216,7 +215,9 @@ fn qry_list_cgs(db: const kboot_orm::Db&, stream_id: const stream_ctx::Identifie
     kboot_orm::sqlite_finalize(st);
     for i in raw.len {
         var cg = raw[i];
-        load_cg_members(db, cg);
+        if !load_cg_members(db, cg) {
+            return identity_ctx::err_iggy(identity_ctx::ERR_ERROR, "failed loading consumer group members");
+        }
         out.push(cg);
     }
     if has_more && out.len > 0 {
@@ -226,7 +227,7 @@ fn qry_list_cgs(db: const kboot_orm::Db&, stream_id: const stream_ctx::Identifie
     return kboot_ddd::ok_err();
 }
 
-@kboot_ddd::CommandHandler("CreateConsumerGroup")
+@kboot_ddd::CommandHandlerSync("consumer_group.create_consumer_group")
 fn cmd_create_cg(db: const kboot_orm::Db&, stream_id: const stream_ctx::Identifier&,
                  topic_id: const stream_ctx::Identifier&, name: const u8[:], now_us: u64,
                  corr: const kboot_ddd::CorrelationContext&,
@@ -240,19 +241,14 @@ fn cmd_create_cg(db: const kboot_orm::Db&, stream_id: const stream_ctx::Identifi
     let eb = kboot_orm::db_begin(db);
     if kboot_ddd::is_err(eb) { return eb; }
 
-    let id_st, _ = kboot_orm::db_prepare(db, "SELECT next_cg_id FROM kmq_topics WHERE stream_id = ? AND topic_id = ?");
-    let _ = kboot_orm::sqlite_bind_int(id_st, 1, t.stream_id);
-    let _ = kboot_orm::sqlite_bind_int(id_st, 2, t.topic_id);
-    var gid: u32 = 1;
-    if kboot_orm::sqlite_step(id_st) == kboot_orm::SQLITE_ROW {
-        gid = kboot_orm::sqlite_col_int(id_st, 0) as! u32;
+    let owner: i64[2] = [t.stream_id, t.topic_id];
+    let gid = metadata_store::reserve_id(db, owner[..],
+        "SELECT next_cg_id FROM kmq_topics WHERE stream_id=? AND topic_id=?",
+        "UPDATE kmq_topics SET next_cg_id=next_cg_id+1 WHERE stream_id=? AND topic_id=? AND next_cg_id=?");
+    if gid == 0 {
+        let _ = kboot_orm::db_rollback(db);
+        return identity_ctx::err_iggy(identity_ctx::ERR_ERROR, "failed allocating cg id");
     }
-    kboot_orm::sqlite_finalize(id_st);
-    let up_st, _ = kboot_orm::db_prepare(db, "UPDATE kmq_topics SET next_cg_id = next_cg_id + 1 WHERE stream_id = ? AND topic_id = ?");
-    let _ = kboot_orm::sqlite_bind_int(up_st, 1, t.stream_id);
-    let _ = kboot_orm::sqlite_bind_int(up_st, 2, t.topic_id);
-    let _ = kboot_orm::sqlite_step(up_st);
-    kboot_orm::sqlite_finalize(up_st);
 
     var evs = kboot_ddd::EventCollector { .. };
     let cg, derr = consumer_group_ctx::cg_create(t.stream_id, t.topic_id, gid, name, t.partitions_count, evs, corr);
@@ -269,7 +265,7 @@ fn cmd_create_cg(db: const kboot_orm::Db&, stream_id: const stream_ctx::Identifi
     let _ = kboot_orm::sqlite_bind_int(st, 6, now_us as! i64);
     let rc = kboot_orm::sqlite_step(st);
     kboot_orm::sqlite_finalize(st);
-    if rc != kboot_orm::SQLITE_DONE {
+    if rc != kboot_orm::SQLITE_DONE || kboot_orm::sqlite_changes(db.handle) != 1 {
         let _ = kboot_orm::db_rollback(db);
         return identity_ctx::err_iggy(identity_ctx::ERR_CG_ALREADY_EXISTS, "consumer group already exists");
     }
@@ -282,7 +278,7 @@ fn cmd_create_cg(db: const kboot_orm::Db&, stream_id: const stream_ctx::Identifi
     return kboot_ddd::ok_err();
 }
 
-@kboot_ddd::CommandHandler("DeleteConsumerGroup")
+@kboot_ddd::CommandHandlerSync("consumer_group.delete_consumer_group")
 fn cmd_delete_cg(db: const kboot_orm::Db&, stream_id: const stream_ctx::Identifier&,
                  topic_id: const stream_ctx::Identifier&, group_id: const stream_ctx::Identifier&,
                  now_us: u64, corr: const kboot_ddd::CorrelationContext&) -> kboot_ddd::DomainError {
@@ -295,19 +291,12 @@ fn cmd_delete_cg(db: const kboot_orm::Db&, stream_id: const stream_ctx::Identifi
     let eb = kboot_orm::db_begin(db);
     if kboot_ddd::is_err(eb) { return eb; }
 
-    let d1, _ = kboot_orm::db_prepare(db, "DELETE FROM kmq_cg_members WHERE stream_id = ? AND topic_id = ? AND group_id = ?");
-    let _ = kboot_orm::sqlite_bind_int(d1, 1, cg.stream_id);
-    let _ = kboot_orm::sqlite_bind_int(d1, 2, cg.topic_id);
-    let _ = kboot_orm::sqlite_bind_int(d1, 3, cg.group_id);
-    let _ = kboot_orm::sqlite_step(d1);
-    kboot_orm::sqlite_finalize(d1);
-
-    let d2, _ = kboot_orm::db_prepare(db, "DELETE FROM kmq_consumer_groups WHERE stream_id = ? AND topic_id = ? AND group_id = ?");
-    let _ = kboot_orm::sqlite_bind_int(d2, 1, cg.stream_id);
-    let _ = kboot_orm::sqlite_bind_int(d2, 2, cg.topic_id);
-    let _ = kboot_orm::sqlite_bind_int(d2, 3, cg.group_id);
-    let _ = kboot_orm::sqlite_step(d2);
-    kboot_orm::sqlite_finalize(d2);
+    let key: i64[3] = [cg.stream_id, cg.topic_id, cg.group_id];
+    if !metadata_store::delete_matching(db, "kmq_cg_members WHERE stream_id=? AND topic_id=? AND group_id=?", key[..]) ||
+       !metadata_store::update_one(db, "DELETE FROM kmq_consumer_groups WHERE stream_id=? AND topic_id=? AND group_id=?", key[..]) {
+        let _ = kboot_orm::db_rollback(db);
+        return identity_ctx::err_iggy(identity_ctx::ERR_ERROR, "failed deleting consumer group");
+    }
 
     let _, eop = schema::next_meta_op(db, "consumer_group.deleted", cg.group_id, cg.name[..], now_us);
     if kboot_ddd::is_err(eop) { let _ = kboot_orm::db_rollback(db); return eop; }
@@ -317,7 +306,7 @@ fn cmd_delete_cg(db: const kboot_orm::Db&, stream_id: const stream_ctx::Identifi
 }
 
 // Anchored in ConsumerGroupRebalanceFencing.tla (`MemberJoinRebalances`).
-@kboot_ddd::CommandHandler("JoinConsumerGroup")
+@kboot_ddd::CommandHandlerSync("consumer_group.join_consumer_group")
 fn cmd_join_cg(db: const kboot_orm::Db&, stream_id: const stream_ctx::Identifier&,
                topic_id: const stream_ctx::Identifier&, group_id: const stream_ctx::Identifier&,
                client_id: u32, session_id: u64, now_us: u64,
@@ -343,7 +332,7 @@ fn cmd_join_cg(db: const kboot_orm::Db&, stream_id: const stream_ctx::Identifier
     return schema::commit_uow(db, uow, evs);
 }
 
-@kboot_ddd::CommandHandler("LeaveConsumerGroup")
+@kboot_ddd::CommandHandlerSync("consumer_group.leave_consumer_group")
 fn cmd_leave_cg(db: const kboot_orm::Db&, stream_id: const stream_ctx::Identifier&,
                 topic_id: const stream_ctx::Identifier&, group_id: const stream_ctx::Identifier&,
                 client_id: u32, now_us: u64, corr: const kboot_ddd::CorrelationContext&) -> kboot_ddd::DomainError {
@@ -370,7 +359,7 @@ fn cmd_leave_cg(db: const kboot_orm::Db&, stream_id: const stream_ctx::Identifie
 
 // Cooperative SyncConsumerGroup: returns current generation, state, assigned & revoked partitions,
 // and acknowledges revocations for this member.
-@kboot_ddd::CommandHandler("SyncConsumerGroup")
+@kboot_ddd::CommandHandlerSync("consumer_group.sync_consumer_group")
 fn cmd_sync_cg(db: const kboot_orm::Db&, stream_id: const stream_ctx::Identifier&,
                topic_id: const stream_ctx::Identifier&, group_id: const stream_ctx::Identifier&,
                client_id: u32, gen_out: u32&, state_out: u8&,
@@ -385,11 +374,7 @@ fn cmd_sync_cg(db: const kboot_orm::Db&, stream_id: const stream_ctx::Identifier
         return identity_ctx::err_iggy(identity_ctx::ERR_CG_MEMBER_NOT_FOUND, "client is not a member of consumer group");
     }
     let m = cg.members[idx];
-    gen_out = cg.generation;
-    state_out = if cg.rebalancing { consumer_group_ctx::SYNC_STATE_REBALANCING } else { consumer_group_ctx::SYNC_STATE_STABLE };
-    for i in m.assigned_count { assigned_out.push(m.assigned_partitions[i]); }
-    for i in m.revoked_count { revoked_out.push(m.revoked_partitions[i]); }
-
+    let was_rebalancing = cg.rebalancing;
     // Clear this member's pending revocations once synced
     if m.revoked_count > 0 {
         cg.members[idx].revoked_count = 0;
@@ -399,32 +384,43 @@ fn cmd_sync_cg(db: const kboot_orm::Db&, stream_id: const stream_ctx::Identifier
         }
         cg.rebalancing = any_left;
         let eb = kboot_orm::db_begin(db);
-        if !kboot_ddd::is_err(eb) {
-            let _ = save_cg_state_tx(db, cg);
-            let _ = kboot_orm::db_commit(db);
-        }
+        if kboot_ddd::is_err(eb) { return eb; }
+        let save_err = save_cg_state_tx(db, cg);
+        if kboot_ddd::is_err(save_err) { let _ = kboot_orm::db_rollback(db); return save_err; }
+        let commit_err = kboot_orm::db_commit(db);
+        if kboot_ddd::is_err(commit_err) { let _ = kboot_orm::db_rollback(db); return commit_err; }
     }
+    gen_out = cg.generation;
+    state_out = if was_rebalancing { consumer_group_ctx::SYNC_STATE_REBALANCING } else { consumer_group_ctx::SYNC_STATE_STABLE };
+    for i in m.assigned_count { assigned_out.push(m.assigned_partitions[i]); }
+    for i in m.revoked_count { revoked_out.push(m.revoked_partitions[i]); }
+
     return kboot_ddd::ok_err();
 }
 
 // Disconnect cleanup: remove client from all joined consumer groups & trigger rebalance
-fn cmd_remove_client_from_all_cgs(db: const kboot_orm::Db&, client_id: u32, now_us: u64) {
-    let st, err = kboot_orm::db_prepare(db,
-        "SELECT stream_id, topic_id, group_id FROM kmq_cg_members WHERE client_id = ?");
-    if kboot_ddd::is_err(err) { return; }
-    let _ = kboot_orm::sqlite_bind_int(st, 1, client_id);
+fn cmd_remove_client_from_all_cgs(db: const kboot_orm::Db&, client_id: u32, now_us: u64) -> bool {
     var sids: u32[>..] = []; var tids: u32[>..] = []; var gids: u32[>..] = [];
-    while kboot_orm::sqlite_step(st) == kboot_orm::SQLITE_ROW {
-        sids.push(kboot_orm::sqlite_col_int(st, 0) as! u32);
-        tids.push(kboot_orm::sqlite_col_int(st, 1) as! u32);
-        gids.push(kboot_orm::sqlite_col_int(st, 2) as! u32);
+    {
+        using var rows = kboot_orm::db_stmt_using(db,
+            "SELECT stream_id, topic_id, group_id FROM kmq_cg_members WHERE client_id=?");
+        let st = rows.stmt;
+        if st == 0 || kboot_orm::sqlite_bind_int(st, 1, client_id) != kboot_orm::SQLITE_OK { return false; }
+        while true {
+            let rc = kboot_orm::sqlite_step(st);
+            if rc == kboot_orm::SQLITE_DONE { break; }
+            if rc != kboot_orm::SQLITE_ROW { return false; }
+            sids.push(kboot_orm::sqlite_col_int(st, 0) as! u32);
+            tids.push(kboot_orm::sqlite_col_int(st, 1) as! u32);
+            gids.push(kboot_orm::sqlite_col_int(st, 2) as! u32);
+        }
     }
-    kboot_orm::sqlite_finalize(st);
     let corr = kboot_ddd::correlation_new("system", "disconnect", "cg");
     for i in sids.len {
         let sid = stream_ctx::id_numeric(sids[i]);
         let tid = stream_ctx::id_numeric(tids[i]);
         let gid = stream_ctx::id_numeric(gids[i]);
-        let _ = cmd_leave_cg(db, sid, tid, gid, client_id, now_us, corr);
+        if kboot_ddd::is_err(cmd_leave_cg(db, sid, tid, gid, client_id, now_us, corr)) { return false; }
     }
+    return true;
 }

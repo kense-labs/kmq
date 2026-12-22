@@ -13,6 +13,7 @@ import src.domain.cluster_ctx;
 import src.domain.wire_ctx;
 import src.infrastructure.crypto_kmq;
 import src.infrastructure.schema;
+import src.infrastructure.metadata_store;
 import src.infrastructure.hot_engine;
 
 fn col_str(stmt: u64, col: i32, out: u8[>..]&) {
@@ -66,7 +67,7 @@ fn read_user_row(stmt: u64) -> identity_ctx::UserAggregate {
 
 let USER_COLS: const u8[:] = "user_id, agg_id, username, password_hash, status, created_at_us, access_revision, permissions_hex, options_json";
 
-@kboot_ddd::QueryHandler("GetUserById")
+@kboot_ddd::QueryHandlerSync("identity.get_user_by_id")
 fn qry_get_user_by_id(db: const kboot_orm::Db&, user_id: u32,
                       out: identity_ctx::UserAggregate&) -> bool, kboot_ddd::DomainError {
     if hot_engine::lookup_user_cache(db, user_id, out) {
@@ -87,7 +88,7 @@ fn qry_get_user_by_id(db: const kboot_orm::Db&, user_id: u32,
     return true, kboot_ddd::ok_err();
 }
 
-@kboot_ddd::QueryHandler("GetUserByName")
+@kboot_ddd::QueryHandlerSync("identity.get_user_by_name")
 fn qry_get_user_by_name(db: const kboot_orm::Db&, username: const u8[:],
                         out: identity_ctx::UserAggregate&) -> bool, kboot_ddd::DomainError {
     var sql: u8[>..] = [];
@@ -104,7 +105,7 @@ fn qry_get_user_by_name(db: const kboot_orm::Db&, username: const u8[:],
     return true, kboot_ddd::ok_err();
 }
 
-@kboot_ddd::QueryHandler("GetUser")
+@kboot_ddd::QueryHandlerSync("identity.get_user")
 fn qry_get_user(db: const kboot_orm::Db&, id: const stream_ctx::Identifier&,
                 out: identity_ctx::UserAggregate&) -> kboot_ddd::DomainError {
     var found = false;
@@ -119,7 +120,7 @@ fn qry_get_user(db: const kboot_orm::Db&, id: const stream_ctx::Identifier&,
     return kboot_ddd::ok_err();
 }
 
-@kboot_ddd::QueryHandler("ListUsers")
+@kboot_ddd::QueryHandlerSync("identity.list_users")
 fn qry_list_users(db: const kboot_orm::Db&, page: const cluster_ctx::PageQuery&,
                   out: identity_ctx::UserAggregate[>..]&, next_cursor: u8[>..]&) -> kboot_ddd::DomainError {
     next_cursor.clear();
@@ -153,7 +154,7 @@ fn qry_list_users(db: const kboot_orm::Db&, page: const cluster_ctx::PageQuery&,
 
 // First-boot root user bootstrap (enforcing Apache Iggy non-empty credential policy).
 // Anchored in AuthJwtPatAndRbacSafety.tla (`RootBootstrapRequiresCredentials`).
-@kboot_ddd::CommandHandler("BootstrapRootUser")
+@kboot_ddd::CommandHandlerSync("identity.bootstrap_root_user")
 fn cmd_bootstrap_root(db: const kboot_orm::Db&, username_arg: const u8[:], password_arg: const u8[:],
                       allow_defaults: bool, now_us: u64) -> kboot_ddd::DomainError {
     var existing = identity_ctx::UserAggregate { .. };
@@ -208,7 +209,7 @@ fn cmd_bootstrap_root(db: const kboot_orm::Db&, username_arg: const u8[:], passw
     return schema::commit_uow(db, uow, evs);
 }
 
-@kboot_ddd::CommandHandler("CreateUser")
+@kboot_ddd::CommandHandlerSync("identity.create_user")
 fn cmd_create_user(db: const kboot_orm::Db&, username: const u8[:], password: const u8[:],
                    status: u8, perms: const identity_ctx::Permissions&, options_json: const u8[:],
                    now_us: u64, corr: const kboot_ddd::CorrelationContext&,
@@ -235,14 +236,14 @@ fn cmd_create_user(db: const kboot_orm::Db&, username: const u8[:], password: co
     let eb = kboot_orm::db_begin(db);
     if kboot_ddd::is_err(eb) { return eb; }
 
-    let id_st, e1 = kboot_orm::db_prepare(db, "SELECT next_user_id FROM kmq_meta_state WHERE id = 1");
-    if kboot_ddd::is_err(e1) { let _ = kboot_orm::db_rollback(db); return e1; }
-    var uid: u32 = 1;
-    if kboot_orm::sqlite_step(id_st) == kboot_orm::SQLITE_ROW {
-        uid = kboot_orm::sqlite_col_int(id_st, 0) as! u32;
+    let owner: i64[1] = [1];
+    let uid = metadata_store::reserve_id(db, owner[..],
+        "SELECT next_user_id FROM kmq_meta_state WHERE id=?",
+        "UPDATE kmq_meta_state SET next_user_id=next_user_id+1 WHERE id=? AND next_user_id=?");
+    if uid == 0 {
+        let _ = kboot_orm::db_rollback(db);
+        return identity_ctx::err_iggy(identity_ctx::ERR_ERROR, "failed allocating user id");
     }
-    kboot_orm::sqlite_finalize(id_st);
-    let _ = kboot_orm::db_exec(db, "UPDATE kmq_meta_state SET next_user_id = next_user_id + 1 WHERE id = 1");
 
     var evs = kboot_ddd::EventCollector { .. };
     var u, derr = identity_ctx::user_create(uid, username, pwh[..], status, perms, now_us, evs, corr);
@@ -262,7 +263,7 @@ fn cmd_create_user(db: const kboot_orm::Db&, username: const u8[:], password: co
     let _ = kboot_orm::sqlite_bind_text(st, 8, u.options_json[..]);
     let rc = kboot_orm::sqlite_step(st);
     kboot_orm::sqlite_finalize(st);
-    if rc != kboot_orm::SQLITE_DONE {
+    if rc != kboot_orm::SQLITE_DONE || kboot_orm::sqlite_changes(db.handle) != 1 {
         let _ = kboot_orm::db_rollback(db);
         return identity_ctx::err_iggy(identity_ctx::ERR_USER_ALREADY_EXISTS, "username already exists");
     }
@@ -276,7 +277,7 @@ fn cmd_create_user(db: const kboot_orm::Db&, username: const u8[:], password: co
     return kboot_ddd::ok_err();
 }
 
-@kboot_ddd::CommandHandler("DeleteUser")
+@kboot_ddd::CommandHandlerSync("identity.delete_user")
 fn cmd_delete_user(db: const kboot_orm::Db&, id: const stream_ctx::Identifier&,
                    now_us: u64, corr: const kboot_ddd::CorrelationContext&) -> kboot_ddd::DomainError {
     var u = identity_ctx::UserAggregate { .. };
@@ -310,7 +311,7 @@ fn cmd_delete_user(db: const kboot_orm::Db&, id: const stream_ctx::Identifier&,
     return ec;
 }
 
-@kboot_ddd::CommandHandler("UpdateUser")
+@kboot_ddd::CommandHandlerSync("identity.update_user")
 fn cmd_update_user(db: const kboot_orm::Db&, id: const stream_ctx::Identifier&,
                    new_name: const u8[:], has_name: bool, new_status: u8, has_status: bool,
                    options_json: const u8[:], has_opts: bool, now_us: u64,
@@ -358,7 +359,7 @@ fn cmd_update_user(db: const kboot_orm::Db&, id: const stream_ctx::Identifier&,
     return ec;
 }
 
-@kboot_ddd::CommandHandler("UpdatePermissions")
+@kboot_ddd::CommandHandlerSync("identity.update_permissions")
 fn cmd_update_permissions(db: const kboot_orm::Db&, id: const stream_ctx::Identifier&,
                           perms: const identity_ctx::Permissions&, now_us: u64,
                           corr: const kboot_ddd::CorrelationContext&) -> kboot_ddd::DomainError {
@@ -392,7 +393,7 @@ fn cmd_update_permissions(db: const kboot_orm::Db&, id: const stream_ctx::Identi
     return ec;
 }
 
-@kboot_ddd::CommandHandler("ChangePassword")
+@kboot_ddd::CommandHandlerSync("identity.change_password")
 fn cmd_change_password(db: const kboot_orm::Db&, id: const stream_ctx::Identifier&,
                        current_pw: const u8[:], new_pw: const u8[:], is_admin: bool,
                        now_us: u64, corr: const kboot_ddd::CorrelationContext&) -> kboot_ddd::DomainError {
@@ -438,7 +439,7 @@ fn cmd_change_password(db: const kboot_orm::Db&, id: const stream_ctx::Identifie
 // Login, JWT Verification/Refresh/Logout (Revocation), & PATs
 // ---------------------------------------------------------------------------
 
-@kboot_ddd::CommandHandler("LoginUser")
+@kboot_ddd::CommandHandlerSync("identity.login_user")
 fn cmd_login_user(db: const kboot_orm::Db&, username: const u8[:], password: const u8[:],
                   jwt_secret: const u8[:], now_sec: i64,
                   user_out: identity_ctx::UserAggregate&, token_out: u8[>..]&, expiry_out: u64&) -> kboot_ddd::DomainError {
@@ -470,15 +471,15 @@ fn cmd_login_user(db: const kboot_orm::Db&, username: const u8[:], password: con
 fn is_jwt_revoked(db: const kboot_orm::Db&, jti: const u8[:]) -> bool {
     let st, err = kboot_orm::db_prepare(db, "SELECT 1 FROM kmq_revoked_jwts WHERE jti = ?");
     if kboot_ddd::is_err(err) { return true; } // fail closed
-    let _ = kboot_orm::sqlite_bind_text(st, 1, jti);
-    let rev = kboot_orm::sqlite_step(st) == kboot_orm::SQLITE_ROW;
+    let rev = kboot_orm::sqlite_bind_text(st, 1, jti) != kboot_orm::SQLITE_OK ||
+        kboot_orm::sqlite_step(st) != kboot_orm::SQLITE_DONE;
     kboot_orm::sqlite_finalize(st);
     return rev;
 }
 
 // Anchored in AuthJwtPatAndRbacSafety.tla (`RevokedOrExpiredJwtNeverAuthenticates`, `InactiveUserNeverAuthenticates`).
 // Anchored in HotCacheCoherencyAndLogRecovery.tla (`AuthCacheInvalidatedOnRevocation`).
-@kboot_ddd::QueryHandler("AuthenticateJwt")
+@kboot_ddd::QueryHandlerSync("identity.authenticate_jwt")
 fn qry_authenticate_jwt(db: const kboot_orm::Db&, token: const u8[:], jwt_secret: const u8[:],
                         now_sec: i64, user_out: identity_ctx::UserAggregate&) -> kboot_ddd::DomainError {
     if hot_engine::lookup_jwt_cache(db, token, now_sec, user_out) {
@@ -504,23 +505,28 @@ fn qry_authenticate_jwt(db: const kboot_orm::Db&, token: const u8[:], jwt_secret
     return kboot_ddd::ok_err();
 }
 
-@kboot_ddd::CommandHandler("LogoutJwt")
+@kboot_ddd::CommandHandlerSync("identity.logout_jwt")
 fn cmd_logout_jwt(db: const kboot_orm::Db&, token: const u8[:], jwt_secret: const u8[:],
                   now_sec: i64) -> kboot_ddd::DomainError {
     var claims = crypto_kmq::JwtClaims { .. };
     let verr = crypto_kmq::jwt_verify(token, jwt_secret, now_sec, claims);
     if kboot_ddd::is_err(verr) { return verr; }
-    let st, err = kboot_orm::db_prepare(db, "INSERT OR REPLACE INTO kmq_revoked_jwts (jti, expires_at_sec) VALUES (?, ?)");
+    let st, err = kboot_orm::db_prepare(db, "INSERT INTO kmq_revoked_jwts (jti, expires_at_sec) VALUES (?, ?) ON CONFLICT(jti) DO NOTHING");
     if kboot_ddd::is_err(err) { return err; }
-    let _ = kboot_orm::sqlite_bind_text(st, 1, claims.jti[..]);
-    let _ = kboot_orm::sqlite_bind_int(st, 2, claims.exp);
-    let _ = kboot_orm::sqlite_step(st);
+    let done = kboot_orm::sqlite_bind_text(st, 1, claims.jti[..]) == kboot_orm::SQLITE_OK &&
+        kboot_orm::sqlite_bind_int(st, 2, claims.exp) == kboot_orm::SQLITE_OK &&
+        kboot_orm::sqlite_step(st) == kboot_orm::SQLITE_DONE;
+    let fresh = done && kboot_orm::sqlite_changes(db.handle) == 1;
     kboot_orm::sqlite_finalize(st);
     hot_engine::invalidate_auth_cache();
+    if !done {
+        return identity_ctx::err_iggy(identity_ctx::ERR_ERROR, "token revocation failed");
+    }
+    if !fresh { return identity_ctx::err_iggy(identity_ctx::ERR_INVALID_JWT, "token already revoked"); }
     return kboot_ddd::ok_err();
 }
 
-@kboot_ddd::CommandHandler("RefreshJwt")
+@kboot_ddd::CommandHandlerSync("identity.refresh_jwt")
 fn cmd_refresh_jwt(db: const kboot_orm::Db&, old_token: const u8[:], jwt_secret: const u8[:],
                    now_sec: i64, user_out: identity_ctx::UserAggregate&,
                    token_out: u8[>..]&, expiry_out: u64&) -> kboot_ddd::DomainError {
@@ -528,7 +534,8 @@ fn cmd_refresh_jwt(db: const kboot_orm::Db&, old_token: const u8[:], jwt_secret:
     let aerr = qry_authenticate_jwt(db, old_token, jwt_secret, now_sec, u);
     if kboot_ddd::is_err(aerr) { return aerr; }
     // Revoke old jti and issue fresh JWT
-    let _ = cmd_logout_jwt(db, old_token, jwt_secret, now_sec);
+    let revoked = cmd_logout_jwt(db, old_token, jwt_secret, now_sec);
+    if kboot_ddd::is_err(revoked) { return revoked; }
     var jti: u8[>..] = [];
     crypto_kmq::jwt_issue(u.user_id, u.access_revision, jwt_secret, now_sec, crypto_kmq::JWT_DEFAULT_TTL_SEC, token_out, expiry_out, jti);
     user_out = u;
@@ -536,7 +543,7 @@ fn cmd_refresh_jwt(db: const kboot_orm::Db&, old_token: const u8[:], jwt_secret:
 }
 
 // Personal Access Tokens (PAT)
-@kboot_ddd::CommandHandler("CreatePat")
+@kboot_ddd::CommandHandlerSync("identity.create_pat")
 fn cmd_create_pat(db: const kboot_orm::Db&, user_id: u32, name: const u8[:],
                   expiry_us: u64, now_us: u64, corr: const kboot_ddd::CorrelationContext&,
                   raw_token_out: u8[>..]&) -> kboot_ddd::DomainError {
@@ -559,7 +566,10 @@ fn cmd_create_pat(db: const kboot_orm::Db&, user_id: u32, name: const u8[:],
     }
 
     var hash_hex: u8[>..] = [];
-    crypto_kmq::generate_pat_token(raw_token_out, hash_hex);
+    if !crypto_kmq::generate_pat_token(raw_token_out, hash_hex) {
+        let _ = kboot_orm::db_rollback(db);
+        return identity_ctx::err_iggy(identity_ctx::ERR_ERROR, "unable to generate personal access token");
+    }
     let exp_at: u64 = if expiry_us == 0 || expiry_us == 0xFFFFFFFFFFFFFFFF { 0 } else { now_us + expiry_us };
 
     let st, perr = kboot_orm::db_prepare(db,
@@ -584,7 +594,7 @@ fn cmd_create_pat(db: const kboot_orm::Db&, user_id: u32, name: const u8[:],
     return schema::commit_uow(db, uow, evs);
 }
 
-@kboot_ddd::QueryHandler("ListPats")
+@kboot_ddd::QueryHandlerSync("identity.list_pats")
 fn qry_list_pats(db: const kboot_orm::Db&, user_id: u32,
                  out: identity_ctx::PersonalAccessTokenEntity[>..]&) -> kboot_ddd::DomainError {
     let st, err = kboot_orm::db_prepare(db,
@@ -607,7 +617,7 @@ fn qry_list_pats(db: const kboot_orm::Db&, user_id: u32,
     return kboot_ddd::ok_err();
 }
 
-@kboot_ddd::CommandHandler("DeletePat")
+@kboot_ddd::CommandHandlerSync("identity.delete_pat")
 fn cmd_delete_pat(db: const kboot_orm::Db&, user_id: u32, name: const u8[:],
                   now_us: u64, corr: const kboot_ddd::CorrelationContext&) -> kboot_ddd::DomainError {
     var uow = kboot_ddd::UnitOfWork { .. };
@@ -640,7 +650,7 @@ fn cmd_delete_pat(db: const kboot_orm::Db&, user_id: u32, name: const u8[:],
 }
 
 // Anchored in AuthJwtPatAndRbacSafety.tla (`ExpiredOrDeletedPatNeverAuthenticates`).
-@kboot_ddd::CommandHandler("LoginWithPat")
+@kboot_ddd::CommandHandlerSync("identity.login_with_pat")
 fn cmd_login_with_pat(db: const kboot_orm::Db&, raw_token: const u8[:], jwt_secret: const u8[:],
                       now_us: u64, user_out: identity_ctx::UserAggregate&,
                       jwt_out: u8[>..]&, expiry_out: u64&) -> kboot_ddd::DomainError {
@@ -682,7 +692,7 @@ fn cmd_login_with_pat(db: const kboot_orm::Db&, raw_token: const u8[:], jwt_secr
     return kboot_ddd::ok_err();
 }
 
-@kboot_ddd::CommandHandler("SweepExpiredPats")
+@kboot_ddd::CommandHandlerSync("identity.sweep_expired_pats")
 fn cmd_sweep_expired_pats(db: const kboot_orm::Db&, now_us: u64) -> i64 {
     let st, err = kboot_orm::db_prepare(db, "DELETE FROM kmq_pats WHERE expiry_at_us > 0 AND expiry_at_us <= ?");
     if kboot_ddd::is_err(err) { return 0; }

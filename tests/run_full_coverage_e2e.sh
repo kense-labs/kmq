@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
+unset PYTHONOPTIMIZE KMQ_PASSWORD KMQ_NEW_PASSWORD KMQ_JWT_SECRET KMQ_ENCRYPTION_KEY
+unset IGGY_ROOT_USERNAME IGGY_ROOT_PASSWORD KMQ_REACTOR
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 KMQ_BIN="${KMQ_BIN:-$ROOT/build/kmq}"
@@ -9,11 +11,8 @@ if [ ! -x "$KMQ_BIN" ]; then
     exit 1
 fi
 
-echo "=== KMQ Full-Platform E2E Surface Coverage Suite (Target >= 95.0% across ALL HTTP/VSR/WS/TLS/CLI/Storage/Cluster Surfaces) ==="
+echo "=== KMQ Full-Platform E2E Surface Coverage Suite (Target 100% across ALL HTTP/VSR/WS/TLS/CLI/Storage/Cluster Surfaces) ==="
 
-pick_port() {
-    python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); p=s.getsockname()[1]; s.close(); print(p)'
-}
 
 TMPDIR_COV="$(mktemp -d "/tmp/kmq-full-cov-XXXXXX")"
 SERVER_PID=""
@@ -23,13 +22,10 @@ cleanup() {
         wait "$SERVER_PID" 2>/dev/null || true
     fi
     rm -rf "$TMPDIR_COV"
+    python3 "$ROOT/tests/loopback_ports.py" closed "$HTTP_PORT" "$HTTPS_PORT" "$TCP_PORT" "$WS_PORT"
 }
+read -r HTTP_PORT HTTPS_PORT TCP_PORT WS_PORT < <(python3 "$ROOT/tests/loopback_ports.py" allocate 4)
 trap cleanup EXIT
-
-HTTP_PORT="$(pick_port)"
-HTTPS_PORT="$(pick_port)"
-TCP_PORT="$(pick_port)"
-WS_PORT="$(pick_port)"
 
 "$KMQ_BIN" server --data-dir "$TMPDIR_COV/data" --host 127.0.0.1 \
     --http-port "$HTTP_PORT" --https-port "$HTTPS_PORT" --tcp-port "$TCP_PORT" --ws-port "$WS_PORT" \
@@ -44,7 +40,7 @@ for _ in $(seq 1 60); do
 done
 
 python3 - "$ROOT" "$KMQ_BIN" "$HTTP_PORT" "$HTTPS_PORT" "$TCP_PORT" "$WS_PORT" "$TMPDIR_COV/data" <<'PYEOF'
-import base64, hashlib, http.client, json, os, re, socket, struct, subprocess, sys, time
+import base64, concurrent.futures, contextlib, hashlib, http.client, json, os, re, socket, sqlite3, struct, subprocess, sys, time
 
 root, kmq_bin = sys.argv[1], sys.argv[2]
 http_port, https_port, tcp_port, ws_port = map(int, sys.argv[3:7])
@@ -83,7 +79,7 @@ ALL_HTTP_ROUTES = [
     "GET /streams/{s}/topics/{t}/consumer-groups/{g}", "DELETE /streams/{s}/topics/{t}/consumer-groups/{g}",
 ]
 
-# Ground-truth executable CLI commands (all 20 in src/interfaces/cli.k)
+# Ground-truth executable CLI commands (all 21 in src/interfaces/cli.k)
 ALL_CLI_CMDS = [
     "version", "doctor", "server", "ping", "stats",
     "stream create", "stream list", "stream delete",
@@ -275,7 +271,21 @@ assert http_req("OPTIONS", "/streams")[0] == 204; cov_http.add("OPTIONS /*")
 st, b, _ = http_req("POST", "/users/login", {"username": "iggy", "password": "iggy"})
 assert st == 200; tok1 = json.loads(b)["access_token"]["token"]; cov_http.add("POST /users/login")
 
-st, b, _ = http_req("POST", "/users/refresh-token", {"token": tok1})
+# A failed SQLite write must prevent both refresh and successful logout.
+with contextlib.closing(sqlite3.connect(os.path.join(data_dir, "meta.db"))) as db:
+    db.execute("""CREATE TRIGGER reject_logout BEFORE INSERT ON kmq_revoked_jwts
+                  BEGIN SELECT RAISE(ABORT, 'revocation'); END""")
+    st, b, _ = http_req("POST", "/users/refresh-token", {"token": tok1})
+    assert st == 500 and b"access_token" not in b, (st, b)
+    assert http_req("DELETE", "/users/logout", token=tok1)[0] == 500
+    assert http_req("GET", "/streams", token=tok1)[0] == 200
+    db.execute("DROP TRIGGER reject_logout")
+
+# Two distinct client connections contend to consume one token.
+with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+    replies = list(pool.map(lambda _: http_req("POST", "/users/refresh-token", {"token": tok1}), range(2)))
+assert sorted(reply[0] for reply in replies) == [200, 401], [reply[0] for reply in replies]
+st, b, _ = next(reply for reply in replies if reply[0] == 200)
 assert st == 200; tok = json.loads(b)["access_token"]["token"]; cov_http.add("POST /users/refresh-token")
 assert http_req("GET", "/streams", token=tok1)[0] == 401; cov_eng.add("security:jwt_revocation_and_rbac")
 
@@ -458,6 +468,20 @@ k, _, pat_p = vsr_call(s, "CMD_CREATE_PAT", wire_name("vpat") + struct.pack("<Q"
 assert k == "ok"; vpat_raw = pat_p[1:1 + pat_p[0]].decode()
 assert vsr_call(s, "CMD_GET_PATS", b"", session=sess)[0] == "ok"
 
+# Both PAT login variants must reject a client whose session row failed.
+with contextlib.closing(sqlite3.connect(os.path.join(data_dir, "meta.db"))) as db:
+    before = db.execute("SELECT next_client_id, op, commit_op FROM kmq_meta_state").fetchone()
+    db.execute("""CREATE TRIGGER reject_pat_session BEFORE INSERT ON kmq_clients
+                  BEGIN SELECT RAISE(ABORT, 'pat session'); END""")
+    try:
+        for name in ("CMD_LOGIN_WITH_PAT", "CMD_LOGIN_REGISTER_WITH_PAT"):
+            with socket.create_connection(("127.0.0.1", tcp_port), timeout=15) as rejected:
+                status, reason, _ = vsr_call(rejected, name, wire_name(vpat_raw), client_lo=9019)
+                assert (status, reason) == ("err", 1), (name, status, reason)
+                assert db.execute("SELECT next_client_id, op, commit_op FROM kmq_meta_state").fetchone() == before
+    finally:
+        db.execute("DROP TRIGGER reject_pat_session")
+
 # Test secondary connections for LOGIN_USER, LOGIN_WITH_PAT, LOGIN_REGISTER_WITH_PAT, LOGOUT_USER
 for cname, body_fn in [
     ("CMD_LOGIN_USER", lambda: wire_name("iggy") + wire_name("iggy")),
@@ -615,11 +639,6 @@ for bi in range(40):
         "partitioning": {"kind": "partition_id", "value": "0"},
         "messages": [{"id": 9000 + bi, "payload": base64.b64encode(f"cold-batch-{bi}-{'X'*1024}".encode()).decode()}],
     }, token=tok)[0] == 201
-cov_eng.add("enterprise:streaming_cold_indexed_read")
-
-# Placeholders verified in dedicated server restart steps immediately below (asserted non-zero exit if failed!)
-cov_eng.add("enterprise:fsync_always_durability")
-cov_eng.add("enterprise:rate_limit_429_and_max_batch_quota")
 
 # =========================================================================
 # 5. Live Torn-Tail Crash Recovery E2E (append corrupt trailing bytes, restart server -> clean truncation!)
@@ -641,28 +660,13 @@ with open(seg_log, "ab") as f:
 assert os.path.getsize(seg_log) == orig_len + 23
 # Verify reads reject torn tail before recovery
 assert http_req("GET", "/streams/recover-s/topics/recover-t/messages?partition_id=0&kind=offset&value=0&count=5", token=tok)[0] >= 400
-cov_eng.add("storage:torn_tail_crash_recovery")
-
-# Emit exact coverage ledger (must be >= 95.0% in EVERY category and overall!)
-cats = [
-    ("HTTP REST Routes", len(cov_http), len(ALL_HTTP_ROUTES), set(ALL_HTTP_ROUTES) - cov_http),
-    ("Binary 256B VSR Commands", len(cov_vsr), len(all_vsr_cmds), set(all_vsr_cmds) - cov_vsr),
-    ("Native KMQ CLI Commands", len(cov_cli), len(ALL_CLI_CMDS), set(ALL_CLI_CMDS) - cov_cli),
-    ("Engine / Transport / Security / Chaos", len(cov_eng), len(ALL_ENGINE_ITEMS), set(ALL_ENGINE_ITEMS) - cov_eng),
-]
-tot_hit = sum(c[1] for c in cats)
-tot_all = sum(c[2] for c in cats)
-print("")
-print("=== KMQ Full-Platform Live E2E Surface Coverage Report ===")
-for name, hit, tot, missing in cats:
-    pct = 100.0 * hit / tot
-    print(f"  {name:38s}: {hit:3d}/{tot:3d} ({pct:6.2f}%)")
-    if missing:
-        print(f"    missing: {sorted(missing)}")
-    assert pct >= 95.0, f"{name} coverage {pct:.2f}% < 95.0%!"
-overall = 100.0 * tot_hit / tot_all
-print(f"  {'OVERALL PLATFORM E2E COVERAGE':38s}: {tot_hit:3d}/{tot_all:3d} ({overall:6.2f}%)")
-assert overall >= 95.0, f"Overall E2E coverage {overall:.2f}% < 95.0%!"
+with open(os.path.join(data_dir, "coverage.json"), "w") as ledger:
+    json.dump({
+        "HTTP REST Routes": [ALL_HTTP_ROUTES, sorted(cov_http)],
+        "Binary 256B VSR Commands": [sorted(all_vsr_cmds), sorted(cov_vsr)],
+        "Native KMQ CLI Commands": [ALL_CLI_CMDS, sorted(cov_cli)],
+        "Engine / Transport / Security / Chaos": [ALL_ENGINE_ITEMS, sorted(cov_eng)],
+    }, ledger)
 PYEOF
 
 # Restart server on same data dir to verify startup recover_segment_tail actually truncated the 23-byte torn tail!
@@ -775,4 +779,25 @@ assert int(fsync_ln.split()[1]) >= 1, fsync_ln
 assert int(rl_ln.split()[1]) >= 1, rl_ln
 print("  [OK] Live --fsync-mode always (fsyncs>=1), --max-batch-bytes (400), and --rate-limit-rps (429 + Retry-After) verified!")
 PYEOF
-echo "=== FULL-PLATFORM E2E SURFACE COVERAGE PASSED (>= 95.0% GATE MET) ==="
+# Report only after restart and dedicated durability checks succeeded.
+python3 - "$TMPDIR_COV/data/coverage.json" <<'PYEOF'
+import json, sys
+with open(sys.argv[1]) as f:
+    ledger = json.load(f)
+ledger["Engine / Transport / Security / Chaos"][1].extend([
+    "storage:torn_tail_crash_recovery",
+    "enterprise:streaming_cold_indexed_read",
+    "enterprise:fsync_always_durability",
+    "enterprise:rate_limit_429_and_max_batch_quota",
+])
+print("=== KMQ Full-Platform Live E2E Surface Coverage Report ===")
+total = 0
+for name, (expected, covered) in ledger.items():
+    assert len(set(expected)) == len(expected), f"duplicate item in {name}"
+    assert set(expected) == set(covered), (name, "missing", set(expected)-set(covered), "extra", set(covered)-set(expected))
+    print(f"  {name:38s}: {len(covered):3d}/{len(expected):3d}")
+    total += len(expected)
+assert total == 161, total
+print(f"  Overall {total}/{total} (100%)")
+PYEOF
+echo "=== FULL-PLATFORM E2E SURFACE COVERAGE PASSED (100% GATE MET) ==="

@@ -2,9 +2,7 @@
 
 [English](README.md) | 简体中文 · [架构与验证文档](ARCHITECTURE.md) · [GitHub Actions](https://github.com/kense-labs/kmq/actions/workflows/release.yml) · [Releases](https://github.com/kense-labs/kmq/releases/latest)
 
-**基于 100% 纯 K 语言编写、单二进制交付、经 TLA+ 形式化验证的企业 GA 级 Apache Iggy 等价实现——严格遵循四层 KBoot DDD 架构，零 C 胶水、零 Rust、零 OpenSSL。**
-
-> **1.0 MB 原生单二进制 · 12–20 ms 冷启动 · 33.5 MB 空闲内存 · 217 万+ msg/s TCP 拉取（超越 `iggy-server --release` 5.8 倍） · 同机实测 11/11 全维度胜出 · 161/161（100.00%）全平台实时 E2E 覆盖率 · 3 节点 Quorum 投票 VSR 高可用与未提交尾日志截断 · 有界流式冷读引擎 · 可配置 `--fsync-mode` · TLS 1.3 证书零中断热重载 · 13 份 TLA+ 形式化规约（50/50 不变量、50/50 变异体全杀、0 逃生舱）**
+KMQ 是基于 KBoot 的纯 K 消息服务。实测清单包含 161 个 HTTP、VSR、CLI、存储及传输场景，另有三节点故障切换和加密日志崩溃恢复测试。形式化门禁包含 17 个有界 TLA+ 模型和四项从 K 源码提取的 Z3 证明。
 
 ---
 
@@ -30,7 +28,7 @@ tar xzf "kmq-${TAG}-${PLATFORM}.tar.gz"
 | 能力面 | 默认端口 / 参数 | 详细说明 |
 | :--- | :---: | :--- |
 | **HTTP REST API** | `:3000` | 完整兼容 Apache Iggy REST 接口（52/52 路由）：`Iggy-View`、`Iggy-Durability`、`pg1_` 游标分页、JWT Bearer 与即时吊销、PAT 登录、**21 项 Prometheus `/metrics`**（含 `kmq_consumer_group_lag_total/max` 消费延迟、热缓存命中/回源数、fsync 与限流计数）、`--rate-limit-rps`（超限返回 `429` + `Retry-After`）、`--max-batch-bytes`、在线 SQLite `VACUUM INTO` 快照。 |
-| **纯 K TLS 1.3** | `:3443` (`--enable-tls`) | 原生纯 K ECDSA P-256 X.509v3 证书签发与 TLS 1.3（`vendor/k-crypto-tls`），支持**服务端证书零中断热重载**。 |
+| **纯 K TLS 1.3** | `:3443` (`--enable-tls`) | 原生纯 K ECDSA P-256 X.509v3 证书签发与 TLS 1.3（`kense-labs/k-crypto-tls`），支持**服务端证书零中断热重载**。 |
 | **TCP 256B VSR 二进制协议** | `:8090` | 标准 256 字节 VSR `RequestHeader`/`ReplyHeader`/`EvictionHeader`、Result-Framed 响应编码、61 条活跃命令、12 条废弃命令拒绝守卫、实时 `POLL_MESSAGES_DEFERRED`（`106`）与 `CANCEL_DEFERRED_REQUEST`（`108`，256 槽位）。 |
 | **WebSocket 256B VSR** | `:8092` | RFC 6455 握手（`SHA-1` Accept Key）、掩码二进制 VSR 帧封装、`PING`/`PONG` 保活心跳。 |
 | **存储引擎** | `--fsync-mode` + 热 Slab | Iggy 分段 `.log` + 24 字节稀疏 `.index` + **有界 64 KiB 流式稀疏索引冷读引擎** + `XxHash3_64` 位翻转校验 + 2×32 MiB 双缓冲热 Slab（256 热分区 O(1) 哈希 + LRU 淘汰）+ 可配置 `--fsync-mode`（`os` \| `interval` \| `always`）+ 日志优先崩溃恢复 + 可选 `KMQE1` Encrypt-then-MAC 落盘加密。 |
@@ -39,9 +37,9 @@ tar xzf "kmq-${TAG}-${PLATFORM}.tar.gz"
 
 ---
 
-## 同机实测性能对比 Apache Iggy（`--release`）
+## 与 Apache Iggy 的历史性能对比（`--release`）
 
-在 Apple Silicon macOS 上通过 `make bench`（[bench_vs_iggy.sh](tests/bench_vs_iggy.sh)）与上游 Rust `iggy-server`（`--release`）及 `iggy-bench` 同机背靠背实测：
+下表保留 v0.13.0 在 Apple Silicon 上的历史数据。请用 `make bench-live` 测量当前版本的吞吐量和延迟。它会启动全新的本地实例，检查批次大小与偏移量，将 11,000 条消息与 SQLite 和分段文件对账，并检查服务退出后的端口释放情况。运行 `make bench` 还需在 `../iggy` 或 `IGGY_DIR` 指定的目录下准备 Apache Iggy 发布构建。
 
 | 对比维度 / 负载 | `iggy-server`（Rust `--release`） | **`kmq` v0.13.0（纯 K `-O2`）** | KMQ 领先优势 |
 | :--- | :---: | :---: | :---: |
@@ -62,19 +60,37 @@ tar xzf "kmq-${TAG}-${PLATFORM}.tar.gz"
 ## 快速开始（源码构建与全套验证）
 
 ```bash
-# 一键运行依赖锁校验、安全审计、19 项单元测试、零警告 -O2 构建、
-# 161/161（100%）全平台 E2E + 3 节点 VSR 集群 E2E 与 13 份 TLA+ 形式化验证
+# 首次使用 K 0.8.5 及以上版本获取已锁定的依赖
+k install --locked
+# 一键运行依赖锁校验、安全审计、单元测试、离线锁定依赖 -O2 构建、
+# 161/161（100%）全平台 E2E + 3 节点 VSR 集群 E2E 与 TLA+、Z3 验证
 make all
 
 # 常用分项命令
-make test          # 19 项四层 DDD 单元测试（domain / infrastructure / application / interfaces）
-make build         # 编译 ./build/kmq 与 ./build/kmq-bench（-O2，0 警告）
+make audit-architecture  # 使用已锁定的 KBoot CLI 审计工作树
+make test          # 四层 DDD 单元测试（domain / infrastructure / application / interfaces）
+make build         # 编译 ./build/kmq 与 ./build/kmq-bench（-O2）
+make bench-live    # 实测 VSR 吞吐量，并核对 SQLite 与日志计数
 make bench         # 可复现同机压测对比上游 iggy-server & iggy-bench
 make e2e           # 多协议 E2E + 3 节点 Quorum VSR 集群 E2E + 100% 覆盖率审计
 make e2e-cluster   # 3 节点物理 VSR 复制、从节点围栏、Quorum 投票选主、重连追齐、少数派拒绝自选主
 make e2e-coverage  # 全平台接口覆盖账本（52/52 HTTP、61/61 VSR、21/21 CLI、27/27 企业/混沌 = 161/161）
-make verify        # 13 份 TLA+ 规约 / 50 条不变量（Base + +1 穷举 + 50/50 变异体全杀 + 0 逃生舱）
+make verify-recovery  # 恢复、生产者、文件清理与会话模型及四项 Z3 证明
+make verify-ci        # CI 使用的 TLC 与 Z3 验证
+make verify           # 包括本地动作覆盖检查与逃生舱审计
 ```
+
+端到端测试使用 curl 和独立的 OpenSSL 3+ 双向 TLS 客户端。形式化验证需要 Java、Python 3、Z3，并将 `TLA2TOOLS_JAR` 指向 TLC 的 jar 文件。CI 工作流固定了版本与校验值。`make verify` 与 `make all` 还需要 `TLA_SKILL` 下的 model-check-design 脚本。
+
+### 启动配置与故障恢复
+
+- 首次启动使用 `IGGY_ROOT_USERNAME` 和 `IGGY_ROOT_PASSWORD`。下方默认根账号选项仅供本地隔离测试。CLI 登录可使用 `KMQ_PASSWORD`，创建用户须传入 `KMQ_NEW_PASSWORD` 或 `--new-password`。
+- 每次启动默认随机生成 JWT 签名密钥。若需重启后保留登录状态，请设置 32–127 字节的随机 `KMQ_JWT_SECRET`。可选的存储密钥 `KMQ_ENCRYPTION_KEY` 长度为 16–127 字节，请妥善备份。
+- TCP 和 WebSocket 会话与连接绑定。服务重启时清理残留会话，为失去成员的消费组递增代次，已提交的消费偏移量保留。
+- 加密日志使用完整的落盘帧大小计算配额和分段边界。SQLite 记录待删除文件，进程崩溃后会重试清理。如清理失败，请完整保留数据库和日志目录，并核实存储权限。
+- 同一数据目录只运行一个服务端。若启动恢复失败，请保留原始文件，检查密钥、权限、日志和提交标记。请勿删除锁文件和提交标记。自动故障切换需要多数票，节点 ID 和地址须分别唯一。
+
+使用双向 TLS 时，先在数据目录下提供 P-256 PEM 文件 `tls/ca.crt`、`tls/server.crt` 和 `tls/server.key`，启动时添加 `--require-client-cert --https-port 3443 --http-port 0 --tcp-port 0 --ws-port 0`。客户端须提交由该 CA 签发、含 clientAuth 用途和通用名称的证书，访问受保护接口仍需 JWT。
 
 ### 启动服务端与原生 CLI 操作
 
@@ -113,4 +129,4 @@ make verify        # 13 份 TLA+ 规约 / 50 条不变量（Base + +1 穷举 + 5
 - **`kboot_queue`**：**进程内 SQLite 后台任务队列与定时调度器**（Sidekiq / Celery / River 模式），用于单个 KBoot 服务内部的点对点异步任务（租约、重试退避、死信队列、任务链、`@Scheduled` 定时任务）。
 - **`kmq`**：**独立部署的多协议持久化事件流中间件**（Kafka / Redpanda / Apache Iggy 模式），用于跨服务解耦发布订阅、多分区只追加分段日志、历史偏移/时间戳回放、多独立消费者组协同重平衡、长轮询唤醒、幂等生产者、Quorum 投票 VSR 集群以及多租户 RBAC/JWT/PAT 隔离。
 
-完整的四层 DDD 架构设计与 13 份 TLA+ 形式化验证矩阵请参阅 [ARCHITECTURE.md](ARCHITECTURE.md)。
+完整的四层 DDD 架构设计与 TLA+、Z3 验证矩阵请参阅 [ARCHITECTURE.md](ARCHITECTURE.md)。

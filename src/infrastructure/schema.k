@@ -11,6 +11,63 @@ import kboot_ddd;
 import kboot_orm;
 import src.infrastructure.hot_engine;
 
+// One broker owns one metadata connection and a separate lease on its
+// data directory. Nested commands use savepoints until startup commits.
+struct BrokerStore {
+    connection: kboot_orm::Db = kboot_orm::Db { .. },
+    lease: kboot_orm::Db = kboot_orm::Db { .. },
+    starting: bool = false,
+}
+
+fn close_store(store: BrokerStore&) {
+    if store.starting {
+        let _ = kboot_orm::db_rollback(store.connection);
+        store.starting = false;
+    }
+    kboot_orm::db_close(store.connection);
+    if store.lease.handle != 0 {
+        let _ = kboot_orm::db_rollback(store.lease);
+        kboot_orm::db_close(store.lease);
+    }
+}
+
+fn open_store(data_dir: const u8[:], store: BrokerStore&) -> kboot_ddd::DomainError {
+    if store.connection.handle != 0 || store.lease.handle != 0 {
+        return kboot_ddd::err_infra("store_active", "broker store already open");
+    }
+    // An immediate transaction on a dedicated file excludes competing
+    // writers on other ports and releases automatically on SIGKILL.
+    let lock_path = str(data_dir, "/kmq.lock");
+    let lease, lock_err = kboot_orm::db_open_sqlite(lock_path[..]);
+    if kboot_ddd::is_err(lock_err) {
+        return kboot_ddd::err_infra("lock_open_failed", "cannot open data directory lock");
+    }
+    store.lease = lease;
+    var opened = false;
+    defer if !opened { close_store(store); };
+    if kboot_ddd::is_err(kboot_orm::db_exec(store.lease, "PRAGMA busy_timeout=0")) ||
+       kboot_ddd::is_err(kboot_orm::db_begin(store.lease)) {
+        return kboot_ddd::err_infra("lock_failed", "cannot acquire exclusive data directory lock");
+    }
+    let db_path = str(data_dir, "/meta.db");
+    let db, open_err = kboot_orm::db_open_sqlite(db_path[..]);
+    if kboot_ddd::is_err(open_err) { return open_err; }
+    store.connection = db;
+    let migration = migrate_all(store.connection);
+    if kboot_ddd::is_err(migration) { return migration; }
+    let begin_err = kboot_orm::db_begin(store.connection);
+    if kboot_ddd::is_err(begin_err) { return begin_err; }
+    store.starting = true;
+    opened = true;
+    return kboot_ddd::ok_err();
+}
+
+fn commit_startup(store: BrokerStore&) -> bool {
+    if !store.starting || kboot_ddd::is_err(kboot_orm::db_commit(store.connection)) { return false; }
+    store.starting = false;
+    return true;
+}
+
 fn migrate_all(db: const kboot_orm::Db&) -> kboot_ddd::DomainError {
     let e0 = kboot::bootstrap_storage(db);
     if kboot_ddd::is_err(e0) { return e0; }
@@ -124,6 +181,16 @@ CREATE TABLE IF NOT EXISTS kmq_segments (
     PRIMARY KEY(stream_id, topic_id, partition_id, start_offset)
 );
 
+CREATE TABLE IF NOT EXISTS kmq_pending_deletions (
+    stream_id INTEGER NOT NULL CHECK (stream_id BETWEEN 0 AND 4294967295),
+    topic_id INTEGER NOT NULL CHECK (topic_id BETWEEN -1 AND 4294967295),
+    partition_id INTEGER NOT NULL CHECK (partition_id BETWEEN -1 AND 4294967295),
+    start_offset INTEGER NOT NULL CHECK (start_offset >= -1),
+    CHECK (topic_id >= 0 OR partition_id = -1),
+    CHECK (partition_id >= 0 OR start_offset = -1),
+    UNIQUE(stream_id, topic_id, partition_id, start_offset)
+);
+
 CREATE TABLE IF NOT EXISTS kmq_consumer_groups (
     stream_id INTEGER NOT NULL,
     topic_id INTEGER NOT NULL,
@@ -148,6 +215,8 @@ CREATE TABLE IF NOT EXISTS kmq_cg_members (
     revoked_csv TEXT NOT NULL DEFAULT '',
     PRIMARY KEY(stream_id, topic_id, group_id, client_id)
 );
+
+CREATE INDEX IF NOT EXISTS idx_kmq_cg_members_client ON kmq_cg_members(client_id);
 
 CREATE TABLE IF NOT EXISTS kmq_consumer_offsets (
     stream_id INTEGER NOT NULL,
@@ -220,24 +289,27 @@ fn next_meta_op(db: const kboot_orm::Db&, kind: const u8[:], res_id: u32,
                 summary: const u8[:], now_us: u64) -> u64, kboot_ddd::DomainError {
     let e1 = kboot_orm::db_exec(db, "UPDATE kmq_meta_state SET op = op + 1, commit_op = op + 1 WHERE id = 1");
     if kboot_ddd::is_err(e1) { return 0, e1; }
-    let st, e2 = kboot_orm::db_prepare(db, "SELECT op FROM kmq_meta_state WHERE id = 1");
-    if kboot_ddd::is_err(e2) { return 0, e2; }
-    var op: u64 = 1;
-    if kboot_orm::sqlite_step(st) == kboot_orm::SQLITE_ROW {
-        op = kboot_orm::sqlite_col_int(st, 0) as! u64;
+    if kboot_orm::sqlite_changes(db.handle) != 1 {
+        return 0, kboot_ddd::err_infra("metadata_unavailable", "metadata state is missing");
     }
-    kboot_orm::sqlite_finalize(st);
-
-    let ins, e3 = kboot_orm::db_prepare(db,
-        "INSERT OR REPLACE INTO kmq_meta_changes (op, timestamp_us, kind, resource_id, summary) VALUES (?, ?, ?, ?, ?)");
-    if kboot_ddd::is_err(e3) { return op, e3; }
-    let _ = kboot_orm::sqlite_bind_int(ins, 1, op as! i64);
-    let _ = kboot_orm::sqlite_bind_int(ins, 2, now_us as! i64);
-    let _ = kboot_orm::sqlite_bind_text(ins, 3, kind);
-    let _ = kboot_orm::sqlite_bind_int(ins, 4, res_id);
-    let _ = kboot_orm::sqlite_bind_text(ins, 5, summary);
-    let _ = kboot_orm::sqlite_step(ins);
-    kboot_orm::sqlite_finalize(ins);
+    using var state = kboot_orm::db_stmt_using(db, "SELECT op FROM kmq_meta_state WHERE id = 1");
+    if state.stmt == 0 || kboot_orm::sqlite_step(state.stmt) != kboot_orm::SQLITE_ROW {
+        return 0, kboot_ddd::err_infra("metadata_unavailable", "failed reading metadata operation");
+    }
+    let op = kboot_orm::sqlite_col_int(state.stmt, 0) as! u64;
+    using var event = kboot_orm::db_stmt_using(db,
+        "INSERT INTO kmq_meta_changes (op, timestamp_us, kind, resource_id, summary) VALUES (?, ?, ?, ?, ?)");
+    let ins = event.stmt;
+    if ins == 0 ||
+       kboot_orm::sqlite_bind_int(ins, 1, op as! i64) != kboot_orm::SQLITE_OK ||
+       kboot_orm::sqlite_bind_int(ins, 2, now_us as! i64) != kboot_orm::SQLITE_OK ||
+       kboot_orm::sqlite_bind_text(ins, 3, kind) != kboot_orm::SQLITE_OK ||
+       kboot_orm::sqlite_bind_int(ins, 4, res_id) != kboot_orm::SQLITE_OK ||
+       kboot_orm::sqlite_bind_text(ins, 5, summary) != kboot_orm::SQLITE_OK ||
+       kboot_orm::sqlite_step(ins) != kboot_orm::SQLITE_DONE ||
+       kboot_orm::sqlite_changes(db.handle) != 1 {
+        return 0, kboot_ddd::err_infra("metadata_write_failed", "failed writing metadata operation");
+    }
     hot_engine::invalidate_meta_cache();
     return op, kboot_ddd::ok_err();
 }

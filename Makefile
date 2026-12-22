@@ -1,8 +1,9 @@
 K ?= k
 JAVA_BIN ?= /opt/homebrew/opt/openjdk/bin
-TLA_SKILL ?= /Users/roylin/.gemini/config/plugins/dmoka-skills/skills/model-check-design
+export TLA2TOOLS_JAR ?= $(firstword $(wildcard .tools/tla2tools.jar ../kact/build/tla2tools.jar))
+TLA_SKILL ?= $(HOME)/.gemini/config/plugins/dmoka-skills/skills/model-check-design
 
-.PHONY: lock audit test build bench e2e e2e-cluster e2e-coverage verify all clean
+.PHONY: lock audit audit-architecture test build bench bench-live e2e e2e-cluster e2e-coverage verify verify-recovery verify-ci all clean
 
 lock:
 	$(K) lock
@@ -10,21 +11,29 @@ lock:
 audit:
 	$(K) audit
 
+audit-architecture:
+	$(K) test tests/test_architecture.k --offline --locked --require-tests -v
+
 test:
-	$(K) test --locked
+	$(K) test --offline --locked --require-tests
 
 build:
 	@mkdir -p build
-	$(K) build main.k -O2 -o build/kmq
-	$(K) build bench_tcp.k -O2 -o build/kmq-bench
+	$(K) build --offline --locked main.k -O2 -o build/kmq
+	$(K) build --offline --locked bench_tcp.k -O2 -o build/kmq-bench
 
 bench: build
 	bash tests/bench_vs_iggy.sh
 
-e2e: build
+bench-live: build
+	python3 -B tests/run_benchmark_e2e.py
+
+e2e: build bench-live
 	bash tests/run_live_kmq_e2e.sh
 	bash tests/run_cluster_e2e.sh
 	bash tests/run_full_coverage_e2e.sh
+	python3 tests/run_recovery_e2e.py
+	python3 tests/run_transport_e2e.py
 
 e2e-cluster: build
 	bash tests/run_cluster_e2e.sh
@@ -32,10 +41,16 @@ e2e-cluster: build
 e2e-coverage: build
 	bash tests/run_full_coverage_e2e.sh
 
-verify:
+verify-recovery:
+	PATH="$(JAVA_BIN):$$PATH" python3 tests/verify_recovery.py
+
+verify-ci: verify-recovery
+	PATH="$(JAVA_BIN):$$PATH" PYTHONDONTWRITEBYTECODE=1 bash tests/verify_tla.sh ci
+
+verify: verify-recovery
 	PATH="$(JAVA_BIN):$$PATH" DMOKA_TLA_SCRIPTS="$(TLA_SKILL)/scripts" bash tests/verify_tla.sh
 
-all: lock audit test build e2e verify
+all: audit test build e2e verify
 
 clean:
-	rm -rf build local_data kmq-data *.db *.db-wal *.db-shm
+	rm -rf build
