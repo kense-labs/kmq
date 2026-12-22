@@ -6,7 +6,7 @@ git	kboot_config	https://github.com/kense-labs/kboot-config	0.5.0	747d096357b10c
 git	kboot_auth	https://github.com/kense-labs/kboot-auth	0.5.0	a1618e00069340fb89289fa3eed9f0359c3105c3	e254daaafc437033ae432b502e52882c575d2b49e313374a282ead03ae04cc07	main
 git	kboot_http	https://github.com/kense-labs/kboot-http	0.5.0	46444ad11f44e1859d8c77636c7054a84bf8c416	f408774eebe94072c1aaf2b46d267aaa6489952d66147ebffa524efdff41bdaf	main
 git	kboot_orm	https://github.com/kense-labs/kboot-orm	0.5.0	9886f7ab15db04bfd9e25ffebb67414c20bc6699	1d4909944014591ef74a0a8386c011fa7417d1aa1e8f688be83aeff20070c26a	main
-git	kcli	https://github.com/kense-labs/kcli	1.0.0	d6cab72b2f38af7b4a11cbb1b8cb967410cd448a	6d8274daedd2c704ef150d3edc21f5a4644271b2977234ba2f9d76846491c79b	main
+git	kcli	https://github.com/kense-labs/kcli	1.0.0	f7355ccf3bf32b8cc5c7d9aeb06212e4e58de4fe	00f2331b65ebcc6d4ed2144deca8f9deb8753b79e008d8ef83995415b2aacabb	main
 git	crypto_tls	https://github.com/kense-labs/k-crypto-tls	0.2.3	29f2e0da2bf881c4fae6deb760835d9bec8971a6	181768012a4382d478aac5039008ca791509b123025338d88ead100cd4225745	main
 git	kboot_cli	https://github.com/kense-labs/kboot-cli	0.6.0	daf58c3f9633ee53bbd43702c65e972f1e786328	fd1dd3efa4c4982804d12f17a6a0be237c8a087cfd0ba30ed86f0ec3f6a9f6cf	main
 git	kboot_validation	https://github.com/kense-labs/kboot-validation	0.5.0	a6a42c893d3f9c7d524f9f8953b21c50573d2488	353f21b1899e5cbf98d6a48d6fad29ce5592bb2fceaa76641a9197abf21a5192	main
@@ -61,4 +61,4 @@ edge	15	4	run	main
 edge	15	10	run	main
 edge	15	5	run	main
 edge	15	6	run	main
-checksum	12fd02d3be21d907a608d6ab9eb91b8927b6845f04ecbc51cbc0a01f2876c21d
+checksum	d442f4ac53320360b73fa799305a793f411708abd0ebbae4116a2217aca0dcd6
