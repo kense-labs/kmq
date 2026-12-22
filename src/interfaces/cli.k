@@ -112,8 +112,9 @@ let F_HEARTBEAT_MS: i64   = 26;
 let F_FSYNC_MODE: i64     = 27;
 let F_RATE_LIMIT_RPS: i64 = 28;
 let F_MAX_BATCH_BYTES: i64 = 29;
+let F_REQUIRE_MTLS: i64 = 30;
 
-let CLI_FLAGS: const kcli::FlagSpec[30] = [
+let CLI_FLAGS: const kcli::FlagSpec[31] = [
     kcli::FlagSpec { name: "data-dir", short: 'd', kind: kcli::KIND_TEXT, value_name: "DIR", default_value: "./local_data", has_default: true, inherit: true, summary: "Data root directory (streams/, meta.db, tls/)", .. },
     kcli::FlagSpec { name: "host", kind: kcli::KIND_TEXT, value_name: "ADDR", default_value: "127.0.0.1", has_default: true, inherit: true, summary: "Bind or target host address", .. },
     kcli::FlagSpec { command: CMD_SERVER, name: "http-port", kind: kcli::KIND_INTEGER, value_name: "PORT", default_value: "3000", has_default: true, summary: "HTTP REST API listen port (0 to disable)", .. },
@@ -144,9 +145,11 @@ let CLI_FLAGS: const kcli::FlagSpec[30] = [
     kcli::FlagSpec { command: CMD_SERVER, name: "fsync-mode", kind: kcli::KIND_TEXT, value_name: "MODE", default_value: "os", has_default: true, summary: "Durability fsync mode: os (default), interval, or always", .. },
     kcli::FlagSpec { command: CMD_SERVER, name: "rate-limit-rps", kind: kcli::KIND_INTEGER, value_name: "RPS", default_value: "0", has_default: true, summary: "Optional server-wide request rate limit per second (0 = unlimited)", .. },
     kcli::FlagSpec { command: CMD_SERVER, name: "max-batch-bytes", kind: kcli::KIND_INTEGER, value_name: "BYTES", default_value: "0", has_default: true, summary: "Optional max produce batch payload bytes (0 = default 64 MiB)", .. },
+    kcli::FlagSpec { command: CMD_SERVER, name: "require-mtls", summary: "Require TLS 1.3 client identity and disable all plaintext entry points", .. },
 ];
 
 // Global immutable server context, DB handle, deferred poll slot state, and hot-reloadable TLS PKI buffers
+var g_require_mtls: bool = false;
 var g_srv_ctx: http_router::ServerCtx = http_router::ServerCtx { .. };
 var g_srv_db: kboot_orm::Db = kboot_orm::Db { .. };
 var g_defer_specs: binary_router::DeferredPollSpec[256] = [binary_router::DeferredPollSpec { .. }; 256];
@@ -286,7 +289,7 @@ fn try_hot_reload_tls_pki() {
     if mt <= 0 || mt == g_tls_cert_mtime { return; }
     var nca: u8[>..] = []; var nsrv: u8[>..] = []; var nkey: u8[>..] = [];
     if net_transport::load_pki_der(g_tls_dir[..], nca, nsrv, nkey) &&
-       nca.len <= 4095 && nsrv.len > 0 && nsrv.len <= 4095 && nkey.len > 0 && nkey.len <= 4095 {
+       (!g_require_mtls || nca.len > 0) && nca.len <= 4095 && nsrv.len > 0 && nsrv.len <= 4095 && nkey.len > 0 && nkey.len <= 4095 {
         g_tls_ca_der = kboot_ddd::clip(nca[..], 4095);
         g_tls_srv_der = kboot_ddd::clip(nsrv[..], 4095);
         g_tls_srv_key = kboot_ddd::clip(nkey[..], 4095);
@@ -303,11 +306,14 @@ async fn handle_tls_conn(fd: i64) {
     let _ = net::raw_set_nonblock((fd - 1) as! u64, true);
     var l_ca: u8[>..] = []; var l_srv: u8[>..] = []; var l_key: u8[>..] = [];
     if !copy_current_tls_pki(l_ca, l_srv, l_key) { return; }
+    defer secure_zero(l_key[..]);
     var ch = crypto_tls::Channel { .. };
     var cli_cn: u8[>..] = []; var cli_org: u8[>..] = [];
     if !(await crypto_tls::tls13_server_handshake_async(fd, l_srv[..], l_key[..], l_ca[..], ch, cli_cn, cli_org, 10000)) {
         return;
     }
+    // Anonymous handshakes must never reach the HTTP parser in strict mode.
+    if g_require_mtls && cli_cn.len == 0 { return; }
     var rbuf: u8[>..] = []; var wbuf: u8[>..] = [];
     var req = kboot_http::Request { .. };
     var resp = kboot_http::Response { .. };
@@ -773,6 +779,11 @@ fn cmd_server(app: const kcli::AppSpec&, inv: const kcli::Invocation&) -> i64 {
     let https_port = if https_i > 0 { https_i as! i32 } else if enable_tls { 3443 } else { 0 };
     let tcp_port = tcp_i as! i32;
     let ws_port = ws_i as! i32;
+    g_require_mtls = cli_bool(inv, F_REQUIRE_MTLS);
+    if g_require_mtls && (https_port <= 0 || http_i != 0 || tcp_i != 0 || ws_i != 0) {
+        write_stderr("fatal: --require-mtls needs HTTPS and --http-port 0 --tcp-port 0 --ws-port 0\n");
+        return 1;
+    }
 
     if !segment_store::mkdir_p(data_dir) {
         write_stderr("fatal: failed creating data directory\n");
@@ -856,7 +867,7 @@ fn cmd_server(app: const kcli::AppSpec&, inv: const kcli::Invocation&) -> i64 {
         }
         var t_ca: u8[>..] = []; var t_srv: u8[>..] = []; var t_key: u8[>..] = [];
         if !net_transport::load_pki_der(tls_dir[..], t_ca, t_srv, t_key) ||
-           t_ca.len > 4095 || t_srv.len > 4095 || t_key.len > 4095 {
+           (g_require_mtls && t_ca.len == 0) || t_ca.len > 4095 || t_srv.len > 4095 || t_key.len > 4095 {
             write_stderr("fatal: failed loading Pure-K TLS PKI\n");
             return 1;
         }
