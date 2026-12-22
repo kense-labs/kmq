@@ -4,35 +4,56 @@
 import std;
 import os;
 import binary;
+import kboot_ddd;
 import src.domain.stream_ctx;
 import src.domain.message_ctx;
 import src.domain.wire_ctx;
 import src.interfaces.client_sdk;
 
-fn parse_i64_arg(s: const u8[:], fallback: i64) -> i64 {
+fn positive_argument(s: const u8[:]) -> i64 {
     let v, ok = parse_int(s, 10);
-    return if ok { v } else { fallback };
+    return if ok && v > 0 { v } else { 0 };
+}
+
+fn valid_ack(pay: const u8[:], batch: i64) -> bool {
+    return pay.len == 24 && binary::u32le(pay, 0) == 0 && binary::u32le(pay, 20) == batch;
+}
+
+fn valid_poll(pay: const u8[:], offset: i64, batch: i64, size: i64) -> bool {
+    let hdr, ok = message_ctx::decode_batch_header(pay, 40);
+    return ok && binary::u32le(pay, 24) == 0 && binary::u32le(pay, 36) == batch &&
+        hdr.partition_id == 0 && hdr.base_offset == (offset as u64) && hdr.message_count == batch &&
+        hdr.batch_length == ((pay.len - 40) as u64) &&
+        pay.len == 40 + message_ctx::BATCH_HEADER_SIZE + batch * (message_ctx::BATCH_MSG_HEADER_SIZE + size);
 }
 
 fn run_bench() -> i64 {
     let av = args();
-    if av.len < 7 {
+    if av.len < 7 || av.len > 9 {
         write_stderr("usage: kmq-bench <host> <port> <produce|poll> <batch> <size> <iters> [stream_id] [topic_id]\n");
         return 1;
     }
     let host = av[1];
-    let port = parse_i64_arg(av[2], 8090) as! i32;
+    let port = positive_argument(av[2]);
     let mode = av[3];
-    let batch_i = parse_i64_arg(av[4], 100);
-    let size_i = parse_i64_arg(av[5], 1024);
-    let iters_i = parse_i64_arg(av[6], 300);
-    let sid_u = (if av.len > 7 { parse_i64_arg(av[7], 1) } else { 1 }) as! u32;
-    let tid_u = (if av.len > 8 { parse_i64_arg(av[8], 1) } else { 1 }) as! u32;
-    let sid = stream_ctx::id_numeric(sid_u);
-    let tid = stream_ctx::id_numeric(tid_u);
+    let batch_i = positive_argument(av[4]);
+    let size_i = positive_argument(av[5]);
+    let iters_i = positive_argument(av[6]);
+    let sid_u: i64 = if av.len > 7 { positive_argument(av[7]) } else { 1 };
+    let tid_u: i64 = if av.len > 8 { positive_argument(av[8]) } else { 1 };
+    let available = wire_ctx::VSR_MAX_FRAME_SIZE - wire_ctx::VSR_HEADER_SIZE - 40 - message_ctx::BATCH_HEADER_SIZE;
+    if port == 0 || port > 65535 || (mode != "produce" && mode != "poll") ||
+       sid_u == 0 || sid_u > 0xffffffff || tid_u == 0 || tid_u > 0xffffffff ||
+       size_i == 0 || size_i > message_ctx::MAX_PAYLOAD_SIZE ||
+       batch_i == 0 || batch_i > available / (size_i + message_ctx::BATCH_MSG_HEADER_SIZE) ||
+       iters_i == 0 || iters_i > 0x7fffffffffffffff / 10000000 / batch_i / size_i {
+        write_stderr("error: invalid arguments or benchmark frame exceeds VSR limits\n"); return 1;
+    }
+    let sid = stream_ctx::id_numeric(sid_u as! u32);
+    let tid = stream_ctx::id_numeric(tid_u as! u32);
 
     var c = client_sdk::TcpClient { .. };
-    if !client_sdk::connect(host, port, c) {
+    if !client_sdk::connect(host, port as! i32, c) {
         write_stderr("error: connect failed\n"); return 1;
     }
     defer client_sdk::close_client(c);
@@ -61,21 +82,23 @@ fn run_bench() -> i64 {
             message_ctx::msg_list_push(mlist, 0, 0, 0, 0, (i + 1) as! u64, 0, pl[..], "");
         }
         var batch: u8[>..] = [];
-        let _ = message_ctx::build_canonical_batch(0, 0, 0, 0, 0, 0, 0, mlist, batch);
+        if kboot_ddd::is_err(message_ctx::build_canonical_batch(0, 0, 0, 0, 0, 0, 0, mlist, batch)) {
+            write_stderr("error: cannot build canonical batch\n"); return 1;
+        }
         var body: u8[>..] = [];
         binary::write_u32le(body, meta.len as! u32);
         body.append(meta[..]);
         body.append(batch[..]);
 
         for _ in 10 {
-            if !client_sdk::call_vsr(c, wire_ctx::CMD_SEND_MESSAGES, body[..], st, pay) || st != 0 {
+            if !client_sdk::call_vsr(c, wire_ctx::CMD_SEND_MESSAGES, body[..], st, pay) || st != 0 || !valid_ack(pay[..], batch_i) {
                 write_stderr(str("error: warmup send failed st=", st, "\n")); return 1;
             }
         }
         let t0 = clock_ns();
         for _ in iters_i {
             let a = clock_ns();
-            if !client_sdk::call_vsr(c, wire_ctx::CMD_SEND_MESSAGES, body[..], st, pay) || st != 0 {
+            if !client_sdk::call_vsr(c, wire_ctx::CMD_SEND_MESSAGES, body[..], st, pay) || st != 0 || !valid_ack(pay[..], batch_i) {
                 write_stderr(str("error: send failed st=", st, "\n")); return 1;
             }
             if lats_n < 4096 { lats[lats_n] = (clock_ns() - a) / 1000; lats_n += 1; }
@@ -112,7 +135,8 @@ fn run_bench() -> i64 {
             wire_ctx::write_wire_polling_strategy(body, wstrat);
             binary::write_u32le(body, batch_i as! u32);
             body.push(0);
-            if !client_sdk::call_vsr(c, wire_ctx::CMD_POLL_MESSAGES, body[..], st, pay) || st != 0 {
+            if !client_sdk::call_vsr(c, wire_ctx::CMD_POLL_MESSAGES, body[..], st, pay) || st != 0 ||
+               !valid_poll(pay[..], wi * batch_i, batch_i, size_i) {
                 write_stderr(str("error: warmup poll failed st=", st, "\n")); return 1;
             }
         }
@@ -128,7 +152,8 @@ fn run_bench() -> i64 {
             binary::write_u32le(body, batch_i as! u32);
             body.push(0);
             let a = clock_ns();
-            if !client_sdk::call_vsr(c, wire_ctx::CMD_POLL_MESSAGES, body[..], st, pay) || st != 0 || pay.len < 64 {
+            if !client_sdk::call_vsr(c, wire_ctx::CMD_POLL_MESSAGES, body[..], st, pay) || st != 0 ||
+               !valid_poll(pay[..], ii * batch_i, batch_i, size_i) {
                 write_stderr(str("error: poll failed st=", st, " len=", pay.len, "\n")); return 1;
             }
             if lats_n < 4096 { lats[lats_n] = (clock_ns() - a) / 1000; lats_n += 1; }

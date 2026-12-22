@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-KMQ_DIR="/Volumes/GXF-Q-8T/kense/kmq"
-IGGY_DIR="/Volumes/GXF-Q-8T/kense/iggy"
+unset PYTHONOPTIMIZE KMQ_PASSWORD KMQ_NEW_PASSWORD KMQ_JWT_SECRET KMQ_ENCRYPTION_KEY
+unset IGGY_ROOT_USERNAME IGGY_ROOT_PASSWORD KMQ_REACTOR
+KMQ_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+IGGY_DIR="${IGGY_DIR:-$KMQ_DIR/../iggy}"
 KMQ_BIN="$KMQ_DIR/build/kmq"
 KMQ_BENCH="$KMQ_DIR/build/kmq-bench"
 IGGY_BIN="$IGGY_DIR/target/release/iggy-server"
@@ -10,7 +12,7 @@ IGGY_BENCH="$IGGY_DIR/target/release/iggy-bench"
 
 if [[ ! -x "$KMQ_BIN" || ! -x "$KMQ_BENCH" ]]; then
   echo "Building kmq & kmq-bench..."
-  (cd "$KMQ_DIR" && make lock build && "${K:-k}" build bench_tcp.k -O2 -o build/kmq-bench)
+  make -C "$KMQ_DIR" build
 fi
 if [[ ! -x "$IGGY_BIN" || ! -x "$IGGY_BENCH" ]]; then
   echo "ERROR: iggy-server / iggy-bench release binaries not found in $IGGY_DIR/target/release" >&2
@@ -39,6 +41,7 @@ def get_rss_mb(pid):
 
 def run_http_suite(name, cmd, env, http_port, is_iggy=False):
     td = tempfile.mkdtemp(prefix=f"bench_{name}_")
+    p = None
     try:
         full_env = os.environ.copy()
         full_env.update(env)
@@ -49,6 +52,8 @@ def run_http_suite(name, cmd, env, http_port, is_iggy=False):
         p = subprocess.Popen(cmd, env=full_env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         t0 = time.perf_counter()
         while True:
+            if time.perf_counter() - t0 > 30:
+                raise TimeoutError(f"{name} did not become ready")
             if p.poll() is not None:
                 raise RuntimeError(f"{name} exited early ({p.returncode}): {p.stderr.read().decode()}")
             try:
@@ -131,9 +136,12 @@ def run_http_suite(name, cmd, env, http_port, is_iggy=False):
         print(f"  HTTP send 100x1KB: {r2[0]:9,.0f} msg/s ({r2[1]:6.1f} MB/s) | p50={r2[2]:.3f}ms p99={r2[3]:.3f}ms")
         print(f"  HTTP poll 100x1KB: {r3[0]:9,.0f} msg/s ({r3[1]:6.1f} MB/s) | p50={r3[2]:.3f}ms p99={r3[3]:.3f}ms")
     finally:
-        p.terminate()
-        try: p.wait(timeout=3)
-        except Exception: p.kill()
+        if p is not None:
+            p.terminate()
+            try: p.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait(timeout=5)
         shutil.rmtree(td, ignore_errors=True)
 
 run_http_suite("kmq",
@@ -155,6 +163,20 @@ echo ""
 echo "=== 3. Head-to-Head Native Compiled TCP Binary Benchmark (kmq-bench vs iggy-bench) ==="
 
 # 3a. KMQ Native TCP
+cleanup_benchmark() {
+  if [[ -n "${KMQ_PID:-}" ]]; then
+    kill "$KMQ_PID" 2>/dev/null || true
+    wait "$KMQ_PID" 2>/dev/null || true
+  fi
+  if [[ -n "${IGGY_PID:-}" ]]; then
+    kill "$IGGY_PID" 2>/dev/null || true
+    wait "$IGGY_PID" 2>/dev/null || true
+  fi
+  if [[ -n "${KMQ_TD:-}" ]]; then rm -rf "$KMQ_TD"; fi
+  if [[ -n "${IGGY_TD:-}" ]]; then rm -rf "$IGGY_TD"; fi
+}
+KMQ_PID="" IGGY_PID="" KMQ_TD="" IGGY_TD=""
+trap cleanup_benchmark EXIT
 KMQ_TD=$(mktemp -d)
 "$KMQ_BIN" server --host 127.0.0.1 --http-port 18410 --https-port 0 --tcp-port 18492 --ws-port 0 --data-dir "$KMQ_TD" --with-default-root-credentials >/dev/null 2>&1 &
 KMQ_PID=$!
@@ -169,7 +191,9 @@ echo "[kmq TCP]"
 ps -o rss= -p "$KMQ_PID" | awk '{printf "  KMQ TCP Peak RSS: %.1f MB\n", $1/1024}'
 kill "$KMQ_PID" 2>/dev/null || true
 wait "$KMQ_PID" 2>/dev/null || true
+KMQ_PID=""
 rm -rf "$KMQ_TD"
+KMQ_TD=""
 
 # 3b. Iggy Native TCP (iggy-bench)
 IGGY_TD=$(mktemp -d)
@@ -188,4 +212,6 @@ echo "  -- 1000x1KB produce --"
 ps -o rss= -p "$IGGY_PID" | awk '{printf "  Iggy TCP Peak RSS: %.1f MB\n", $1/1024}'
 kill "$IGGY_PID" 2>/dev/null || true
 wait "$IGGY_PID" 2>/dev/null || true
+IGGY_PID=""
 rm -rf "$IGGY_TD"
+IGGY_TD=""
