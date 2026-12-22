@@ -11,6 +11,63 @@ import kboot_ddd;
 import kboot_orm;
 import src.infrastructure.hot_engine;
 
+// One broker owns one metadata connection and a separate lease on its
+// data directory. Nested commands use savepoints until startup commits.
+struct BrokerStore {
+    connection: kboot_orm::Db = kboot_orm::Db { .. },
+    lease: kboot_orm::Db = kboot_orm::Db { .. },
+    starting: bool = false,
+}
+
+fn close_store(store: BrokerStore&) {
+    if store.starting {
+        let _ = kboot_orm::db_rollback(store.connection);
+        store.starting = false;
+    }
+    kboot_orm::db_close(store.connection);
+    if store.lease.handle != 0 {
+        let _ = kboot_orm::db_rollback(store.lease);
+        kboot_orm::db_close(store.lease);
+    }
+}
+
+fn open_store(data_dir: const u8[:], store: BrokerStore&) -> kboot_ddd::DomainError {
+    if store.connection.handle != 0 || store.lease.handle != 0 {
+        return kboot_ddd::err_infra("store_active", "broker store already open");
+    }
+    // An immediate transaction on a dedicated file excludes competing
+    // writers on other ports and releases automatically on SIGKILL.
+    let lock_path = str(data_dir, "/kmq.lock");
+    let lease, lock_err = kboot_orm::db_open_sqlite(lock_path[..]);
+    if kboot_ddd::is_err(lock_err) {
+        return kboot_ddd::err_infra("lock_open_failed", "cannot open data directory lock");
+    }
+    store.lease = lease;
+    var opened = false;
+    defer if !opened { close_store(store); };
+    if kboot_ddd::is_err(kboot_orm::db_exec(store.lease, "PRAGMA busy_timeout=0")) ||
+       kboot_ddd::is_err(kboot_orm::db_begin(store.lease)) {
+        return kboot_ddd::err_infra("lock_failed", "cannot acquire exclusive data directory lock");
+    }
+    let db_path = str(data_dir, "/meta.db");
+    let db, open_err = kboot_orm::db_open_sqlite(db_path[..]);
+    if kboot_ddd::is_err(open_err) { return open_err; }
+    store.connection = db;
+    let migration = migrate_all(store.connection);
+    if kboot_ddd::is_err(migration) { return migration; }
+    let begin_err = kboot_orm::db_begin(store.connection);
+    if kboot_ddd::is_err(begin_err) { return begin_err; }
+    store.starting = true;
+    opened = true;
+    return kboot_ddd::ok_err();
+}
+
+fn commit_startup(store: BrokerStore&) -> bool {
+    if !store.starting || kboot_ddd::is_err(kboot_orm::db_commit(store.connection)) { return false; }
+    store.starting = false;
+    return true;
+}
+
 fn migrate_all(db: const kboot_orm::Db&) -> kboot_ddd::DomainError {
     let e0 = kboot::bootstrap_storage(db);
     if kboot_ddd::is_err(e0) { return e0; }

@@ -17,6 +17,7 @@ import src.application.topology_service;
 import src.application.consumer_group_service;
 import src.application.messaging_service;
 import src.application.system_service;
+import src.application.broker_runtime;
 import src.interfaces.http_router;
 import src.interfaces.binary_router;
 import src.interfaces.client_sdk;

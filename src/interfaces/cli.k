@@ -14,7 +14,7 @@ import kboot;
 import kboot_auth;
 import kboot_ddd;
 import kboot_http;
-import kboot_orm;
+import src.application.broker_runtime;
 import kcli;
 
 fn cli_get(inv: const kcli::Invocation&, flag_idx: i64) -> const u8[:] {
@@ -151,8 +151,8 @@ let CLI_FLAGS: const kcli::FlagSpec[31] = [
 ];
 
 // Global immutable server context, DB handle, deferred poll slot state, and hot-reloadable TLS PKI buffers
-var g_srv_ctx: http_router::ServerCtx = http_router::ServerCtx { .. };
-var g_srv_db: kboot_orm::Db = kboot_orm::Db { .. };
+var g_srv_ctx: broker_runtime::ServerCtx = broker_runtime::ServerCtx { .. };
+var g_srv_db: schema::BrokerStore = schema::BrokerStore { .. };
 var g_defer_specs: binary_router::DeferredPollSpec[256] = [binary_router::DeferredPollSpec { .. }; 256];
 var g_defer_sess: binary_router::BinarySession[256] = [binary_router::BinarySession { .. }; 256];
 var g_tls_dir: u8[..255] = "";
@@ -230,7 +230,7 @@ fn framing_error(code: i32) -> const u8[:] {
     return "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 }
 
-fn process_http_frame(db: const kboot_orm::Db&, rbuf: u8[>..]&, wbuf: u8[>..]&,
+fn process_http_frame(db: const schema::BrokerStore&, rbuf: u8[>..]&, wbuf: u8[>..]&,
                       req: kboot_http::RequestSync&, resp: kboot_http::ResponseSync&, want_close: bool&) -> i32 {
     let parsed = net_transport::try_parse_http_request(rbuf, req, want_close);
     if parsed <= 0 { return parsed; }
@@ -344,12 +344,12 @@ async fn handle_tls_conn(fd: i64) {
 }
 
 // Sync helper called from async deferred wait loop
-fn probe_deferred_slot(db: const kboot_orm::Db&, slot: i64) -> bool {
+fn probe_deferred_slot(db: const schema::BrokerStore&, slot: i64) -> bool {
     if slot < 0 || slot >= 256 { return true; }
     var pr = messaging_service::PollResult { .. };
     var probe = message_ctx::MessageList { .. };
     let now_us: u64 = (kboot_ddd::now_ms() as! u64) * 1000;
-    let perr = messaging_service::qry_poll_messages(db, g_srv_ctx.data_dir[..], g_srv_ctx.enc,
+    let perr = messaging_service::qry_poll_messages(db.connection, g_srv_ctx.data_dir[..], g_srv_ctx.enc,
         g_defer_specs[slot].consumer, g_defer_sess[slot].client_id,
         g_defer_specs[slot].req_hdr.owner_generation as! u32,
         g_defer_specs[slot].stream_id, g_defer_specs[slot].topic_id,
@@ -386,13 +386,13 @@ async fn wait_deferred_slot_async(slot: i64, wait_ms: i64) -> bool {
     return cancelled;
 }
 
-fn finish_deferred_slot(db: const kboot_orm::Db&, slot: i64, cancelled: bool, out_frame: u8[>..]&) {
+fn finish_deferred_slot(db: const schema::BrokerStore&, slot: i64, cancelled: bool, out_frame: u8[>..]&) {
     if slot < 0 || slot >= 256 { return; }
     binary_router::finish_deferred_poll(g_srv_ctx, db, g_defer_sess[slot], g_defer_specs[slot], cancelled, out_frame);
     g_defer_specs[slot] = binary_router::DeferredPollSpec { .. };
 }
 
-fn dispatch_vsr_step(db: const kboot_orm::Db&, sess: binary_router::BinarySession&,
+fn dispatch_vsr_step(db: const schema::BrokerStore&, sess: binary_router::BinarySession&,
                      rbuf: u8[>..]&, rpos: i64&, wbuf: u8[>..]&, defer_slot: i64&, defer_wait_ms: i64&) -> i32 {
     defer_slot = -1;
     defer_wait_ms = 0;
@@ -414,7 +414,7 @@ fn dispatch_vsr_step(db: const kboot_orm::Db&, sess: binary_router::BinarySessio
 
 fn disconnect_session(client_id: u32) {
     if client_id > 0 {
-        system_service::cmd_disconnect_client(g_srv_db, client_id, (kboot_ddd::now_ms() as! u64) * 1000);
+        system_service::cmd_disconnect_client(g_srv_db.connection, client_id, (kboot_ddd::now_ms() as! u64) * 1000);
     }
 }
 
@@ -570,13 +570,13 @@ fn cleaner_step(tick: i64&) {
         try_hot_reload_tls_pki();
     }
     if tick % 40 == 0 {
-        hot_engine::flush_all(g_srv_db);
+        hot_engine::flush_all(g_srv_db.connection);
     }
     if tick >= 100 {
         tick = 0;
         let now_us: u64 = (kboot_ddd::now_ms() as! u64) * 1000;
-        let _ = identity_service::cmd_sweep_expired_pats(g_srv_db, now_us);
-        let _ = topology_service::cmd_sweep_retention(g_srv_db, g_srv_ctx.data_dir[..], now_us);
+        let _ = identity_service::cmd_sweep_expired_pats(g_srv_db.connection, now_us);
+        let _ = topology_service::cmd_sweep_retention(g_srv_db.connection, g_srv_ctx.data_dir[..], now_us);
     }
 }
 
@@ -587,20 +587,20 @@ async fn bg_cleaner_task() {
         if is_cancelled() { break; }
         cleaner_step(tick);
     }
-    hot_engine::flush_all(g_srv_db);
+    hot_engine::flush_all(g_srv_db.connection);
 }
 
 // Synchronous one-tick cluster heartbeat probe, step-down, catch-up sync, and deterministic auto-election.
 // Anchored in AutoElectionAndNodeCatchUp.tla (`AtMostOneLeaderPerView`, `OldLeaderStepsDownOnHigherView`, `CatchUpPreservesLogPrefix`).
-fn cluster_tick_step(db: const kboot_orm::Db&, auto_failover: bool,
+fn cluster_tick_step(db: const schema::BrokerStore&, auto_failover: bool,
                      missed_ticks: u32&, needs_catchup: bool&, tick_no: u32&) {
     if g_srv_ctx.cluster.peer_count <= 0 { return; }
     tick_no += 1;
     let now_us: u64 = (kboot_ddd::now_ms() as! u64) * 1000;
     var local_vsr = cluster_ctx::VsrMetadataState { .. };
-    if !system_service::qry_local_vsr_state(db, local_vsr) { return; }
+    if !system_service::qry_local_vsr_state(db.connection, local_vsr) { return; }
     let local_id = g_srv_ctx.cluster.node_id;
-    let initial_role = http_router::local_node_role(db, g_srv_ctx.cluster);
+    let initial_role = broker_runtime::local_node_role(db, g_srv_ctx.cluster);
 
     // An established Primary only probes peers on startup ticks (1..3) to detect if it restarted behind a higher-view Primary.
     // Avoiding steady-state leader->follower heartbeat probes eliminates mutual blocking with incoming replication frames.
@@ -638,17 +638,17 @@ fn cluster_tick_step(db: const kboot_orm::Db&, auto_failover: bool,
 
     // 1. Step down / advance view if a higher-view active leader is observed (returning old leader!)
     if highest_leader_id > 0 && cluster_ctx::should_step_down_to_follower(local_vsr.view, highest_view, local_id, highest_leader_id) {
-        if kboot_ddd::is_err(system_service::cmd_sync_view(db, highest_view, highest_leader_id)) { return; }
+        if kboot_ddd::is_err(system_service::cmd_sync_view(db.connection, highest_view, highest_leader_id)) { return; }
         missed_ticks = 0;
         needs_catchup = true;
     }
 
-    let cur_role = http_router::local_node_role(db, g_srv_ctx.cluster);
+    let cur_role = broker_runtime::local_node_role(db, g_srv_ctx.cluster);
     if cur_role == cluster_ctx::NODE_ROLE_FOLLOWER {
         if leader_alive && leader_peer_idx >= 0 {
             missed_ticks = 0;
             if needs_catchup {
-                let synced = system_service::cmd_catchup_from_leader(db, g_srv_ctx.data_dir[..], g_srv_ctx.enc,
+                let synced = system_service::cmd_catchup_from_leader(db.connection, g_srv_ctx.data_dir[..], g_srv_ctx.enc,
                     g_srv_ctx.cluster.peers[leader_peer_idx], g_srv_ctx.root_user[..], g_srv_ctx.root_pass[..], now_us);
                 if synced == 0 { needs_catchup = false; }
             }
@@ -660,10 +660,10 @@ fn cluster_tick_step(db: const kboot_orm::Db&, auto_failover: bool,
                 // Anchored in VsrQuorumViewChangeAndFencing.tla (`QuorumIntersectionPreventsSplitBrain`, `MinorityPartitionNeverElects`).
                 if local_vsr.view == 0xffffffff { return; }
                 let cand_view: u32 = local_vsr.view + 1;
-                let cand_log_len, complete = system_service::qry_total_committed_messages(db);
+                let cand_log_len, complete = system_service::qry_total_committed_messages(db.connection);
                 if !complete { return; }
                 var self_v: u32 = 0;
-                if system_service::cmd_vote_view(db, cand_view, local_id, cand_log_len, now_us, self_v) {
+                if system_service::cmd_vote_view(db.connection, cand_view, local_id, cand_log_len, now_us, self_v) {
                     var votes: u32 = 1;
                     for pi in g_srv_ctx.cluster.peer_count {
                         if !peer_alive[pi] { continue; }
@@ -682,7 +682,7 @@ fn cluster_tick_step(db: const kboot_orm::Db&, auto_failover: bool,
                     }
                     if cluster_ctx::has_view_change_quorum(votes, g_srv_ctx.cluster.quorum) {
                         var new_v: u32 = 0;
-                        if !kboot_ddd::is_err(system_service::cmd_promote_local_node(db, local_id, now_us, new_v)) {
+                        if !kboot_ddd::is_err(system_service::cmd_promote_local_node(db.connection, local_id, now_us, new_v)) {
                             missed_ticks = 0;
                             needs_catchup = false;
                             write_stderr(str("kmq cluster: quorum-elected node=", local_id, " as primary at view=", new_v, " (votes=", votes, ")\n"));
@@ -757,11 +757,19 @@ fn cmd_doctor() -> i64 {
     }
     print("  [OK]   Pure-K Crypto (SHA-1 WS, PBKDF2, HS256 JWT, KMQE1 Envelope) verified");
 
-    // 4. SQLite WAL schema check
-    var db, oerr = kboot_orm::db_open_sqlite(":memory:");
-    if kboot_ddd::is_err(oerr) { print("  [FAIL] SQLite WAL open failed"); return 1; }
-    defer kboot_orm::db_close(db);
-    if kboot_ddd::is_err(schema::migrate_all(db)) { print("  [FAIL] schema migration failed"); return 1; }
+    // 4. Exercise the same real file-backed WAL startup as the broker.
+    var uid: u8[>..] = [];
+    kboot_ddd::uuid_v4(uid);
+    let probe = str("/tmp/kmq-doctor-", uid[..]);
+    if !make_dir(probe[..]) { print("  [FAIL] temporary store creation failed"); return 1; }
+    defer segment_store::rm_rf(probe[..]);
+    var store = schema::BrokerStore { .. };
+    if kboot_ddd::is_err(schema::open_store(probe[..], store)) {
+        print("  [FAIL] SQLite WAL open or schema migration failed");
+        return 1;
+    }
+    defer schema::close_store(store);
+    if !schema::commit_startup(store) { print("  [FAIL] SQLite WAL commit failed"); return 1; }
     print("  [OK]   SQLite3 WAL + KBoot 4-Layer DDD metadata schema migrated");
     return 0;
 }
@@ -859,52 +867,20 @@ fn cmd_server(app: const kcli::AppSpec&, inv: const kcli::Invocation&) -> i64 {
         return 1;
     }
 
-    // Hold a separate SQLite writer lock for the lifetime of this broker.
-    // The segment cache needs a single writer even on different ports, and
-    // the OS releases SQLite locks on SIGKILL without a stale PID file.
-    let lock_path = str(data_dir, "/kmq.lock");
-    var lease, lock_err = kboot_orm::db_open_sqlite(lock_path[..]);
-    if kboot_ddd::is_err(lock_err) {
-        write_stderr("fatal: cannot open data directory lock\n");
+    let open_err = schema::open_store(data_dir, g_srv_db);
+    if kboot_ddd::is_err(open_err) {
+        write_stderr(str("fatal: ", open_err.message[..], "\n"));
         return 1;
     }
-    defer kboot_orm::db_close(lease);
-    if kboot_ddd::is_err(kboot_orm::db_exec(lease, "PRAGMA busy_timeout=0")) ||
-       kboot_ddd::is_err(kboot_orm::db_begin(lease)) {
-        write_stderr("fatal: cannot acquire exclusive data directory lock\n");
-        return 1;
-    }
-    defer { let _ = kboot_orm::db_rollback(lease); };
-
-    var db_path: u8[>..] = [];
-    format(db_path, data_dir, "/meta.db");
-    var db, oerr = kboot_orm::db_open_sqlite(db_path[..]);
-    if kboot_ddd::is_err(oerr) {
-        write_stderr(str("fatal: sqlite open failed: ", oerr.message[..], "\n"));
-        return 1;
-    }
-    defer kboot_orm::db_close(db);
-    let merr = schema::migrate_all(db);
-    if kboot_ddd::is_err(merr) {
-        write_stderr(str("fatal: schema migrate failed: ", merr.message[..], "\n"));
-        return 1;
-    }
-
-    // Publish first-boot credentials, topology and repaired metadata
-    // together. Inner command transactions use SQLite savepoints.
-    if kboot_ddd::is_err(kboot_orm::db_begin(db)) {
-        write_stderr("fatal: cannot begin startup transaction\n");
-        return 1;
-    }
-    var started = false;
-    defer if !started { let _ = kboot_orm::db_rollback(db); };
+    defer schema::close_store(g_srv_db);
+    let db_path = str(data_dir, "/meta.db");
 
     // Enforce Apache Iggy first-boot root credential requirement
     var root_u: u8[>..] = []; var root_p: u8[>..] = [];
     let _ = env("IGGY_ROOT_USERNAME", root_u);
     let _ = env("IGGY_ROOT_PASSWORD", root_p);
     let now_us: u64 = (kboot_ddd::now_ms() as! u64) * 1000;
-    let berr = identity_service::cmd_bootstrap_root(db, root_u[..], root_p[..], allow_default_root, now_us);
+    let berr = identity_service::cmd_bootstrap_root(g_srv_db.connection, root_u[..], root_p[..], allow_default_root, now_us);
     if kboot_ddd::is_err(berr) {
         write_stderr(str("fatal: ", berr.message[..], "\n"));
         return 1;
@@ -916,13 +892,13 @@ fn cmd_server(app: const kcli::AppSpec&, inv: const kcli::Invocation&) -> i64 {
         key_id: "k1",
     };
 
-    if !system_service::ensure_cluster_topology(db, cluster_cfg, host, tcp_port as! u16, http_port as! u16, ws_port as! u16) {
+    if !system_service::ensure_cluster_topology(g_srv_db.connection, cluster_cfg, host, tcp_port as! u16, http_port as! u16, ws_port as! u16) {
         write_stderr("fatal: failed committing cluster topology\n");
         return 1;
     }
 
     // Crash recovery: verify open segments & truncate any torn tails
-    let recovered = system_service::cmd_recover_all_segments(db, data_dir, enc_cfg);
+    let recovered = system_service::cmd_recover_all_segments(g_srv_db.connection, data_dir, enc_cfg);
     if recovered < 0 {
         write_stderr("fatal: segment recovery failed, check the key, log integrity and storage permissions\n");
         return 1;
@@ -990,16 +966,14 @@ fn cmd_server(app: const kcli::AppSpec&, inv: const kcli::Invocation&) -> i64 {
     }
     defer if ws_fd > 0 { net::close(ws_fd); };
 
-    if kboot_ddd::is_err(kboot_orm::db_commit(db)) {
+    if !schema::commit_startup(g_srv_db) {
         write_stderr("fatal: cannot commit startup transaction\n");
         return 1;
     }
-    started = true;
 
     let eff_root_u: const u8[:] = if root_u.len > 0 { root_u[..] } else { identity_ctx::DEFAULT_ROOT_USERNAME };
     let eff_root_p: const u8[:] = if root_p.len > 0 { root_p[..] } else { identity_ctx::DEFAULT_ROOT_PASSWORD };
-    g_srv_db = db;
-    g_srv_ctx = http_router::ServerCtx {
+    g_srv_ctx = broker_runtime::ServerCtx {
         data_dir: kboot_ddd::clip(data_dir, 255),
         db_path: kboot_ddd::clip(db_path[..], 255),
         jwt_secret: kboot_ddd::clip(jwt_secret[..], 127),
@@ -1021,7 +995,7 @@ fn cmd_server(app: const kcli::AppSpec&, inv: const kcli::Invocation&) -> i64 {
             if tick { cleaner_step(ticks); }
             else { http_router::dispatch(g_srv_ctx,g_srv_db,req,resp); }
         };
-        if !hot_engine::flush_all(g_srv_db) {
+        if !hot_engine::flush_all(g_srv_db.connection) {
             write_stderr("fatal: failed flushing pending data during shutdown\n");
             return 1;
         }
@@ -1062,7 +1036,7 @@ fn cmd_server(app: const kcli::AppSpec&, inv: const kcli::Invocation&) -> i64 {
     ) { scope =>
         scope.join();
     }
-    if !hot_engine::flush_all(db) {
+    if !hot_engine::flush_all(g_srv_db.connection) {
         write_stderr("fatal: failed flushing pending data during shutdown\n");
         return 1;
     }

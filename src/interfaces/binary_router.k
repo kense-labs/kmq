@@ -9,7 +9,7 @@ namespace binary_router;
 import std;
 import binary;
 import kboot_ddd;
-import kboot_orm;
+import src.application.broker_runtime;
 import src.domain.identity_ctx;
 import src.domain.stream_ctx;
 import src.domain.message_ctx;
@@ -26,7 +26,6 @@ import src.application.topology_service;
 import src.application.consumer_group_service;
 import src.application.messaging_service;
 import src.application.system_service;
-import src.interfaces.http_router;
 
 struct BinarySession {
     client_id: u32 = 0,
@@ -87,10 +86,10 @@ fn encode_topic_resp(t: const stream_ctx::TopicAggregate&, out: u8[>..]&) {
     wire_ctx::write_wire_name(out, t.name[..]);
 }
 
-fn encode_topic_details_resp(db: const kboot_orm::Db&, t: const stream_ctx::TopicAggregate&, out: u8[>..]&) {
+fn encode_topic_details_resp(db: const schema::BrokerStore&, t: const stream_ctx::TopicAggregate&, out: u8[>..]&) {
     encode_topic_resp(t, out);
     var parts: stream_ctx::PartitionEntity[>..] = [];
-    let _ = topology_service::qry_list_partitions(db, t.stream_id, t.topic_id, parts);
+    let _ = topology_service::qry_list_partitions(db.connection, t.stream_id, t.topic_id, parts);
     for i in parts.len {
         encode_partition_resp(parts[i], out);
     }
@@ -105,12 +104,12 @@ fn encode_stream_resp(s: const stream_ctx::StreamAggregate&, out: u8[>..]&) {
     wire_ctx::write_wire_name(out, s.name[..]);
 }
 
-fn encode_stream_details_resp(db: const kboot_orm::Db&, s: const stream_ctx::StreamAggregate&, out: u8[>..]&) {
+fn encode_stream_details_resp(db: const schema::BrokerStore&, s: const stream_ctx::StreamAggregate&, out: u8[>..]&) {
     encode_stream_resp(s, out);
     var topics: stream_ctx::TopicAggregate[>..] = []; var nc: u8[>..] = [];
     let pq = cluster_ctx::PageQuery { limit: 1000, .. };
     let sid = stream_ctx::id_numeric(s.stream_id);
-    let _ = topology_service::qry_list_topics(db, sid, pq, topics, nc);
+    let _ = topology_service::qry_list_topics(db.connection, sid, pq, topics, nc);
     for i in topics.len {
         encode_topic_resp(topics[i], out);
     }
@@ -161,12 +160,12 @@ fn encode_client_resp(c: const cluster_ctx::ClientSessionEntity&, out: u8[>..]&)
 
 // Direct zero-copy poll reply writer: writes 256B VSR reply header + 40B poll prefix + canonical batch
 // directly into `out_frame` (eliminating 3 intermediate 100KB-1MB copies!).
-fn write_reply_poll_raw_direct(db: const kboot_orm::Db&, req_h: const wire_ctx::VsrRequestHeader&,
+fn write_reply_poll_raw_direct(db: const schema::BrokerStore&, req_h: const wire_ctx::VsrRequestHeader&,
                                pr: const messaging_service::PollResult&, raw_batch: const u8[:],
                                with_chain_next: bool, now_us: u64, out: u8[>..]&) {
     out.clear();
     var view: u32 = 0; var op: u64 = 0; var cm: u64 = 0;
-    schema::read_meta_view_op(db, view, op, cm);
+    schema::read_meta_view_op(db.connection, view, op, cm);
     let prefix_len: i64 = 40 + (if with_chain_next { 8 } else { 0 });
     let body_len: i64 = prefix_len + raw_batch.len;
     let rh = wire_ctx::VsrReplyHeader {
@@ -243,11 +242,11 @@ fn encode_poll_response_body(pr: const messaging_service::PollResult&,
     }
 }
 
-fn write_reply(db: const kboot_orm::Db&, req_h: const wire_ctx::VsrRequestHeader&,
+fn write_reply(db: const schema::BrokerStore&, req_h: const wire_ctx::VsrRequestHeader&,
                status: u32, payload: const u8[:], now_us: u64, out: u8[>..]&) {
     out.clear();
     var view: u32 = 0; var op: u64 = 0; var cm: u64 = 0;
-    schema::read_meta_view_op(db, view, op, cm);
+    schema::read_meta_view_op(db.connection, view, op, cm);
     let rf = wire_ctx::operation_is_result_framed(req_h.operation);
     var body: u8[>..] = [];
     var hdr_status: u32 = status;
@@ -280,7 +279,7 @@ fn write_reply(db: const kboot_orm::Db&, req_h: const wire_ctx::VsrRequestHeader
     wire_ctx::encode_vsr_reply_frame(rh, body[..], out);
 }
 
-fn finish_deferred_poll(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
+fn finish_deferred_poll(ctx: const broker_runtime::ServerCtx&, db: const schema::BrokerStore&,
                         sess: const BinarySession&, spec: const DeferredPollSpec&,
                         cancelled: bool, out_frame: u8[>..]&) {
     let now_us: u64 = (kboot_ddd::now_ms() as! u64) * 1000;
@@ -291,7 +290,7 @@ fn finish_deferred_poll(ctx: const http_router::ServerCtx&, db: const kboot_orm:
     var msgs = message_ctx::MessageList { .. };
     if !cancelled {
         let do_commit = spec.auto_commit || spec.ack_on_read;
-        let err = messaging_service::qry_poll_messages(db, ctx.data_dir[..], ctx.enc,
+        let err = messaging_service::qry_poll_messages(db.connection, ctx.data_dir[..], ctx.enc,
             spec.consumer, sess.client_id, spec.req_hdr.owner_generation as! u32,
             spec.stream_id, spec.topic_id, spec.has_part_id, spec.partition_id,
             spec.strategy, spec.count, do_commit, now_us, pr, msgs);
@@ -301,7 +300,7 @@ fn finish_deferred_poll(ctx: const http_router::ServerCtx&, db: const kboot_orm:
         }
         // If explicit commit_offset requested on-read and messages returned, commit atomically
         if spec.ack_on_read && spec.commit_offset > 0 && msgs.metas.len > 0 {
-            let _ = messaging_service::cmd_store_consumer_offset(db, spec.consumer, sess.client_id,
+            let _ = messaging_service::cmd_store_consumer_offset(db.connection, spec.consumer, sess.client_id,
                 spec.req_hdr.owner_generation as! u32, spec.stream_id, spec.topic_id,
                 true, pr.partition_id, spec.commit_offset, now_us);
         }
@@ -317,7 +316,7 @@ fn finish_deferred_poll(ctx: const http_router::ServerCtx&, db: const kboot_orm:
 
 // Zero-copy mutable dispatch: handles CMD_SEND_MESSAGES in-place on `body_mut` AND CMD_POLL_MESSAGES directly
 // when single-node (ZERO 6 KB UserAggregate copy, ZERO 1.5 KB TopicAggregate copy, ZERO body copy!).
-fn dispatch_mut(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
+fn dispatch_mut(ctx: const broker_runtime::ServerCtx&, db: const schema::BrokerStore&,
                 sess: BinarySession&, req_h: const wire_ctx::VsrRequestHeader&,
                 body_mut: u8[:], out_frame: u8[>..]&, defer_out: DeferredPollSpec&) {
     hot_engine::inc_requests();
@@ -359,11 +358,11 @@ fn dispatch_mut(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
                 if oa && ack_b == 0 { ack_none = true; }
             }
             var s_num: u32 = 0; var t_num: u32 = 0; var pcnt: u32 = 0; var smb: u64 = 0; var mts: u64 = 0;
-            if hot_engine::find_topic_cache_slot(db, sid, tid, s_num, t_num, pcnt, smb, mts) < 0 {
+            if hot_engine::find_topic_cache_slot(db.connection, sid, tid, s_num, t_num, pcnt, smb, mts) < 0 {
                 dispatch(ctx, db, sess, req_h, body_mut, out_frame, defer_out);
                 return;
             }
-            let prc = hot_engine::check_user_cache_msg_perm(db, sess.user_id, true, s_num, t_num);
+            let prc = hot_engine::check_user_cache_msg_perm(db.connection, sess.user_id, true, s_num, t_num);
             if prc == 0 {
                 dispatch(ctx, db, sess, req_h, body_mut, out_frame, defer_out);
                 return;
@@ -379,7 +378,7 @@ fn dispatch_mut(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
                 return;
             }
             if is_rep {
-                let werr = cluster_ctx::can_accept_write(http_router::local_node_role(db, ctx.cluster), false);
+                let werr = cluster_ctx::can_accept_write(broker_runtime::local_node_role(db, ctx.cluster), false);
                 if kboot_ddd::is_err(werr) {
                     write_reply(db, req_h, identity_ctx::domain_err_code(werr), "", now_us, out_frame);
                     return;
@@ -391,9 +390,9 @@ fn dispatch_mut(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
             if (peek_h.flags & message_ctx::BATCH_FLAG_PRODUCER) != 0 && peek_h.producer_id > 0 {
                 // Idempotent producer fallback via cmd_send_client_batch_in_place
                 var t = stream_ctx::TopicAggregate { .. };
-                let _ = topology_service::qry_get_topic_fast(db, sid, tid, t);
+                let _ = topology_service::qry_get_topic_fast(db.connection, sid, tid, t);
                 var sr = messaging_service::SendResult { .. };
-                let serr = messaging_service::cmd_send_client_batch_in_place(db, ctx.data_dir[..], ctx.enc, t, part, body_mut[meta_end..], now_us, sr);
+                let serr = messaging_service::cmd_send_client_batch_in_place(db.connection, ctx.data_dir[..], ctx.enc, t, part, body_mut[meta_end..], now_us, sr);
                 if kboot_ddd::is_err(serr) { write_reply(db, req_h, identity_ctx::domain_err_code(serr), "", now_us, out_frame); return; }
                 var pay: u8[>..] = [];
                 if !ack_none {
@@ -405,18 +404,18 @@ fn dispatch_mut(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
             }
             var rr_val: u64 = 0;
             if part.kind == stream_ctx::PART_KIND_BALANCED {
-                rr_val = messaging_service::resolve_rr_counter(db, s_num, t_num);
+                rr_val = messaging_service::resolve_rr_counter(db.connection, s_num, t_num);
             }
             let pid, perr = stream_ctx::select_partition(part, pcnt, rr_val);
             if kboot_ddd::is_err(perr) { write_reply(db, req_h, identity_ctx::domain_err_code(perr), "", now_us, out_frame); return; }
-            let slot = hot_engine::load_or_get_partition_ids(db, ctx.data_dir[..], s_num, t_num, pid, smb, mts);
+            let slot = hot_engine::load_or_get_partition_ids(db.connection, ctx.data_dir[..], s_num, t_num, pid, smb, mts);
             if slot < 0 { write_reply(db, req_h, identity_ctx::ERR_PARTITION_NOT_FOUND, "", now_us, out_frame); return; }
             let base_offset = hot_engine::slot_next_base_offset(slot);
             var stamped_h = message_ctx::BatchHeader { .. };
             let st_err = message_ctx::stamp_client_batch_in_place(body_mut[meta_end..], pid, base_offset, now_us, stamped_h);
             if kboot_ddd::is_err(st_err) { write_reply(db, req_h, identity_ctx::domain_err_code(st_err), "", now_us, out_frame); return; }
             var written: u64 = 0;
-            let aerr = hot_engine::append_placed_batch(db, ctx.data_dir[..], slot, base_offset,
+            let aerr = hot_engine::append_placed_batch(db.connection, ctx.data_dir[..], slot, base_offset,
                 stamped_h.message_count, now_us, body_mut[meta_end..], ctx.enc, written);
             if kboot_ddd::is_err(aerr) { write_reply(db, req_h, identity_ctx::domain_err_code(aerr), "", now_us, out_frame); return; }
             messaging_service::bump_partition_notify();
@@ -443,22 +442,22 @@ fn dispatch_mut(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
         if (o1 && o2 && o3 && o4 && o5 && o6 && o7) && ac_b == 0 && cref.kind != message_ctx::CONSUMER_GROUP &&
            strat.kind != message_ctx::POLL_TIMESTAMP && strat.kind != message_ctx::POLL_NEXT && !ctx.enc.enabled {
             var s_num: u32 = 0; var t_num: u32 = 0; var pcnt: u32 = 0; var smb: u64 = 0; var mts: u64 = 0;
-            if hot_engine::find_topic_cache_slot(db, sid, tid, s_num, t_num, pcnt, smb, mts) >= 0 {
-                let prc = hot_engine::check_user_cache_msg_perm(db, sess.user_id, false, s_num, t_num);
+            if hot_engine::find_topic_cache_slot(db.connection, sid, tid, s_num, t_num, pcnt, smb, mts) >= 0 {
+                let prc = hot_engine::check_user_cache_msg_perm(db.connection, sess.user_id, false, s_num, t_num);
                 if prc == 1 {
                     let pid = if raw_pid != 0xFFFFFFFF { raw_pid } else { 0 };
                     if pid < pcnt {
                         var cur_off: u64 = 0; var has_msgs = false; var inc: u64 = 0; var ogen: u64 = 0;
-                        if hot_engine::get_live_partition_head(db, s_num, t_num, pid, cur_off, has_msgs, inc, ogen) && has_msgs {
+                        if hot_engine::get_live_partition_head(db.connection, s_num, t_num, pid, cur_off, has_msgs, inc, ogen) && has_msgs {
                             let start_off, has_any = message_ctx::resolve_poll_start_offset(strat, has_msgs, cur_off, false, 0, cnt);
                             let max_c: u32 = if cnt == 0 { 1000 } else { cnt };
                             if has_any {
                                 var c_off: u64 = 0; var c_inc: u64 = 0; var c_ogen: u64 = 0; var mcnt: u32 = 0; var cnext: u64 = 0;
                                 var raw_batch: u8[>..] = [];
-                                if hot_engine::try_poll_hot_raw_batch(db, s_num, t_num, pid, start_off, max_c, ctx.enc,
+                                if hot_engine::try_poll_hot_raw_batch(db.connection, s_num, t_num, pid, start_off, max_c, ctx.enc,
                                         c_off, c_inc, c_ogen, mcnt, cnext, raw_batch) == 1 {
                                     var m_view: u32 = 0; var m_op: u64 = 0; var m_cm: u64 = 0;
-                                    schema::read_meta_view_op(db, m_view, m_op, m_cm);
+                                    schema::read_meta_view_op(db.connection, m_view, m_op, m_cm);
                                     let pr = messaging_service::PollResult {
                                         ctx: message_ctx::PartitionContext { incarnation: c_inc, owner_generation: c_ogen, metadata_op: m_op },
                                         partition_id: pid, current_offset: c_off, count: mcnt, chain_next_offset: cnext,
@@ -476,7 +475,7 @@ fn dispatch_mut(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
     dispatch(ctx, db, sess, req_h, body_mut, out_frame, defer_out);
 }
 
-fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
+fn dispatch(ctx: const broker_runtime::ServerCtx&, db: const schema::BrokerStore&,
             sess: BinarySession&, req_h: const wire_ctx::VsrRequestHeader&,
             body: const u8[:], out_frame: u8[>..]&, defer_out: DeferredPollSpec&) {
     out_frame.clear();
@@ -506,7 +505,7 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
         }
         var u = identity_ctx::UserAggregate { .. };
         var tok: u8[>..] = []; var exp: u64 = 0;
-        let lerr = identity_service::cmd_login_user(db, uname, pw, ctx.jwt_secret[..], kboot_ddd::now_sec(), u, tok, exp);
+        let lerr = identity_service::cmd_login_user(db.connection, uname, pw, ctx.jwt_secret[..], kboot_ddd::now_sec(), u, tok, exp);
         if kboot_ddd::is_err(lerr) {
             let ec = identity_ctx::domain_err_code(lerr);
             let reason = if ec == identity_ctx::ERR_USER_INACTIVE { cluster_ctx::EVICT_USER_INACTIVE } else { cluster_ctx::EVICT_INVALID_CREDENTIALS };
@@ -514,7 +513,7 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
             return;
         }
         var cs = cluster_ctx::ClientSessionEntity { .. };
-        let rerr = system_service::cmd_register_session(db, u.user_id, sess.transport, sess.address[..],
+        let rerr = system_service::cmd_register_session(db.connection, u.user_id, sess.transport, sess.address[..],
             req_h.client_lo, req_h.client_hi, now_us, cs);
         if kboot_ddd::is_err(rerr) {
             write_reply(db, req_h, identity_ctx::domain_err_code(rerr), "", now_us, out_frame);
@@ -530,7 +529,7 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
         sess.last_request = req_h.request;
 
         var cid = cluster_ctx::ClusterIdentity { .. };
-        system_service::qry_cluster_identity(db, cid);
+        system_service::qry_cluster_identity(db.connection, cid);
         var pay: u8[>..] = [];
         binary::write_u32le(pay, u.user_id);
         if code == wire_ctx::CMD_LOGIN_REGISTER {
@@ -551,13 +550,13 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
         }
         var u = identity_ctx::UserAggregate { .. };
         var tok: u8[>..] = []; var exp: u64 = 0;
-        let lerr = identity_service::cmd_login_with_pat(db, raw_pat, ctx.jwt_secret[..], now_us, u, tok, exp);
+        let lerr = identity_service::cmd_login_with_pat(db.connection, raw_pat, ctx.jwt_secret[..], now_us, u, tok, exp);
         if kboot_ddd::is_err(lerr) {
             wire_ctx::encode_vsr_eviction_frame(req_h.client_lo, req_h.client_hi, cluster_ctx::EVICT_INVALID_TOKEN, out_frame);
             return;
         }
         var cs = cluster_ctx::ClientSessionEntity { .. };
-        let _ = system_service::cmd_register_session(db, u.user_id, sess.transport, sess.address[..],
+        let _ = system_service::cmd_register_session(db.connection, u.user_id, sess.transport, sess.address[..],
             req_h.client_lo, req_h.client_hi, now_us, cs);
         sess.client_id = cs.client_id;
         sess.session_id = cs.session_id;
@@ -567,7 +566,7 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
         sess.last_request = req_h.request;
 
         var cid = cluster_ctx::ClusterIdentity { .. };
-        system_service::qry_cluster_identity(db, cid);
+        system_service::qry_cluster_identity(db.connection, cid);
         var pay: u8[>..] = [];
         binary::write_u32le(pay, u.user_id);
         if code == wire_ctx::CMD_LOGIN_REGISTER_WITH_PAT {
@@ -613,7 +612,7 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
 
     // Load authenticated actor & permissions
     var actor = identity_ctx::UserAggregate { .. };
-    let afound, _ = identity_service::qry_get_user_by_id(db, sess.user_id, actor);
+    let afound, _ = identity_service::qry_get_user_by_id(db.connection, sess.user_id, actor);
     if !afound || actor.status != identity_ctx::USER_STATUS_ACTIVE {
         sess.evicted = true;
         wire_ctx::encode_vsr_eviction_frame(req_h.client_lo, req_h.client_hi, cluster_ctx::EVICT_USER_INACTIVE, out_frame);
@@ -626,14 +625,14 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
                       identity_ctx::can_manage_servers(actor.user_id, actor.permissions);
     if from_leader {
         let leader_id: u32 = req_h.replica & 0x7F;
-        let verr = system_service::cmd_sync_view(db, req_h.view, if leader_id == 0 { 1 } else { leader_id });
+        let verr = system_service::cmd_sync_view(db.connection, req_h.view, if leader_id == 0 { 1 } else { leader_id });
         if kboot_ddd::is_err(verr) {
             write_reply(db, req_h, identity_ctx::domain_err_code(verr), "", now_us, out_frame);
             return;
         }
     }
     if is_rep && code != wire_ctx::CMD_LOGOUT_USER && code != wire_ctx::CMD_MANAGE_CLUSTER {
-        let werr = cluster_ctx::can_accept_write(http_router::local_node_role(db, ctx.cluster), from_leader);
+        let werr = cluster_ctx::can_accept_write(broker_runtime::local_node_role(db, ctx.cluster), from_leader);
         if kboot_ddd::is_err(werr) {
             write_reply(db, req_h, identity_ctx::domain_err_code(werr), "", now_us, out_frame);
             return;
@@ -642,7 +641,7 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
 
     // --- Logout & Session ---
     if code == wire_ctx::CMD_LOGOUT_USER {
-        system_service::cmd_logout_session(db, sess.client_id, now_us);
+        system_service::cmd_logout_session(db.connection, sess.client_id, now_us);
         sess.authenticated = false;
         sess.evicted = true;
         write_reply(db, req_h, identity_ctx::ERR_OK, "", now_us, out_frame);
@@ -659,7 +658,7 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
             write_reply(db, req_h, identity_ctx::ERR_UNAUTHORIZED, "", now_us, out_frame); return;
         }
         var st = system_service::SystemStats { .. };
-        system_service::qry_stats(db, ctx.start_time_us, now_us, st);
+        system_service::qry_stats(db.connection, ctx.start_time_us, now_us, st);
         var pay: u8[>..] = [];
         binary::write_u32le(pay, st.process_id);
         binary::write_f32le(pay, 0.0);
@@ -689,7 +688,7 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
     }
     if code == wire_ctx::CMD_GET_CLUSTER_IDENTITY {
         var cid = cluster_ctx::ClusterIdentity { .. };
-        system_service::qry_cluster_identity(db, cid);
+        system_service::qry_cluster_identity(db.connection, cid);
         var pay: u8[>..] = [];
         pay.append(cid.cluster_uid[..]);
         wire_ctx::write_wire_name(pay, cid.cluster_name[..]);
@@ -698,9 +697,9 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
     }
     if code == wire_ctx::CMD_GET_CLUSTER_METADATA {
         var cid = cluster_ctx::ClusterIdentity { .. };
-        system_service::qry_cluster_identity(db, cid);
+        system_service::qry_cluster_identity(db.connection, cid);
         var nodes: cluster_ctx::ClusterNodeEntity[>..] = [];
-        system_service::qry_list_cluster_nodes(db, nodes);
+        system_service::qry_list_cluster_nodes(db.connection, nodes);
         var pay: u8[>..] = [];
         wire_ctx::write_len32_str(pay, cid.cluster_name[..]);
         binary::write_u32le(pay, nodes.len as! u32);
@@ -730,7 +729,7 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
     }
     if code == wire_ctx::CMD_GET_CLIENTS {
         var cls: cluster_ctx::ClientSessionEntity[>..] = [];
-        let _ = system_service::qry_list_clients(db, cls);
+        let _ = system_service::qry_list_clients(db.connection, cls);
         var pay: u8[>..] = [];
         for i in cls.len { encode_client_resp(cls[i], pay); }
         write_reply(db, req_h, identity_ctx::ERR_OK, pay[..], now_us, out_frame);
@@ -741,7 +740,7 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
         let cid, ok = binary::read_u32le(r);
         if !ok { write_reply(db, req_h, identity_ctx::ERR_INVALID_FORMAT, "", now_us, out_frame); return; }
         var c = cluster_ctx::ClientSessionEntity { .. };
-        let found, err = system_service::qry_get_client(db, cid, c);
+        let found, err = system_service::qry_get_client(db.connection, cid, c);
         if kboot_ddd::is_err(err) { write_reply(db, req_h, identity_ctx::domain_err_code(err), "", now_us, out_frame); return; }
         if !found { write_reply(db, req_h, identity_ctx::ERR_CLIENT_NOT_FOUND, "", now_us, out_frame); return; }
         var pay: u8[>..] = [];
@@ -754,7 +753,7 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
         let after_op, o1 = binary::read_u64le(r);
         let lim, o2 = binary::read_u32le(r);
         var chgs: cluster_ctx::MetadataChangeRecord[>..] = [];
-        system_service::qry_metadata_changes(db, if o1 { after_op } else { 0 }, if o2 { lim } else { 100 }, chgs);
+        system_service::qry_metadata_changes(db.connection, if o1 { after_op } else { 0 }, if o2 { lim } else { 100 }, chgs);
         var pay: u8[>..] = [];
         binary::write_u32le(pay, chgs.len as! u32);
         for i in chgs.len {
@@ -769,9 +768,9 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
     }
     if code == wire_ctx::CMD_GET_CLUSTER_MEMBERS {
         var vsr = cluster_ctx::VsrMetadataState { .. };
-        system_service::qry_local_vsr_state(db, vsr);
+        system_service::qry_local_vsr_state(db.connection, vsr);
         var nodes: cluster_ctx::ClusterNodeEntity[>..] = [];
-        system_service::qry_list_cluster_nodes(db, nodes);
+        system_service::qry_list_cluster_nodes(db.connection, nodes);
         var pay: u8[>..] = [];
         binary::write_u32le(pay, vsr.view);
         binary::write_u32le(pay, nodes.len as! u32);
@@ -788,7 +787,7 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
     }
     if code == wire_ctx::CMD_GET_CLUSTER_OPERATION {
         var ops: cluster_ctx::ClusterOperationEntity[>..] = [];
-        system_service::qry_list_cluster_ops(db, ops);
+        system_service::qry_list_cluster_ops(db.connection, ops);
         var pay: u8[>..] = [];
         binary::write_u32le(pay, ops.len as! u32);
         for i in ops.len {
@@ -810,7 +809,7 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
         if !ok { write_reply(db, req_h, identity_ctx::ERR_INVALID_FORMAT, "", now_us, out_frame); return; }
         if action == "promote" {
             var new_view: u32 = 0;
-            let perr = system_service::cmd_promote_local_node(db, ctx.cluster.node_id, now_us, new_view);
+            let perr = system_service::cmd_promote_local_node(db.connection, ctx.cluster.node_id, now_us, new_view);
             if kboot_ddd::is_err(perr) { write_reply(db, req_h, identity_ctx::domain_err_code(perr), "", now_us, out_frame); return; }
             var pay: u8[>..] = [];
             binary::write_u32le(pay, ctx.cluster.node_id);
@@ -826,7 +825,7 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
                 write_reply(db, req_h, identity_ctx::ERR_INVALID_FORMAT, "", now_us, out_frame); return;
             }
             var local_v: u32 = 0;
-            let granted = system_service::cmd_vote_view(db, c_view, c_id, c_log_len, now_us, local_v);
+            let granted = system_service::cmd_vote_view(db.connection, c_view, c_id, c_log_len, now_us, local_v);
             var pay: u8[>..] = [];
             pay.push(if granted { 1 } else { 0 });
             binary::write_u32le(pay, local_v);
@@ -840,7 +839,7 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
         if !identity_ctx::can_manage_servers(actor.user_id, actor.permissions) {
             write_reply(db, req_h, identity_ctx::ERR_UNAUTHORIZED, "", now_us, out_frame); return;
         }
-        if !hot_engine::flush_all(db) {
+        if !hot_engine::flush_all(db.connection) {
             write_reply(db, req_h, identity_ctx::ERR_SNAPSHOT_FILE_ERROR, "", now_us, out_frame); return;
         }
         var snap: u8[>..] = [];
@@ -873,7 +872,7 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
             perms = p2;
         }
         var u = identity_ctx::UserAggregate { .. };
-        let err = identity_service::cmd_create_user(db, uname, pw, st, perms, "{}", now_us, corr, u);
+        let err = identity_service::cmd_create_user(db.connection, uname, pw, st, perms, "{}", now_us, corr, u);
         if kboot_ddd::is_err(err) { write_reply(db, req_h, identity_ctx::domain_err_code(err), "", now_us, out_frame); return; }
         var pay: u8[>..] = [];
         encode_user_resp(u, true, pay);
@@ -888,7 +887,7 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
         let uid, ok = wire_ctx::read_wire_identifier(r);
         if !ok { write_reply(db, req_h, identity_ctx::ERR_INVALID_FORMAT, "", now_us, out_frame); return; }
         var u = identity_ctx::UserAggregate { .. };
-        let err = identity_service::qry_get_user(db, uid, u);
+        let err = identity_service::qry_get_user(db.connection, uid, u);
         if kboot_ddd::is_err(err) { write_reply(db, req_h, identity_ctx::domain_err_code(err), "", now_us, out_frame); return; }
         var pay: u8[>..] = [];
         encode_user_resp(u, true, pay);
@@ -902,7 +901,7 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
         var r = binary::reader(body);
         let pq, _ = wire_ctx::read_wire_page_query(r);
         var list: identity_ctx::UserAggregate[>..] = []; var nc: u8[>..] = [];
-        let _ = identity_service::qry_list_users(db, pq, list, nc);
+        let _ = identity_service::qry_list_users(db.connection, pq, list, nc);
         var pay: u8[>..] = [];
         pay.push(0);
         binary::write_u32le(pay, list.len as! u32);
@@ -927,7 +926,7 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
             if !pok { write_reply(db, req_h, identity_ctx::ERR_INVALID_FORMAT, "", now_us, out_frame); return; }
             perms = p2;
         }
-        let err = identity_service::cmd_update_permissions(db, uid, perms, now_us, corr);
+        let err = identity_service::cmd_update_permissions(db.connection, uid, perms, now_us, corr);
         write_reply(db, req_h, identity_ctx::domain_err_code(err), "", now_us, out_frame);
         return;
     }
@@ -938,7 +937,7 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
         let new_pw, o3 = wire_ctx::read_wire_name(r);
         if !(o1 && o2 && o3) { write_reply(db, req_h, identity_ctx::ERR_INVALID_FORMAT, "", now_us, out_frame); return; }
         let is_admin = identity_ctx::can_manage_users(actor.user_id, actor.permissions);
-        let err = identity_service::cmd_change_password(db, uid, cur_pw, new_pw, is_admin, now_us, corr);
+        let err = identity_service::cmd_change_password(db.connection, uid, cur_pw, new_pw, is_admin, now_us, corr);
         write_reply(db, req_h, identity_ctx::domain_err_code(err), "", now_us, out_frame);
         return;
     }
@@ -951,7 +950,7 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
             let sid, o1 = wire_ctx::read_wire_identifier(r);
             let nm, o2 = wire_ctx::read_wire_name(r);
             if !(o1 && o2) { write_reply(db, req_h, identity_ctx::ERR_INVALID_FORMAT, "", now_us, out_frame); return; }
-            let err = topology_service::cmd_update_stream(db, sid, nm, true, "{}", false, now_us, corr);
+            let err = topology_service::cmd_update_stream(db.connection, sid, nm, true, "{}", false, now_us, corr);
             write_reply(db, req_h, identity_ctx::domain_err_code(err), "", now_us, out_frame);
             return;
         }
@@ -960,7 +959,7 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
             let tid, o2 = wire_ctx::read_wire_identifier(r);
             let nm, o3 = wire_ctx::read_wire_name(r);
             if !(o1 && o2 && o3) { write_reply(db, req_h, identity_ctx::ERR_INVALID_FORMAT, "", now_us, out_frame); return; }
-            let err = topology_service::cmd_update_topic(db, sid, tid, nm, true, 1, false, 0, false, 0, false, 1, false, 0, false, "{}", false, now_us, corr);
+            let err = topology_service::cmd_update_topic(db.connection, sid, tid, nm, true, 1, false, 0, false, 0, false, 1, false, 0, false, "{}", false, now_us, corr);
             write_reply(db, req_h, identity_ctx::domain_err_code(err), "", now_us, out_frame);
             return;
         }
@@ -972,7 +971,7 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
             let nm, o2 = wire_ctx::read_wire_name(r);
             let st_b, o3 = binary::read_u8(r);
             if !(o1 && o2 && o3) { write_reply(db, req_h, identity_ctx::ERR_INVALID_FORMAT, "", now_us, out_frame); return; }
-            let err = identity_service::cmd_update_user(db, uid, nm, nm.len > 0, st_b, st_b > 0, "{}", false, now_us, corr);
+            let err = identity_service::cmd_update_user(db.connection, uid, nm, nm.len > 0, st_b, st_b > 0, "{}", false, now_us, corr);
             write_reply(db, req_h, identity_ctx::domain_err_code(err), "", now_us, out_frame);
             return;
         }
@@ -986,7 +985,7 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
         var r = binary::reader(body);
         let uid, ok = wire_ctx::read_wire_identifier(r);
         if !ok { write_reply(db, req_h, identity_ctx::ERR_INVALID_FORMAT, "", now_us, out_frame); return; }
-        let err = identity_service::cmd_delete_user(db, uid, now_us, corr);
+        let err = identity_service::cmd_delete_user(db.connection, uid, now_us, corr);
         write_reply(db, req_h, identity_ctx::domain_err_code(err), "", now_us, out_frame);
         return;
     }
@@ -996,7 +995,7 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
         let exp, o2 = binary::read_u64le(r);
         if !(o1 && o2) { write_reply(db, req_h, identity_ctx::ERR_INVALID_FORMAT, "", now_us, out_frame); return; }
         var raw_tok: u8[>..] = [];
-        let err = identity_service::cmd_create_pat(db, actor.user_id, nm, exp, now_us, corr, raw_tok);
+        let err = identity_service::cmd_create_pat(db.connection, actor.user_id, nm, exp, now_us, corr, raw_tok);
         if kboot_ddd::is_err(err) { write_reply(db, req_h, identity_ctx::domain_err_code(err), "", now_us, out_frame); return; }
         var pay: u8[>..] = [];
         wire_ctx::write_wire_name(pay, raw_tok[..]);
@@ -1005,7 +1004,7 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
     }
     if code == wire_ctx::CMD_GET_PATS {
         var pats: identity_ctx::PersonalAccessTokenEntity[>..] = [];
-        let _ = identity_service::qry_list_pats(db, actor.user_id, pats);
+        let _ = identity_service::qry_list_pats(db.connection, actor.user_id, pats);
         var pay: u8[>..] = [];
         for i in pats.len {
             wire_ctx::write_wire_name(pay, pats[i].name[..]);
@@ -1018,7 +1017,7 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
         var r = binary::reader(body);
         let nm, o1 = wire_ctx::read_wire_name(r);
         if !o1 { write_reply(db, req_h, identity_ctx::ERR_INVALID_FORMAT, "", now_us, out_frame); return; }
-        let err = identity_service::cmd_delete_pat(db, actor.user_id, nm, now_us, corr);
+        let err = identity_service::cmd_delete_pat(db.connection, actor.user_id, nm, now_us, corr);
         write_reply(db, req_h, identity_ctx::domain_err_code(err), "", now_us, out_frame);
         return;
     }
@@ -1032,10 +1031,10 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
         let nm, ok = wire_ctx::read_wire_name(r);
         if !ok { write_reply(db, req_h, identity_ctx::ERR_INVALID_FORMAT, "", now_us, out_frame); return; }
         var s = stream_ctx::StreamAggregate { .. };
-        let err = topology_service::cmd_create_stream(db, nm, "{}", now_us, corr, s);
+        let err = topology_service::cmd_create_stream(db.connection, nm, "{}", now_us, corr, s);
         if kboot_ddd::is_err(err) { write_reply(db, req_h, identity_ctx::domain_err_code(err), "", now_us, out_frame); return; }
         if !from_leader && ctx.cluster.peer_count > 0 {
-            let qerr = http_router::replicate_http_cmd(ctx, db, wire_ctx::CMD_CREATE_STREAM, body);
+            let qerr = broker_runtime::replicate_command(ctx, db, wire_ctx::CMD_CREATE_STREAM, body);
             if kboot_ddd::is_err(qerr) { write_reply(db, req_h, identity_ctx::domain_err_code(qerr), "", now_us, out_frame); return; }
         }
         var pay: u8[>..] = [];
@@ -1048,7 +1047,7 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
         let sid, ok = wire_ctx::read_wire_identifier(r);
         if !ok { write_reply(db, req_h, identity_ctx::ERR_INVALID_FORMAT, "", now_us, out_frame); return; }
         var s = stream_ctx::StreamAggregate { .. };
-        let err = topology_service::qry_get_stream(db, sid, s);
+        let err = topology_service::qry_get_stream(db.connection, sid, s);
         if kboot_ddd::is_err(err) { write_reply(db, req_h, identity_ctx::domain_err_code(err), "", now_us, out_frame); return; }
         if !identity_ctx::can_read_stream(actor.user_id, actor.permissions, s.stream_id) {
             write_reply(db, req_h, identity_ctx::ERR_UNAUTHORIZED, "", now_us, out_frame); return;
@@ -1065,7 +1064,7 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
         var r = binary::reader(body);
         let pq, _ = wire_ctx::read_wire_page_query(r);
         var list: stream_ctx::StreamAggregate[>..] = []; var nc: u8[>..] = [];
-        let _ = topology_service::qry_list_streams(db, pq, list, nc);
+        let _ = topology_service::qry_list_streams(db.connection, pq, list, nc);
         var pay: u8[>..] = [];
         pay.push(0); // next_cursor_len
         binary::write_u32le(pay, list.len as! u32);
@@ -1078,14 +1077,14 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
         let sid, ok = wire_ctx::read_wire_identifier(r);
         if !ok { write_reply(db, req_h, identity_ctx::ERR_INVALID_FORMAT, "", now_us, out_frame); return; }
         var s = stream_ctx::StreamAggregate { .. };
-        let serr = topology_service::qry_get_stream(db, sid, s);
+        let serr = topology_service::qry_get_stream(db.connection, sid, s);
         if kboot_ddd::is_err(serr) { write_reply(db, req_h, identity_ctx::domain_err_code(serr), "", now_us, out_frame); return; }
         if !identity_ctx::can_manage_stream(actor.user_id, actor.permissions, s.stream_id) {
             write_reply(db, req_h, identity_ctx::ERR_UNAUTHORIZED, "", now_us, out_frame); return;
         }
-        let err = topology_service::cmd_delete_stream(db, ctx.data_dir[..], sid, now_us, corr);
+        let err = topology_service::cmd_delete_stream(db.connection, ctx.data_dir[..], sid, now_us, corr);
         if !kboot_ddd::is_err(err) && !from_leader && ctx.cluster.peer_count > 0 {
-            let qerr = http_router::replicate_http_cmd(ctx, db, wire_ctx::CMD_DELETE_STREAM, body);
+            let qerr = broker_runtime::replicate_command(ctx, db, wire_ctx::CMD_DELETE_STREAM, body);
             if kboot_ddd::is_err(qerr) { write_reply(db, req_h, identity_ctx::domain_err_code(qerr), "", now_us, out_frame); return; }
         }
         write_reply(db, req_h, identity_ctx::domain_err_code(err), "", now_us, out_frame);
@@ -1106,16 +1105,16 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
             write_reply(db, req_h, identity_ctx::ERR_INVALID_FORMAT, "", now_us, out_frame); return;
         }
         var s = stream_ctx::StreamAggregate { .. };
-        let serr = topology_service::qry_get_stream(db, sid, s);
+        let serr = topology_service::qry_get_stream(db.connection, sid, s);
         if kboot_ddd::is_err(serr) { write_reply(db, req_h, identity_ctx::domain_err_code(serr), "", now_us, out_frame); return; }
         if !identity_ctx::can_manage_topics(actor.user_id, actor.permissions, s.stream_id) {
             write_reply(db, req_h, identity_ctx::ERR_UNAUTHORIZED, "", now_us, out_frame); return;
         }
         var t = stream_ctx::TopicAggregate { .. };
-        let err = topology_service::cmd_create_topic(db, ctx.data_dir[..], sid, nm, pcnt, comp, rf, mexp, mts, 0, "{}", now_us, corr, t);
+        let err = topology_service::cmd_create_topic(db.connection, ctx.data_dir[..], sid, nm, pcnt, comp, rf, mexp, mts, 0, "{}", now_us, corr, t);
         if kboot_ddd::is_err(err) { write_reply(db, req_h, identity_ctx::domain_err_code(err), "", now_us, out_frame); return; }
         if !from_leader && ctx.cluster.peer_count > 0 {
-            let qerr = http_router::replicate_http_cmd(ctx, db, wire_ctx::CMD_CREATE_TOPIC, body);
+            let qerr = broker_runtime::replicate_command(ctx, db, wire_ctx::CMD_CREATE_TOPIC, body);
             if kboot_ddd::is_err(qerr) { write_reply(db, req_h, identity_ctx::domain_err_code(qerr), "", now_us, out_frame); return; }
         }
         var pay: u8[>..] = [];
@@ -1129,7 +1128,7 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
         let tid, o2 = wire_ctx::read_wire_identifier(r);
         if !(o1 && o2) { write_reply(db, req_h, identity_ctx::ERR_INVALID_FORMAT, "", now_us, out_frame); return; }
         var t = stream_ctx::TopicAggregate { .. };
-        let err = topology_service::qry_get_topic(db, sid, tid, t);
+        let err = topology_service::qry_get_topic(db.connection, sid, tid, t);
         if kboot_ddd::is_err(err) { write_reply(db, req_h, identity_ctx::domain_err_code(err), "", now_us, out_frame); return; }
         if !identity_ctx::can_read_topic(actor.user_id, actor.permissions, t.stream_id, t.topic_id) {
             write_reply(db, req_h, identity_ctx::ERR_UNAUTHORIZED, "", now_us, out_frame); return;
@@ -1145,7 +1144,7 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
         if !o1 { write_reply(db, req_h, identity_ctx::ERR_INVALID_FORMAT, "", now_us, out_frame); return; }
         let pq, _ = wire_ctx::read_wire_page_query(r);
         var list: stream_ctx::TopicAggregate[>..] = []; var nc: u8[>..] = [];
-        let err = topology_service::qry_list_topics(db, sid, pq, list, nc);
+        let err = topology_service::qry_list_topics(db.connection, sid, pq, list, nc);
         if kboot_ddd::is_err(err) { write_reply(db, req_h, identity_ctx::domain_err_code(err), "", now_us, out_frame); return; }
         var pay: u8[>..] = [];
         pay.push(0);
@@ -1159,9 +1158,9 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
         let sid, o1 = wire_ctx::read_wire_identifier(r);
         let tid, o2 = wire_ctx::read_wire_identifier(r);
         if !(o1 && o2) { write_reply(db, req_h, identity_ctx::ERR_INVALID_FORMAT, "", now_us, out_frame); return; }
-        let err = topology_service::cmd_delete_topic(db, ctx.data_dir[..], sid, tid, now_us, corr);
+        let err = topology_service::cmd_delete_topic(db.connection, ctx.data_dir[..], sid, tid, now_us, corr);
         if !kboot_ddd::is_err(err) && !from_leader && ctx.cluster.peer_count > 0 {
-            let qerr = http_router::replicate_http_cmd(ctx, db, wire_ctx::CMD_DELETE_TOPIC, body);
+            let qerr = broker_runtime::replicate_command(ctx, db, wire_ctx::CMD_DELETE_TOPIC, body);
             if kboot_ddd::is_err(qerr) { write_reply(db, req_h, identity_ctx::domain_err_code(qerr), "", now_us, out_frame); return; }
         }
         write_reply(db, req_h, identity_ctx::domain_err_code(err), "", now_us, out_frame);
@@ -1175,10 +1174,10 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
         let tid, o2 = wire_ctx::read_wire_identifier(r);
         if !(o1 && o2) { write_reply(db, req_h, identity_ctx::ERR_INVALID_FORMAT, "", now_us, out_frame); return; }
         var t = stream_ctx::TopicAggregate { .. };
-        let terr = topology_service::qry_get_topic(db, sid, tid, t);
+        let terr = topology_service::qry_get_topic(db.connection, sid, tid, t);
         if kboot_ddd::is_err(terr) { write_reply(db, req_h, identity_ctx::domain_err_code(terr), "", now_us, out_frame); return; }
         var parts: stream_ctx::PartitionEntity[>..] = [];
-        let _ = topology_service::qry_list_partitions(db, t.stream_id, t.topic_id, parts);
+        let _ = topology_service::qry_list_partitions(db.connection, t.stream_id, t.topic_id, parts);
         var pay: u8[>..] = [];
         binary::write_u32le(pay, parts.len as! u32);
         for i in parts.len {
@@ -1199,9 +1198,9 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
         let cnt, o3 = binary::read_u32le(r);
         if !(o1 && o2 && o3) { write_reply(db, req_h, identity_ctx::ERR_INVALID_FORMAT, "", now_us, out_frame); return; }
         let err = if code == wire_ctx::CMD_CREATE_PARTITIONS {
-            topology_service::cmd_create_partitions(db, ctx.data_dir[..], sid, tid, cnt, now_us, corr)
+            topology_service::cmd_create_partitions(db.connection, ctx.data_dir[..], sid, tid, cnt, now_us, corr)
         } else {
-            topology_service::cmd_delete_partitions(db, ctx.data_dir[..], sid, tid, cnt, now_us, corr)
+            topology_service::cmd_delete_partitions(db.connection, ctx.data_dir[..], sid, tid, cnt, now_us, corr)
         };
         write_reply(db, req_h, identity_ctx::domain_err_code(err), "", now_us, out_frame);
         return;
@@ -1213,7 +1212,7 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
         let pid, o3 = binary::read_u32le(r);
         let scnt, o4 = binary::read_u32le(r);
         if !(o1 && o2 && o3 && o4) { write_reply(db, req_h, identity_ctx::ERR_INVALID_FORMAT, "", now_us, out_frame); return; }
-        let err = topology_service::cmd_delete_segments(db, ctx.data_dir[..], sid, tid, pid, scnt, now_us, corr);
+        let err = topology_service::cmd_delete_segments(db.connection, ctx.data_dir[..], sid, tid, pid, scnt, now_us, corr);
         write_reply(db, req_h, identity_ctx::domain_err_code(err), "", now_us, out_frame);
         return;
     }
@@ -1237,7 +1236,7 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
             if oa && ack_b == 0 { ack_none = true; }
         }
         var t = stream_ctx::TopicAggregate { .. };
-        let terr = topology_service::qry_get_topic_fast(db, sid, tid, t);
+        let terr = topology_service::qry_get_topic_fast(db.connection, sid, tid, t);
         if kboot_ddd::is_err(terr) { write_reply(db, req_h, identity_ctx::domain_err_code(terr), "", now_us, out_frame); return; }
         if !identity_ctx::can_send_messages(actor.user_id, actor.permissions, t.stream_id, t.topic_id) {
             write_reply(db, req_h, identity_ctx::ERR_UNAUTHORIZED, "", now_us, out_frame); return;
@@ -1247,14 +1246,14 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
         let perr = message_ctx::parse_client_batch(body[meta_end..], bhdr, mlist);
         if kboot_ddd::is_err(perr) { write_reply(db, req_h, identity_ctx::domain_err_code(perr), "", now_us, out_frame); return; }
         var sr = messaging_service::SendResult { .. };
-        let serr = messaging_service::cmd_send_messages(db, ctx.data_dir[..], ctx.enc, sid, tid, part,
+        let serr = messaging_service::cmd_send_messages(db.connection, ctx.data_dir[..], ctx.enc, sid, tid, part,
             bhdr.producer_id, bhdr.epoch, bhdr.base_sequence, bhdr.flags, mlist, !ack_none, now_us, corr, sr);
         if kboot_ddd::is_err(serr) { write_reply(db, req_h, identity_ctx::domain_err_code(serr), "", now_us, out_frame); return; }
         if !from_leader && ctx.cluster.peer_count > 0 && !sr.deduplicated {
             var rbody: u8[>..] = [];
             vsr_replicator::build_replicated_send_body(sid, tid, sr.partition_id,
                 bhdr.producer_id, bhdr.epoch, bhdr.base_sequence, bhdr.flags, sr.timestamp, mlist, rbody);
-            let qerr = http_router::replicate_http_cmd(ctx, db, wire_ctx::CMD_SEND_MESSAGES, rbody[..]);
+            let qerr = broker_runtime::replicate_command(ctx, db, wire_ctx::CMD_SEND_MESSAGES, rbody[..]);
             if kboot_ddd::is_err(qerr) { write_reply(db, req_h, identity_ctx::domain_err_code(qerr), "", now_us, out_frame); return; }
         }
         var pay: u8[>..] = [];
@@ -1301,7 +1300,7 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
         }
 
         var t = stream_ctx::TopicAggregate { .. };
-        let terr = topology_service::qry_get_topic_fast(db, sid, tid, t);
+        let terr = topology_service::qry_get_topic_fast(db.connection, sid, tid, t);
         if kboot_ddd::is_err(terr) { write_reply(db, req_h, identity_ctx::domain_err_code(terr), "", now_us, out_frame); return; }
         if !identity_ctx::can_poll_messages(actor.user_id, actor.permissions, t.stream_id, t.topic_id) {
             write_reply(db, req_h, identity_ctx::ERR_UNAUTHORIZED, "", now_us, out_frame); return;
@@ -1312,7 +1311,7 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
         // Zero-copy hot-slab TCP poll fast path (0 decode, 0 re-encode, 0 re-hash, direct reply frame!)
         if code == wire_ctx::CMD_POLL_MESSAGES {
             var raw_batch: u8[>..] = [];
-            let hit = messaging_service::try_poll_raw_fast(db, ctx.enc, t, cref, has_pid, raw_pid,
+            let hit = messaging_service::try_poll_raw_fast(db.connection, ctx.enc, t, cref, has_pid, raw_pid,
                     strat, cnt, do_commit, now_us, pr, raw_batch);
             if hit < 0 {
                 write_reply(db, req_h, identity_ctx::ERR_ERROR, "", now_us, out_frame);
@@ -1324,7 +1323,7 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
             }
         }
         var msgs = message_ctx::MessageList { .. };
-        let perr = messaging_service::qry_poll_messages(db, ctx.data_dir[..], ctx.enc, cref,
+        let perr = messaging_service::qry_poll_messages(db.connection, ctx.data_dir[..], ctx.enc, cref,
             sess.client_id, req_h.owner_generation as! u32, sid, tid, has_pid, raw_pid,
             strat, cnt, do_commit, now_us, pr, msgs);
         if kboot_ddd::is_err(perr) { write_reply(db, req_h, identity_ctx::domain_err_code(perr), "", now_us, out_frame); return; }
@@ -1356,7 +1355,7 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
             return;
         }
         if ack_on_read && commit_off > 0 && msgs.metas.len > 0 {
-            let _ = messaging_service::cmd_store_consumer_offset(db, cref, sess.client_id,
+            let _ = messaging_service::cmd_store_consumer_offset(db.connection, cref, sess.client_id,
                 req_h.owner_generation as! u32, sid, tid, true, pr.partition_id, commit_off, now_us);
         }
         var pay: u8[>..] = [];
@@ -1374,16 +1373,16 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
         if !(o1 && o2 && o3 && o4) { write_reply(db, req_h, identity_ctx::ERR_INVALID_FORMAT, "", now_us, out_frame); return; }
         let cref = message_ctx::ConsumerRef { kind: message_ctx::CONSUMER_INDIVIDUAL, id: stream_ctx::id_numeric(sess.client_id) };
         var t = stream_ctx::TopicAggregate { .. };
-        let terr = topology_service::qry_get_topic_fast(db, sid, tid, t);
+        let terr = topology_service::qry_get_topic_fast(db.connection, sid, tid, t);
         if kboot_ddd::is_err(terr) { write_reply(db, req_h, identity_ctx::domain_err_code(terr), "", now_us, out_frame); return; }
         var pr = messaging_service::PollResult { .. };
         var raw_batch: u8[>..] = [];
-        if messaging_service::try_poll_raw_fast(db, ctx.enc, t, cref, true, pid, strat, 1000, false, now_us, pr, raw_batch) == 1 {
+        if messaging_service::try_poll_raw_fast(db.connection, ctx.enc, t, cref, true, pid, strat, 1000, false, now_us, pr, raw_batch) == 1 {
             write_reply_poll_raw_direct(db, req_h, pr, raw_batch[..], true, now_us, out_frame);
             return;
         }
         var msgs = message_ctx::MessageList { .. };
-        let perr = messaging_service::qry_poll_messages(db, ctx.data_dir[..], ctx.enc, cref,
+        let perr = messaging_service::qry_poll_messages(db.connection, ctx.data_dir[..], ctx.enc, cref,
             sess.client_id, 0, sid, tid, true, pid, strat, 1000, false, now_us, pr, msgs);
         if kboot_ddd::is_err(perr) { write_reply(db, req_h, identity_ctx::domain_err_code(perr), "", now_us, out_frame); return; }
         var pay: u8[>..] = [];
@@ -1401,7 +1400,7 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
         let raw_pid, o4 = binary::read_u32le(r);
         if !(o1 && o2 && o3 && o4) { write_reply(db, req_h, identity_ctx::ERR_INVALID_FORMAT, "", now_us, out_frame); return; }
         var found = false; var info = consumer_group_ctx::ConsumerOffsetInfo { .. };
-        let err = messaging_service::qry_get_consumer_offset(db, cref, sess.client_id, sid, tid,
+        let err = messaging_service::qry_get_consumer_offset(db.connection, cref, sess.client_id, sid, tid,
             raw_pid != 0xFFFFFFFF, raw_pid, found, info);
         if kboot_ddd::is_err(err) { write_reply(db, req_h, identity_ctx::domain_err_code(err), "", now_us, out_frame); return; }
         var pay: u8[>..] = [];
@@ -1421,10 +1420,10 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
         let raw_pid, o4 = binary::read_u32le(r);
         let off, o5 = binary::read_u64le(r);
         if !(o1 && o2 && o3 && o4 && o5) { write_reply(db, req_h, identity_ctx::ERR_INVALID_FORMAT, "", now_us, out_frame); return; }
-        let err = messaging_service::cmd_store_consumer_offset(db, cref, sess.client_id,
+        let err = messaging_service::cmd_store_consumer_offset(db.connection, cref, sess.client_id,
             req_h.owner_generation as! u32, sid, tid, raw_pid != 0xFFFFFFFF, raw_pid, off, now_us);
         if !kboot_ddd::is_err(err) && !from_leader && ctx.cluster.peer_count > 0 {
-            let qerr = http_router::replicate_http_cmd(ctx, db, wire_ctx::CMD_STORE_CONSUMER_OFFSET, body);
+            let qerr = broker_runtime::replicate_command(ctx, db, wire_ctx::CMD_STORE_CONSUMER_OFFSET, body);
             if kboot_ddd::is_err(qerr) { write_reply(db, req_h, identity_ctx::domain_err_code(qerr), "", now_us, out_frame); return; }
         }
         write_reply(db, req_h, identity_ctx::domain_err_code(err), "", now_us, out_frame);
@@ -1437,10 +1436,10 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
         let tid, o3 = wire_ctx::read_wire_identifier(r);
         let raw_pid, o4 = binary::read_u32le(r);
         if !(o1 && o2 && o3 && o4) { write_reply(db, req_h, identity_ctx::ERR_INVALID_FORMAT, "", now_us, out_frame); return; }
-        let err = messaging_service::cmd_delete_consumer_offset(db, cref, sess.client_id, sid, tid,
+        let err = messaging_service::cmd_delete_consumer_offset(db.connection, cref, sess.client_id, sid, tid,
             raw_pid != 0xFFFFFFFF, raw_pid);
         if !kboot_ddd::is_err(err) && !from_leader && ctx.cluster.peer_count > 0 {
-            let qerr = http_router::replicate_http_cmd(ctx, db, wire_ctx::CMD_DELETE_CONSUMER_OFFSET, body);
+            let qerr = broker_runtime::replicate_command(ctx, db, wire_ctx::CMD_DELETE_CONSUMER_OFFSET, body);
             if kboot_ddd::is_err(qerr) { write_reply(db, req_h, identity_ctx::domain_err_code(qerr), "", now_us, out_frame); return; }
         }
         write_reply(db, req_h, identity_ctx::domain_err_code(err), "", now_us, out_frame);
@@ -1455,10 +1454,10 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
         let nm, o3 = wire_ctx::read_wire_name(r);
         if !(o1 && o2 && o3) { write_reply(db, req_h, identity_ctx::ERR_INVALID_FORMAT, "", now_us, out_frame); return; }
         var cg = consumer_group_ctx::ConsumerGroupAggregate { .. };
-        let err = consumer_group_service::cmd_create_cg(db, sid, tid, nm, now_us, corr, cg);
+        let err = consumer_group_service::cmd_create_cg(db.connection, sid, tid, nm, now_us, corr, cg);
         if kboot_ddd::is_err(err) { write_reply(db, req_h, identity_ctx::domain_err_code(err), "", now_us, out_frame); return; }
         if !from_leader && ctx.cluster.peer_count > 0 {
-            let qerr = http_router::replicate_http_cmd(ctx, db, wire_ctx::CMD_CREATE_CONSUMER_GROUP, body);
+            let qerr = broker_runtime::replicate_command(ctx, db, wire_ctx::CMD_CREATE_CONSUMER_GROUP, body);
             if kboot_ddd::is_err(qerr) { write_reply(db, req_h, identity_ctx::domain_err_code(qerr), "", now_us, out_frame); return; }
         }
         var pay: u8[>..] = [];
@@ -1473,7 +1472,7 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
         let gid, o3 = wire_ctx::read_wire_identifier(r);
         if !(o1 && o2 && o3) { write_reply(db, req_h, identity_ctx::ERR_INVALID_FORMAT, "", now_us, out_frame); return; }
         var cg = consumer_group_ctx::ConsumerGroupAggregate { .. };
-        let err = consumer_group_service::qry_get_cg(db, sid, tid, gid, cg);
+        let err = consumer_group_service::qry_get_cg(db.connection, sid, tid, gid, cg);
         if kboot_ddd::is_err(err) { write_reply(db, req_h, identity_ctx::domain_err_code(err), "", now_us, out_frame); return; }
         var pay: u8[>..] = [];
         encode_cg_resp(cg, true, pay);
@@ -1487,7 +1486,7 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
         if !(o1 && o2) { write_reply(db, req_h, identity_ctx::ERR_INVALID_FORMAT, "", now_us, out_frame); return; }
         let pq, _ = wire_ctx::read_wire_page_query(r);
         var cgs: consumer_group_ctx::ConsumerGroupAggregate[>..] = []; var nc: u8[>..] = [];
-        let err = consumer_group_service::qry_list_cgs(db, sid, tid, pq, cgs, nc);
+        let err = consumer_group_service::qry_list_cgs(db.connection, sid, tid, pq, cgs, nc);
         if kboot_ddd::is_err(err) { write_reply(db, req_h, identity_ctx::domain_err_code(err), "", now_us, out_frame); return; }
         var pay: u8[>..] = [];
         pay.push(0);
@@ -1502,9 +1501,9 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
         let tid, o2 = wire_ctx::read_wire_identifier(r);
         let gid, o3 = wire_ctx::read_wire_identifier(r);
         if !(o1 && o2 && o3) { write_reply(db, req_h, identity_ctx::ERR_INVALID_FORMAT, "", now_us, out_frame); return; }
-        let err = consumer_group_service::cmd_delete_cg(db, sid, tid, gid, now_us, corr);
+        let err = consumer_group_service::cmd_delete_cg(db.connection, sid, tid, gid, now_us, corr);
         if !kboot_ddd::is_err(err) && !from_leader && ctx.cluster.peer_count > 0 {
-            let qerr = http_router::replicate_http_cmd(ctx, db, wire_ctx::CMD_DELETE_CONSUMER_GROUP, body);
+            let qerr = broker_runtime::replicate_command(ctx, db, wire_ctx::CMD_DELETE_CONSUMER_GROUP, body);
             if kboot_ddd::is_err(qerr) { write_reply(db, req_h, identity_ctx::domain_err_code(qerr), "", now_us, out_frame); return; }
         }
         write_reply(db, req_h, identity_ctx::domain_err_code(err), "", now_us, out_frame);
@@ -1516,7 +1515,7 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
         let tid, o2 = wire_ctx::read_wire_identifier(r);
         let gid, o3 = wire_ctx::read_wire_identifier(r);
         if !(o1 && o2 && o3) { write_reply(db, req_h, identity_ctx::ERR_INVALID_FORMAT, "", now_us, out_frame); return; }
-        let err = consumer_group_service::cmd_join_cg(db, sid, tid, gid, sess.client_id, sess.session_id, now_us, corr);
+        let err = consumer_group_service::cmd_join_cg(db.connection, sid, tid, gid, sess.client_id, sess.session_id, now_us, corr);
         write_reply(db, req_h, identity_ctx::domain_err_code(err), "", now_us, out_frame);
         return;
     }
@@ -1526,7 +1525,7 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
         let tid, o2 = wire_ctx::read_wire_identifier(r);
         let gid, o3 = wire_ctx::read_wire_identifier(r);
         if !(o1 && o2 && o3) { write_reply(db, req_h, identity_ctx::ERR_INVALID_FORMAT, "", now_us, out_frame); return; }
-        let err = consumer_group_service::cmd_leave_cg(db, sid, tid, gid, sess.client_id, now_us, corr);
+        let err = consumer_group_service::cmd_leave_cg(db.connection, sid, tid, gid, sess.client_id, now_us, corr);
         write_reply(db, req_h, identity_ctx::domain_err_code(err), "", now_us, out_frame);
         return;
     }
@@ -1537,7 +1536,7 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
         let gid, o3 = wire_ctx::read_wire_identifier(r);
         if !(o1 && o2 && o3) { write_reply(db, req_h, identity_ctx::ERR_INVALID_FORMAT, "", now_us, out_frame); return; }
         var gen: u32 = 0; var st: u8 = 1; var assigned: u32[>..] = []; var revoked: u32[>..] = [];
-        let err = consumer_group_service::cmd_sync_cg(db, sid, tid, gid, sess.client_id, gen, st, assigned, revoked);
+        let err = consumer_group_service::cmd_sync_cg(db.connection, sid, tid, gid, sess.client_id, gen, st, assigned, revoked);
         if kboot_ddd::is_err(err) { write_reply(db, req_h, identity_ctx::domain_err_code(err), "", now_us, out_frame); return; }
         var pay: u8[>..] = [];
         binary::write_u32le(pay, gen);
@@ -1568,7 +1567,7 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
         var r = binary::reader(body);
         let origin_nm, ok = wire_ctx::read_wire_name(r);
         if !ok { write_reply(db, req_h, identity_ctx::ERR_INVALID_FORMAT, "", now_us, out_frame); return; }
-        let _, oerr = schema::next_meta_op(db, "geo.origin_retired", 0, origin_nm, now_us);
+        let _, oerr = schema::next_meta_op(db.connection, "geo.origin_retired", 0, origin_nm, now_us);
         write_reply(db, req_h, identity_ctx::domain_err_code(oerr), "", now_us, out_frame);
         return;
     }
@@ -1579,10 +1578,10 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
         let pid, o3 = binary::read_u32le(r);
         if !(o1 && o2 && o3) { write_reply(db, req_h, identity_ctx::ERR_INVALID_FORMAT, "", now_us, out_frame); return; }
         var t = stream_ctx::TopicAggregate { .. };
-        let terr = topology_service::qry_get_topic(db, sid, tid, t);
+        let terr = topology_service::qry_get_topic(db.connection, sid, tid, t);
         if kboot_ddd::is_err(terr) { write_reply(db, req_h, identity_ctx::domain_err_code(terr), "", now_us, out_frame); return; }
         var vsr = cluster_ctx::VsrMetadataState { .. };
-        system_service::qry_local_vsr_state(db, vsr);
+        system_service::qry_local_vsr_state(db.connection, vsr);
         var pay: u8[>..] = [];
         binary::write_u32le(pay, t.stream_id);
         binary::write_u32le(pay, t.topic_id);
@@ -1599,10 +1598,10 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
         let tid, o2 = wire_ctx::read_wire_identifier(r);
         if !(o1 && o2) { write_reply(db, req_h, identity_ctx::ERR_INVALID_FORMAT, "", now_us, out_frame); return; }
         var t = stream_ctx::TopicAggregate { .. };
-        let terr = topology_service::qry_get_topic(db, sid, tid, t);
+        let terr = topology_service::qry_get_topic(db.connection, sid, tid, t);
         if kboot_ddd::is_err(terr) { write_reply(db, req_h, identity_ctx::domain_err_code(terr), "", now_us, out_frame); return; }
         var parts: stream_ctx::PartitionEntity[>..] = [];
-        let _ = topology_service::qry_list_partitions(db, t.stream_id, t.topic_id, parts);
+        let _ = topology_service::qry_list_partitions(db.connection, t.stream_id, t.topic_id, parts);
         var pay: u8[>..] = [];
         binary::write_u32le(pay, parts.len as! u32);
         for i in parts.len {
