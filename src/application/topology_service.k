@@ -60,7 +60,7 @@ fn fill_topic_totals(db: const kboot_orm::Db&, t: stream_ctx::TopicAggregate&) {
 // Stream Queries & Commands
 // ---------------------------------------------------------------------------
 
-@kboot_ddd::QueryHandler("GetStream")
+@kboot_ddd::QueryHandlerSync("stream.get_stream")
 fn qry_get_stream(db: const kboot_orm::Db&, id: const stream_ctx::Identifier&,
                   out: stream_ctx::StreamAggregate&) -> kboot_ddd::DomainError {
     let sql: const u8[:] = if id.kind == stream_ctx::ID_KIND_NUMERIC {
@@ -104,7 +104,7 @@ fn qry_get_stream(db: const kboot_orm::Db&, id: const stream_ctx::Identifier&,
     return kboot_ddd::ok_err();
 }
 
-@kboot_ddd::QueryHandler("ListStreams")
+@kboot_ddd::QueryHandlerSync("stream.list_streams")
 fn qry_list_streams(db: const kboot_orm::Db&, page: const cluster_ctx::PageQuery&,
                     out: stream_ctx::StreamAggregate[>..]&, next_cursor: u8[>..]&) -> kboot_ddd::DomainError {
     next_cursor.clear();
@@ -150,7 +150,7 @@ fn qry_list_streams(db: const kboot_orm::Db&, page: const cluster_ctx::PageQuery
     return kboot_ddd::ok_err();
 }
 
-@kboot_ddd::CommandHandler("CreateStream")
+@kboot_ddd::CommandHandlerSync("stream.create_stream")
 fn cmd_create_stream(db: const kboot_orm::Db&, name: const u8[:], options_json: const u8[:],
                      now_us: u64, corr: const kboot_ddd::CorrelationContext&,
                      out: stream_ctx::StreamAggregate&) -> kboot_ddd::DomainError {
@@ -200,7 +200,7 @@ fn cmd_create_stream(db: const kboot_orm::Db&, name: const u8[:], options_json: 
     return kboot_ddd::ok_err();
 }
 
-@kboot_ddd::CommandHandler("UpdateStream")
+@kboot_ddd::CommandHandlerSync("stream.update_stream")
 fn cmd_update_stream(db: const kboot_orm::Db&, id: const stream_ctx::Identifier&,
                      new_name: const u8[:], has_name: bool, options_json: const u8[:], has_opts: bool,
                      now_us: u64, corr: const kboot_ddd::CorrelationContext&) -> kboot_ddd::DomainError {
@@ -238,7 +238,7 @@ fn cmd_update_stream(db: const kboot_orm::Db&, id: const stream_ctx::Identifier&
     return ec;
 }
 
-@kboot_ddd::CommandHandler("DeleteStream")
+@kboot_ddd::CommandHandlerSync("stream.delete_stream")
 fn cmd_delete_stream(db: const kboot_orm::Db&, data_dir: const u8[:], id: const stream_ctx::Identifier&,
                      now_us: u64, corr: const kboot_ddd::CorrelationContext&) -> kboot_ddd::DomainError {
     var s = stream_ctx::StreamAggregate { .. };
@@ -307,7 +307,7 @@ fn read_topic_row(stmt: u64) -> stream_ctx::TopicAggregate {
 let TOPIC_COLS: const u8[:] = "stream_id, topic_id, agg_id, name, created_at_us, partitions_count, compression, replication_factor, message_expiry_us, max_topic_size, segment_max_bytes, options_json";
 
 // Hot-path cached topic resolution for SEND/POLL (avoids SUM() totals & SQLite on cache hit).
-@kboot_ddd::QueryHandler("GetTopicFast")
+@kboot_ddd::QueryHandlerSync("stream.get_topic_fast")
 fn qry_get_topic_fast(db: const kboot_orm::Db&, stream_id: const stream_ctx::Identifier&,
                       topic_id: const stream_ctx::Identifier&,
                       out: stream_ctx::TopicAggregate&) -> kboot_ddd::DomainError {
@@ -371,7 +371,7 @@ fn qry_get_topic_fast(db: const kboot_orm::Db&, stream_id: const stream_ctx::Ide
     return kboot_ddd::ok_err();
 }
 
-@kboot_ddd::QueryHandler("GetTopic")
+@kboot_ddd::QueryHandlerSync("stream.get_topic")
 fn qry_get_topic(db: const kboot_orm::Db&, stream_id: const stream_ctx::Identifier&,
                  topic_id: const stream_ctx::Identifier&,
                  out: stream_ctx::TopicAggregate&) -> kboot_ddd::DomainError {
@@ -408,7 +408,7 @@ fn qry_get_topic(db: const kboot_orm::Db&, stream_id: const stream_ctx::Identifi
     return kboot_ddd::ok_err();
 }
 
-@kboot_ddd::QueryHandler("ListTopics")
+@kboot_ddd::QueryHandlerSync("stream.list_topics")
 fn qry_list_topics(db: const kboot_orm::Db&, stream_id: const stream_ctx::Identifier&,
                    page: const cluster_ctx::PageQuery&,
                    out: stream_ctx::TopicAggregate[>..]&, next_cursor: u8[>..]&) -> kboot_ddd::DomainError {
@@ -476,7 +476,7 @@ fn insert_partition_tx(db: const kboot_orm::Db&, data_dir: const u8[:],
     return kboot_ddd::ok_err();
 }
 
-@kboot_ddd::CommandHandler("CreateTopic")
+@kboot_ddd::CommandHandlerSync("stream.create_topic")
 fn cmd_create_topic(db: const kboot_orm::Db&, data_dir: const u8[:], stream_id: const stream_ctx::Identifier&,
                     name: const u8[:], partitions_count: u32, compression: u8, rf: u8,
                     message_expiry_us: u64, max_topic_size: u64, seg_max_bytes: u64,
@@ -547,7 +547,7 @@ fn cmd_create_topic(db: const kboot_orm::Db&, data_dir: const u8[:], stream_id: 
     return kboot_ddd::ok_err();
 }
 
-@kboot_ddd::CommandHandler("UpdateTopic")
+@kboot_ddd::CommandHandlerSync("stream.update_topic")
 fn cmd_update_topic(db: const kboot_orm::Db&, stream_id: const stream_ctx::Identifier&,
                     topic_id: const stream_ctx::Identifier&, new_name: const u8[:], has_name: bool,
                     compression: u8, has_comp: bool, message_expiry_us: u64, has_exp: bool,
@@ -600,7 +600,7 @@ fn cmd_update_topic(db: const kboot_orm::Db&, stream_id: const stream_ctx::Ident
     return ec;
 }
 
-@kboot_ddd::CommandHandler("DeleteTopic")
+@kboot_ddd::CommandHandlerSync("stream.delete_topic")
 fn cmd_delete_topic(db: const kboot_orm::Db&, data_dir: const u8[:], stream_id: const stream_ctx::Identifier&,
                     topic_id: const stream_ctx::Identifier&, now_us: u64,
                     corr: const kboot_ddd::CorrelationContext&) -> kboot_ddd::DomainError {
@@ -645,7 +645,7 @@ fn cmd_delete_topic(db: const kboot_orm::Db&, data_dir: const u8[:], stream_id: 
 // Partition & Segment Queries & Commands
 // ---------------------------------------------------------------------------
 
-@kboot_ddd::QueryHandler("ListPartitions")
+@kboot_ddd::QueryHandlerSync("stream.list_partitions")
 fn qry_list_partitions(db: const kboot_orm::Db&, stream_id: u32, topic_id: u32,
                        out: stream_ctx::PartitionEntity[>..]&) -> kboot_ddd::DomainError {
     hot_engine::flush_all(db);
@@ -673,7 +673,7 @@ fn qry_list_partitions(db: const kboot_orm::Db&, stream_id: u32, topic_id: u32,
     return kboot_ddd::ok_err();
 }
 
-@kboot_ddd::CommandHandler("CreatePartitions")
+@kboot_ddd::CommandHandlerSync("stream.create_partitions")
 fn cmd_create_partitions(db: const kboot_orm::Db&, data_dir: const u8[:],
                          stream_id: const stream_ctx::Identifier&, topic_id: const stream_ctx::Identifier&,
                          add_count: u32, now_us: u64, corr: const kboot_ddd::CorrelationContext&) -> kboot_ddd::DomainError {
@@ -710,7 +710,7 @@ fn cmd_create_partitions(db: const kboot_orm::Db&, data_dir: const u8[:],
     return ec;
 }
 
-@kboot_ddd::CommandHandler("DeletePartitions")
+@kboot_ddd::CommandHandlerSync("stream.delete_partitions")
 fn cmd_delete_partitions(db: const kboot_orm::Db&, data_dir: const u8[:],
                          stream_id: const stream_ctx::Identifier&, topic_id: const stream_ctx::Identifier&,
                          del_count: u32, now_us: u64, corr: const kboot_ddd::CorrelationContext&) -> kboot_ddd::DomainError {
@@ -772,7 +772,7 @@ fn cmd_delete_partitions(db: const kboot_orm::Db&, data_dir: const u8[:],
 
 // Delete oldest SEALED segments only (active open segment is NEVER deleted).
 // Anchored in PartitionLogAndSegmentRoll.tla (`ActiveSegmentNeverDeleted`).
-@kboot_ddd::CommandHandler("DeleteSegments")
+@kboot_ddd::CommandHandlerSync("stream.delete_segments")
 fn cmd_delete_segments(db: const kboot_orm::Db&, data_dir: const u8[:],
                        stream_id: const stream_ctx::Identifier&, topic_id: const stream_ctx::Identifier&,
                        partition_id: u32, segments_count: u32, now_us: u64,
@@ -852,7 +852,7 @@ fn cmd_delete_segments(db: const kboot_orm::Db&, data_dir: const u8[:],
     return kboot_ddd::ok_err();
 }
 
-@kboot_ddd::CommandHandler("SweepRetention")
+@kboot_ddd::CommandHandlerSync("stream.sweep_retention")
 fn cmd_sweep_retention(db: const kboot_orm::Db&, data_dir: const u8[:], now_us: u64) -> i64 {
     hot_engine::flush_all(db);
     var deleted_total: i64 = 0;

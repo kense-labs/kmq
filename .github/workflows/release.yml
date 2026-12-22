@@ -78,18 +78,10 @@ jobs:
     env:
       MACOSX_DEPLOYMENT_TARGET: '13.3'
       PLATFORM: ${{ matrix.platform }}
-      KBOOT_DIR: ../kboot
     steps:
       - uses: actions/checkout@v4
         with:
           path: kmq
-          persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          repository: kense-labs/kboot
-          ref: v1.1.0
-          path: kboot
-          submodules: recursive
           persist-credentials: false
       - name: Install SQLite3 headers (Linux)
         if: runner.os == 'Linux'

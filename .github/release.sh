@@ -7,15 +7,15 @@ trap 'rm -rf "$work"' EXIT
 case "$PLATFORM" in
   macos-arm64)
     target=macos-arm64-core
-    digest=006050e44d5a1a729a3da52ae12bd4560f5e88c4573c25bb13040137d58b088e
+    digest=08dde9e040447171f2d3bdc4cbd449c7f700de3eaab607868d45339b2facbe70
     ;;
   linux-x64)
     target=linux-x64
-    digest=e14d868ac432f4f6ad74ab97cee197c2bb3ca20fbca2fe8409323cc31e270bec
+    digest=c6d5d76d29825e7ca891de51f9d54642af82e2db91834b616f6d365ef9b86b89
     ;;
   linux-arm64)
     target=linux-arm64-cloud
-    digest=38e0f7b5dd0f8082669fb24554feb8126c6d2d0b2c710ee6ce81057417db9c0c
+    digest=9c3e82ac8bd9d13e5c307d71e917065f9352668b4fa956312037172def90b275
     ;;
   *)
     echo "Unsupported PLATFORM: $PLATFORM" >&2
@@ -23,9 +23,9 @@ case "$PLATFORM" in
     ;;
 esac
 
-compiler="klang-v0.8.3-$target"
+compiler="klang-v0.8.5-$target"
 curl -fsSL --retry 3 \
-  "https://github.com/kense-labs/klang/releases/download/v0.8.3/$compiler.tar.gz" \
+  "https://github.com/kense-labs/klang/releases/download/v0.8.5/$compiler.tar.gz" \
   -o "$work/k.tar.gz"
 if command -v sha256sum >/dev/null 2>&1; then
   echo "$digest  $work/k.tar.gz" | sha256sum -c -
@@ -34,35 +34,15 @@ else
 fi
 tar xzf "$work/k.tar.gz" -C "$work"
 
-# Build merged K_STDLIB with sibling kboot packages + vendored Pure-K libraries
-cp -R "$work/$compiler/stdlib" "$work/stdlib"
-KBOOT_DIR="${KBOOT_DIR:-../kboot}"
-if [ ! -d "$KBOOT_DIR/packages" ]; then
-  echo "FATAL: KBOOT_DIR=$KBOOT_DIR/packages not found" >&2
-  exit 1
-fi
-for pkg in "$KBOOT_DIR"/packages/*; do
-  if [ -d "$pkg" ]; then
-    cp -R "$pkg"/* "$work/stdlib/"
-  fi
-done
-cp -R vendor/cordis/* "$work/stdlib/"
-cp -R vendor/k-crypto-tls/* "$work/stdlib/"
-
-export K_STDLIB="$work/stdlib"
+export K_STDLIB="$work/$compiler/stdlib"
 export K="$work/$compiler/k"
 
 mkdir -p build dist
 "$K" --version
-"$K" build main.k -O2 -o build/kmq
-"$K" build bench_tcp.k -O2 -o build/kmq-bench
-
-# Preflight doctor + all 19 Pure-K DDD tests + live E2E + 3-node VSR cluster E2E + 100% coverage audit
+"$K" install --locked
+make audit build
 ./build/kmq doctor
-"$K" test
-RUNS=1 KMQ_BIN="$PWD/build/kmq" bash tests/run_live_kmq_e2e.sh
-RUNS=1 KMQ_BIN="$PWD/build/kmq" bash tests/run_cluster_e2e.sh
-KMQ_BIN="$PWD/build/kmq" bash tests/run_full_coverage_e2e.sh
+make test e2e
 
 TAG="${RELEASE_TAG:-v$(sed -n 's/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' k.kcl | head -1)}"
 bundle="kmq-${TAG}-${PLATFORM}"

@@ -64,7 +64,7 @@ fn replicate_http_cmd(ctx: const ServerCtx&, db: const kboot_orm::Db&,
 // Response & Query Helpers
 // ---------------------------------------------------------------------------
 
-fn resp_iggy_err(resp: kboot_http::Response&, e: const kboot_ddd::DomainError&) {
+fn resp_iggy_err(resp: kboot_http::ResponseSync&, e: const kboot_ddd::DomainError&) {
     let code = identity_ctx::domain_err_code(e);
     let st = identity_ctx::iggy_http_status(code);
     let cname = identity_ctx::iggy_code_name(code);
@@ -77,7 +77,7 @@ fn resp_iggy_err(resp: kboot_http::Response&, e: const kboot_ddd::DomainError&) 
     kboot_http::resp_json(resp, st, j[..]);
 }
 
-fn resp_code_err(resp: kboot_http::Response&, code: u32, reason: const u8[:]) {
+fn resp_code_err(resp: kboot_http::ResponseSync&, code: u32, reason: const u8[:]) {
     let e = identity_ctx::err_iggy(code, reason);
     resp_iggy_err(resp, e);
 }
@@ -143,7 +143,7 @@ fn split_path_segs(path: const u8[:], segs: u8[..255][8]&) -> i64 {
     return cnt;
 }
 
-fn extract_bearer_token(req: const kboot_http::Request&, out: u8[>..]&) -> bool {
+fn extract_bearer_token(req: const kboot_http::RequestSync&, out: u8[>..]&) -> bool {
     out.clear();
     let auth = trim(kboot_http::req_header(req, "Authorization"));
     if auth.len > 7 && kboot_http::eq_fold(auth[..7], "Bearer ") {
@@ -373,7 +373,7 @@ fn parse_permissions_json(r: json::Reader&, out: identity_ctx::Permissions&) {
 // Avoids 6 KB UserAggregate copy, 1.5 KB TopicAggregate copy, 2 KB segs[8] stack zeroing, and response buffer double-copy.
 // Returns true if handled, false to fall through to full router (cache miss, cluster mode, auth refresh, etc.).
 fn try_dispatch_http_messages_fast(ctx: const ServerCtx&, db: const kboot_orm::Db&,
-                                   req: const kboot_http::Request&, resp: kboot_http::Response&,
+                                   req: const kboot_http::RequestSync&, resp: kboot_http::ResponseSync&,
                                    now_us: u64, now_sec: i64) -> bool {
     if ctx.cluster.peer_count > 0 { return false; }
     let method = req.method[..];
@@ -589,7 +589,7 @@ fn try_dispatch_http_messages_fast(ctx: const ServerCtx&, db: const kboot_orm::D
 }
 
 fn dispatch(ctx: const ServerCtx&, db: const kboot_orm::Db&,
-            req: const kboot_http::Request&, resp: kboot_http::Response&) {
+            req: const kboot_http::RequestSync&, resp: kboot_http::ResponseSync&) {
     kboot_http::resp_reset(resp);
     let method = req.method[..];
     let path = req.path[..];

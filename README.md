@@ -30,7 +30,7 @@ tar xzf "kmq-${TAG}-${PLATFORM}.tar.gz"
 | Surface | Default Port / Flags | Details |
 | :--- | :---: | :--- |
 | **HTTP REST API** | `:3000` | Full Apache Iggy REST surface (52/52 routes): `Iggy-View`, `Iggy-Durability`, `pg1_` cursor pagination, JWT Bearer + revocation, PAT login, **21 Prometheus `/metrics`** (including `kmq_consumer_group_lag_total/max`, hit/miss ratios, fsync & rate-limit counters), `--rate-limit-rps` (`429` + `Retry-After`), `--max-batch-bytes`, online SQLite `VACUUM INTO` snapshots. |
-| **Pure-K TLS 1.3** | `:3443` (`--enable-tls`) | Native Pure-K ECDSA P-256 X.509v3 certificate generation + TLS 1.3 (`vendor/k-crypto-tls`) with **zero-downtime certificate hot-reload**. |
+| **Pure-K TLS 1.3** | `:3443` (`--enable-tls`) | Native Pure-K ECDSA P-256 X.509v3 certificate generation + TLS 1.3 (`kense-labs/k-crypto-tls`) with **zero-downtime certificate hot-reload**. |
 | **TCP 256B VSR Binary** | `:8090` | Canonical 256-byte VSR `RequestHeader`/`ReplyHeader`/`EvictionHeader`, Result-Framed replies, 61 active commands, 12 retired command guards, live `POLL_MESSAGES_DEFERRED` (`106`) & `CANCEL_DEFERRED_REQUEST` (`108`) across a 256-slot registry. |
 | **WebSocket 256B VSR** | `:8092` | RFC 6455 handshake (`SHA-1` Accept key), masked binary VSR framing, `PING`/`PONG` keepalive. |
 | **Storage Engine** | `--fsync-mode` + Hot Slab | Iggy segment `.log` + 24-byte sparse `.index` + **bounded 64 KiB streaming indexed cold reader** + `XxHash3_64` bitrot verification + 2×32 MiB double-buffered hot slab (O(1) hash + LRU across 256 hot partitions) + configurable `--fsync-mode` (`os` \| `interval` \| `always`) + log-first crash recovery + optional `KMQE1` Encrypt-then-MAC encryption-at-rest. |
@@ -62,13 +62,15 @@ Measured back-to-back on Apple Silicon macOS via `make bench` ([bench_vs_iggy.sh
 ## Quickstart
 
 ```bash
-# Run lockfile check, audit, 19 unit tests, zero-warning -O2 build,
+# K 0.8.5 or newer, fetch the pinned dependencies once
+k install --locked
+# Run lockfile check, audit, unit tests, offline locked -O2 build,
 # 161/161 (100%) full-platform E2E + 3-node VSR cluster E2E, and 13-spec TLA+ verification
 make all
 
 # Individual targets
-make test          # 19 unit tests across domain, infrastructure, application, interfaces
-make build         # Compile ./build/kmq & ./build/kmq-bench (-O2, 0 warnings)
+make test          # unit tests across domain, infrastructure, application, interfaces
+make build         # Compile ./build/kmq & ./build/kmq-bench (-O2)
 make bench         # Reproducible head-to-head benchmark vs upstream iggy-server & iggy-bench
 make e2e           # Live multi-protocol E2E + 3-node quorum-VSR E2E + 100% surface coverage audit
 make e2e-cluster   # Live 3-node VSR replication, follower fencing, quorum auto-failover, catch-up, minority refusal

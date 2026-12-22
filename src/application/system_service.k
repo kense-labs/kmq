@@ -58,7 +58,7 @@ fn count_table(db: const kboot_orm::Db&, sql: const u8[:]) -> u64 {
     return v;
 }
 
-@kboot_ddd::QueryHandler("GetStats")
+@kboot_ddd::QueryHandlerSync("cluster.get_stats")
 fn qry_stats(db: const kboot_orm::Db&, start_time_us: u64, now_us: u64, out: SystemStats&) {
     hot_engine::flush_all(db);
     var view: u32 = 0; var op: u64 = 0; var cm: u64 = 0;
@@ -124,7 +124,7 @@ fn format_prometheus_metrics(s: const SystemStats&, out: u8[>..]&) {
 // Client Session Management (VSR Register / Bind / Logout / Disconnect)
 // ---------------------------------------------------------------------------
 
-@kboot_ddd::CommandHandler("RegisterClientSession")
+@kboot_ddd::CommandHandlerSync("cluster.register_client_session")
 fn cmd_register_session(db: const kboot_orm::Db&, user_id: u32, transport: u8,
                         address: const u8[:], client_lo: u64, client_hi: u64,
                         now_us: u64, out: cluster_ctx::ClientSessionEntity&) -> kboot_ddd::DomainError {
@@ -181,7 +181,7 @@ fn cmd_register_session(db: const kboot_orm::Db&, user_id: u32, transport: u8,
     return kboot_ddd::ok_err();
 }
 
-@kboot_ddd::CommandHandler("LogoutClientSession")
+@kboot_ddd::CommandHandlerSync("cluster.logout_client_session")
 fn cmd_logout_session(db: const kboot_orm::Db&, client_id: u32, now_us: u64) {
     let st, err = kboot_orm::db_prepare(db, "UPDATE kmq_clients SET authenticated = 0, evicted = 1 WHERE client_id = ?");
     if !kboot_ddd::is_err(err) {
@@ -192,7 +192,7 @@ fn cmd_logout_session(db: const kboot_orm::Db&, client_id: u32, now_us: u64) {
     consumer_group_service::cmd_remove_client_from_all_cgs(db, client_id, now_us);
 }
 
-@kboot_ddd::CommandHandler("DisconnectClient")
+@kboot_ddd::CommandHandlerSync("cluster.disconnect_client")
 fn cmd_disconnect_client(db: const kboot_orm::Db&, client_id: u32, now_us: u64) {
     if client_id == 0 { return; }
     let st, err = kboot_orm::db_prepare(db, "DELETE FROM kmq_clients WHERE client_id = ?");
@@ -204,7 +204,7 @@ fn cmd_disconnect_client(db: const kboot_orm::Db&, client_id: u32, now_us: u64) 
     consumer_group_service::cmd_remove_client_from_all_cgs(db, client_id, now_us);
 }
 
-@kboot_ddd::QueryHandler("GetClient")
+@kboot_ddd::QueryHandlerSync("cluster.get_client")
 fn qry_get_client(db: const kboot_orm::Db&, client_id: u32,
                   out: cluster_ctx::ClientSessionEntity&) -> bool, kboot_ddd::DomainError {
     let st, err = kboot_orm::db_prepare(db,
@@ -232,7 +232,7 @@ fn qry_get_client(db: const kboot_orm::Db&, client_id: u32,
     return true, kboot_ddd::ok_err();
 }
 
-@kboot_ddd::QueryHandler("ListClients")
+@kboot_ddd::QueryHandlerSync("cluster.list_clients")
 fn qry_list_clients(db: const kboot_orm::Db&, out: cluster_ctx::ClientSessionEntity[>..]&) -> kboot_ddd::DomainError {
     let st, err = kboot_orm::db_prepare(db,
         "SELECT client_id, session_id, user_id, authenticated, evicted, last_request, transport, address, created_at_us FROM kmq_clients WHERE evicted = 0 ORDER BY client_id ASC");
@@ -314,7 +314,7 @@ fn ensure_cluster_topology(db: const kboot_orm::Db&, cfg: const cluster_ctx::Clu
     }
 }
 
-@kboot_ddd::QueryHandler("GetVsrMetadataState")
+@kboot_ddd::QueryHandlerSync("cluster.get_vsr_metadata_state")
 fn qry_local_vsr_state(db: const kboot_orm::Db&, out: cluster_ctx::VsrMetadataState&) {
     out = cluster_ctx::VsrMetadataState { .. };
     let st, err = kboot_orm::db_prepare(db, "SELECT view, op, commit_op, primary_node_id FROM kmq_meta_state WHERE id = 1");
@@ -330,7 +330,7 @@ fn qry_local_vsr_state(db: const kboot_orm::Db&, out: cluster_ctx::VsrMetadataSt
 
 // Sync follower's view when receiving an authenticated frame from a leader in a newer view.
 // Anchored in MultiNodeVsrReplicationAndFailover.tla (`MonotonicClusterView`).
-@kboot_ddd::CommandHandler("SyncLeaderView")
+@kboot_ddd::CommandHandlerSync("cluster.sync_leader_view")
 fn cmd_sync_view(db: const kboot_orm::Db&, incoming_view: u32, primary_node_id: u32) -> kboot_ddd::DomainError {
     var st = cluster_ctx::VsrMetadataState { .. };
     qry_local_vsr_state(db, st);
@@ -360,7 +360,7 @@ fn cmd_sync_view(db: const kboot_orm::Db&, incoming_view: u32, primary_node_id: 
 
 // View-change failover promotion: advances VSR view monotonically and promotes local node to Primary.
 // Anchored in MultiNodeVsrReplicationAndFailover.tla (`MonotonicClusterView`, `QuorumWriteSurvivesFailover`).
-@kboot_ddd::CommandHandler("PromoteLocalNode")
+@kboot_ddd::CommandHandlerSync("cluster.promote_local_node")
 fn cmd_promote_local_node(db: const kboot_orm::Db&, local_node_id: u32, now_us: u64,
                           new_view_out: u32&) -> kboot_ddd::DomainError {
     var st = cluster_ctx::VsrMetadataState { .. };
@@ -415,7 +415,7 @@ fn qry_total_committed_messages(db: const kboot_orm::Db&) -> u64 {
 // Persistent VSR View-Change quorum vote handler: guarantees monotonic voted_view,
 // at most one candidate per view per node, and log-completeness fencing.
 // Anchored in VsrQuorumViewChangeAndFencing.tla (`QuorumIntersectionPreventsSplitBrain`, `ElectedLeaderHasCommittedLog`, `VoteMonotonicPerNode`).
-@kboot_ddd::CommandHandler("VoteViewChange")
+@kboot_ddd::CommandHandlerSync("cluster.vote_view_change")
 fn cmd_vote_view(db: const kboot_orm::Db&, candidate_view: u32, candidate_id: u32,
                  candidate_log_len: u64, now_us: u64, local_view_out: u32&) -> bool {
     let local_log_len = qry_total_committed_messages(db);
@@ -444,7 +444,7 @@ fn cmd_vote_view(db: const kboot_orm::Db&, candidate_view: u32, candidate_id: u3
     return true;
 }
 
-@kboot_ddd::QueryHandler("ListClusterOperations")
+@kboot_ddd::QueryHandlerSync("cluster.list_cluster_operations")
 fn qry_list_cluster_ops(db: const kboot_orm::Db&, out: cluster_ctx::ClusterOperationEntity[>..]&) {
     let st, err = kboot_orm::db_prepare(db,
         "SELECT op_id, request_id, action, state, detail, created_at_us FROM kmq_cluster_ops ORDER BY op_id DESC LIMIT 50");
@@ -466,7 +466,7 @@ fn qry_list_cluster_ops(db: const kboot_orm::Db&, out: cluster_ctx::ClusterOpera
     kboot_orm::sqlite_finalize(st);
 }
 
-@kboot_ddd::QueryHandler("GetClusterIdentity")
+@kboot_ddd::QueryHandlerSync("cluster.get_cluster_identity")
 fn qry_cluster_identity(db: const kboot_orm::Db&, out: cluster_ctx::ClusterIdentity&) {
     out = cluster_ctx::ClusterIdentity { .. };
     let st, err = kboot_orm::db_prepare(db, "SELECT cluster_uid_hex, cluster_name FROM kmq_meta_state WHERE id = 1");
@@ -483,7 +483,7 @@ fn qry_cluster_identity(db: const kboot_orm::Db&, out: cluster_ctx::ClusterIdent
     kboot_orm::sqlite_finalize(st);
 }
 
-@kboot_ddd::QueryHandler("ListClusterNodes")
+@kboot_ddd::QueryHandlerSync("cluster.list_cluster_nodes")
 fn qry_list_cluster_nodes(db: const kboot_orm::Db&, out: cluster_ctx::ClusterNodeEntity[>..]&) {
     let st, err = kboot_orm::db_prepare(db,
         "SELECT node_id, name, ip, tcp_port, quic_port, http_port, ws_port, role, status FROM kmq_cluster_nodes ORDER BY node_id ASC");
@@ -506,7 +506,7 @@ fn qry_list_cluster_nodes(db: const kboot_orm::Db&, out: cluster_ctx::ClusterNod
     kboot_orm::sqlite_finalize(st);
 }
 
-@kboot_ddd::QueryHandler("ListMetadataChanges")
+@kboot_ddd::QueryHandlerSync("cluster.list_metadata_changes")
 fn qry_metadata_changes(db: const kboot_orm::Db&, after_op: u64, limit: u32,
                         out: cluster_ctx::MetadataChangeRecord[>..]&) {
     let lim = if limit == 0 || limit > 1000 { 100 } else { limit };
@@ -533,7 +533,7 @@ fn qry_metadata_changes(db: const kboot_orm::Db&, after_op: u64, limit: u32,
 // and reconciles SQLite segment & partition metadata directly from verified `.log` truth
 // (Log-First Crash Recovery: recovers committed batches written before SQLite checkpoint).
 // Anchored in HotCacheCoherencyAndLogRecovery.tla (`CrashLogRecoveryRebuildsMetadata`).
-@kboot_ddd::CommandHandler("RecoverAllSegments")
+@kboot_ddd::CommandHandlerSync("cluster.recover_all_segments")
 fn cmd_recover_all_segments(db: const kboot_orm::Db&, data_dir: const u8[:],
                             enc: const crypto_kmq::EncryptionConfig&) -> i64 {
     var repaired: i64 = 0;
@@ -601,7 +601,7 @@ fn cmd_recover_all_segments(db: const kboot_orm::Db&, data_dir: const u8[:],
 
 // Catch up missing streams, topics, partitions, and message batches from the active Primary over TCP VSR.
 // Anchored in AutoElectionAndNodeCatchUp.tla (`CatchUpPreservesLogPrefix`, `NoDataLossAfterFullRecovery`).
-@kboot_ddd::CommandHandler("CatchUpFromLeader")
+@kboot_ddd::CommandHandlerSync("cluster.catch_up_from_leader")
 fn cmd_catchup_from_leader(db: const kboot_orm::Db&, data_dir: const u8[:],
                            enc: const crypto_kmq::EncryptionConfig&,
                            leader_peer: const cluster_ctx::ClusterPeerSpec&,

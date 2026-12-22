@@ -50,25 +50,18 @@ jobs:
           done
 
   build-and-test:
-    name: Build, 19 Pure-K Tests & 100% Live E2E (linux-x64)
+    name: Build, Pure-K Tests & 100% Live E2E (linux-x64)
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
       PLATFORM: linux-x64
       RELEASE_TAG: ci-dev
-      KBOOT_DIR: ../kboot
     steps:
       - uses: actions/checkout@v4
         with:
           path: kmq
-      - uses: actions/checkout@v4
-        with:
-          repository: kense-labs/kboot
-          ref: v1.1.0
-          path: kboot
-          submodules: recursive
       - name: Install SQLite3 headers
         run: sudo apt-get -qq update && sudo apt-get -qq install -y --no-install-recommends libsqlite3-dev
-      - name: Build, run 19 Pure-K tests, 3-node VSR cluster E2E, and 161/161 coverage audit
+      - name: Build, run Pure-K tests, 3-node VSR cluster E2E, and 161/161 coverage audit
         working-directory: kmq
         run: bash .github/release.sh

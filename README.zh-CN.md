@@ -30,7 +30,7 @@ tar xzf "kmq-${TAG}-${PLATFORM}.tar.gz"
 | 能力面 | 默认端口 / 参数 | 详细说明 |
 | :--- | :---: | :--- |
 | **HTTP REST API** | `:3000` | 完整兼容 Apache Iggy REST 接口（52/52 路由）：`Iggy-View`、`Iggy-Durability`、`pg1_` 游标分页、JWT Bearer 与即时吊销、PAT 登录、**21 项 Prometheus `/metrics`**（含 `kmq_consumer_group_lag_total/max` 消费延迟、热缓存命中/回源数、fsync 与限流计数）、`--rate-limit-rps`（超限返回 `429` + `Retry-After`）、`--max-batch-bytes`、在线 SQLite `VACUUM INTO` 快照。 |
-| **纯 K TLS 1.3** | `:3443` (`--enable-tls`) | 原生纯 K ECDSA P-256 X.509v3 证书签发与 TLS 1.3（`vendor/k-crypto-tls`），支持**服务端证书零中断热重载**。 |
+| **纯 K TLS 1.3** | `:3443` (`--enable-tls`) | 原生纯 K ECDSA P-256 X.509v3 证书签发与 TLS 1.3（`kense-labs/k-crypto-tls`），支持**服务端证书零中断热重载**。 |
 | **TCP 256B VSR 二进制协议** | `:8090` | 标准 256 字节 VSR `RequestHeader`/`ReplyHeader`/`EvictionHeader`、Result-Framed 响应编码、61 条活跃命令、12 条废弃命令拒绝守卫、实时 `POLL_MESSAGES_DEFERRED`（`106`）与 `CANCEL_DEFERRED_REQUEST`（`108`，256 槽位）。 |
 | **WebSocket 256B VSR** | `:8092` | RFC 6455 握手（`SHA-1` Accept Key）、掩码二进制 VSR 帧封装、`PING`/`PONG` 保活心跳。 |
 | **存储引擎** | `--fsync-mode` + 热 Slab | Iggy 分段 `.log` + 24 字节稀疏 `.index` + **有界 64 KiB 流式稀疏索引冷读引擎** + `XxHash3_64` 位翻转校验 + 2×32 MiB 双缓冲热 Slab（256 热分区 O(1) 哈希 + LRU 淘汰）+ 可配置 `--fsync-mode`（`os` \| `interval` \| `always`）+ 日志优先崩溃恢复 + 可选 `KMQE1` Encrypt-then-MAC 落盘加密。 |
@@ -62,13 +62,15 @@ tar xzf "kmq-${TAG}-${PLATFORM}.tar.gz"
 ## 快速开始（源码构建与全套验证）
 
 ```bash
-# 一键运行依赖锁校验、安全审计、19 项单元测试、零警告 -O2 构建、
+# 首次使用 K 0.8.5 及以上版本获取已锁定的依赖
+k install --locked
+# 一键运行依赖锁校验、安全审计、单元测试、离线锁定依赖 -O2 构建、
 # 161/161（100%）全平台 E2E + 3 节点 VSR 集群 E2E 与 13 份 TLA+ 形式化验证
 make all
 
 # 常用分项命令
-make test          # 19 项四层 DDD 单元测试（domain / infrastructure / application / interfaces）
-make build         # 编译 ./build/kmq 与 ./build/kmq-bench（-O2，0 警告）
+make test          # 四层 DDD 单元测试（domain / infrastructure / application / interfaces）
+make build         # 编译 ./build/kmq 与 ./build/kmq-bench（-O2）
 make bench         # 可复现同机压测对比上游 iggy-server & iggy-bench
 make e2e           # 多协议 E2E + 3 节点 Quorum VSR 集群 E2E + 100% 覆盖率审计
 make e2e-cluster   # 3 节点物理 VSR 复制、从节点围栏、Quorum 投票选主、重连追齐、少数派拒绝自选主

@@ -11,12 +11,12 @@ audit:
 	$(K) audit
 
 test:
-	$(K) test --locked
+	$(K) test --offline --locked
 
 build:
 	@mkdir -p build
-	$(K) build main.k -O2 -o build/kmq
-	$(K) build bench_tcp.k -O2 -o build/kmq-bench
+	$(K) build --offline --locked main.k -O2 -o build/kmq
+	$(K) build --offline --locked bench_tcp.k -O2 -o build/kmq-bench
 
 bench: build
 	bash tests/bench_vs_iggy.sh
@@ -35,7 +35,7 @@ e2e-coverage: build
 verify:
 	PATH="$(JAVA_BIN):$$PATH" DMOKA_TLA_SCRIPTS="$(TLA_SKILL)/scripts" bash tests/verify_tla.sh
 
-all: lock audit test build e2e verify
+all: audit test build e2e verify
 
 clean:
-	rm -rf build local_data kmq-data *.db *.db-wal *.db-shm
+	rm -rf build

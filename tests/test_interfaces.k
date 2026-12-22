@@ -18,7 +18,7 @@ import kmq.src.interfaces.http_router;
 import kmq.src.interfaces.binary_router;
 
 fn make_http_req(method: const u8[:], path: const u8[:], query: const u8[:],
-                 bearer: const u8[:], body: const u8[:], out: kboot_http::Request&) {
+                 bearer: const u8[:], body: const u8[:], out: kboot_http::RequestSync&) {
     kboot_http::req_reset(out);
     out.method = kboot_ddd::clip(method, 15);
     out.path = kboot_ddd::clip(path, 511);
@@ -50,8 +50,8 @@ fn test_http_router_full_flow() {
         ..
     };
 
-    var req = kboot_http::Request { .. };
-    var resp = kboot_http::Response { .. };
+    var req = kboot_http::RequestSync { .. };
+    var resp = kboot_http::ResponseSync { .. };
 
     // 1. /ping unauthenticated
     make_http_req("GET", "/ping", "", "", "", req);
@@ -282,8 +282,8 @@ fn test_http_rate_limit_and_metrics_bypass() {
     hot_engine::set_rate_limit_rps(2);
     defer hot_engine::set_rate_limit_rps(0);
 
-    var req = kboot_http::Request { method: "POST", path: "/users/login", body: "{\"username\":\"iggy\",\"password\":\"iggy\"}", .. };
-    var resp = kboot_http::Response { .. };
+    var req = kboot_http::RequestSync { method: "POST", path: "/users/login", body: "{\"username\":\"iggy\",\"password\":\"iggy\"}", .. };
+    var resp = kboot_http::ResponseSync { .. };
     http_router::dispatch(ctx, db, req, resp);
     assert(resp.status == 200);
     http_router::dispatch(ctx, db, req, resp);
@@ -293,7 +293,7 @@ fn test_http_rate_limit_and_metrics_bypass() {
     assert(resp.status == 429);
 
     // /ping MUST bypass rate limiting for health probes!
-    var ping_req = kboot_http::Request { method: "GET", path: "/ping", .. };
+    var ping_req = kboot_http::RequestSync { method: "GET", path: "/ping", .. };
     http_router::dispatch(ctx, db, ping_req, resp);
     assert(resp.status == 200 && resp.body[..] == "pong");
 }

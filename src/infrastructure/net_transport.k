@@ -1,6 +1,6 @@
 // Infrastructure Layer: Pure-K Multi-Protocol Transport Framing
 // Supports:
-//  - Pure-K ECDSA P-256 X.509v3 PKI + TLS 1.3 (zero OpenSSL, via vendor/k-crypto-tls)
+//  - Pure-K ECDSA P-256 X.509v3 PKI + TLS 1.3 (zero OpenSSL, via kense-labs/k-crypto-tls)
 //  - HTTP/1.1 Keep-Alive Request/Response Framing (with Iggy-View & CORS)
 //  - TCP 256-Byte VSR Binary Protocol Framing (Apache Iggy live wire format)
 //  - RFC 6455 WebSocket Handshake & Binary Frame Codec (for Iggy WS/WSS :8092)
@@ -250,7 +250,7 @@ fn ci_eq(a: const u8[:], b: const u8[:]) -> bool {
 }
 
 // Returns: 1 = parsed one request (consumed from buf), 0 = need more bytes, -1 = bad request, -2 = payload too large
-fn try_parse_http_request(buf: u8[>..]&, req: kboot_http::Request&, want_close: bool&) -> i32 {
+fn try_parse_http_request(buf: u8[>..]&, req: kboot_http::RequestSync&, want_close: bool&) -> i32 {
     want_close = false;
     let hdr_end = find(buf[..], "\r\n\r\n");
     if hdr_end < 0 {
@@ -371,7 +371,7 @@ fn http_status_reason(status: i32) -> const u8[:] {
     return "OK";
 }
 
-fn format_http_response(is_head: bool, resp: const kboot_http::Response&, keep_alive: bool, out: u8[>..]&) {
+fn format_http_response(is_head: bool, resp: const kboot_http::ResponseSync&, keep_alive: bool, out: u8[>..]&) {
     out.clear();
     format(out, "HTTP/1.1 ", resp.status, " ", http_status_reason(resp.status), "\r\n");
     out.append("Server: KMQ/0.12.5\r\n");

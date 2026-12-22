@@ -116,7 +116,7 @@ fn save_cg_state_tx(db: const kboot_orm::Db&, cg: const consumer_group_ctx::Cons
     return kboot_ddd::ok_err();
 }
 
-@kboot_ddd::QueryHandler("GetConsumerGroup")
+@kboot_ddd::QueryHandlerSync("consumer_group.get_consumer_group")
 fn qry_get_cg(db: const kboot_orm::Db&, stream_id: const stream_ctx::Identifier&,
               topic_id: const stream_ctx::Identifier&, group_id: const stream_ctx::Identifier&,
               out: consumer_group_ctx::ConsumerGroupAggregate&) -> kboot_ddd::DomainError {
@@ -171,7 +171,7 @@ fn qry_get_cg(db: const kboot_orm::Db&, stream_id: const stream_ctx::Identifier&
     return kboot_ddd::ok_err();
 }
 
-@kboot_ddd::QueryHandler("ListConsumerGroups")
+@kboot_ddd::QueryHandlerSync("consumer_group.list_consumer_groups")
 fn qry_list_cgs(db: const kboot_orm::Db&, stream_id: const stream_ctx::Identifier&,
                 topic_id: const stream_ctx::Identifier&, page: const cluster_ctx::PageQuery&,
                 out: consumer_group_ctx::ConsumerGroupAggregate[>..]&,
@@ -226,7 +226,7 @@ fn qry_list_cgs(db: const kboot_orm::Db&, stream_id: const stream_ctx::Identifie
     return kboot_ddd::ok_err();
 }
 
-@kboot_ddd::CommandHandler("CreateConsumerGroup")
+@kboot_ddd::CommandHandlerSync("consumer_group.create_consumer_group")
 fn cmd_create_cg(db: const kboot_orm::Db&, stream_id: const stream_ctx::Identifier&,
                  topic_id: const stream_ctx::Identifier&, name: const u8[:], now_us: u64,
                  corr: const kboot_ddd::CorrelationContext&,
@@ -282,7 +282,7 @@ fn cmd_create_cg(db: const kboot_orm::Db&, stream_id: const stream_ctx::Identifi
     return kboot_ddd::ok_err();
 }
 
-@kboot_ddd::CommandHandler("DeleteConsumerGroup")
+@kboot_ddd::CommandHandlerSync("consumer_group.delete_consumer_group")
 fn cmd_delete_cg(db: const kboot_orm::Db&, stream_id: const stream_ctx::Identifier&,
                  topic_id: const stream_ctx::Identifier&, group_id: const stream_ctx::Identifier&,
                  now_us: u64, corr: const kboot_ddd::CorrelationContext&) -> kboot_ddd::DomainError {
@@ -317,7 +317,7 @@ fn cmd_delete_cg(db: const kboot_orm::Db&, stream_id: const stream_ctx::Identifi
 }
 
 // Anchored in ConsumerGroupRebalanceFencing.tla (`MemberJoinRebalances`).
-@kboot_ddd::CommandHandler("JoinConsumerGroup")
+@kboot_ddd::CommandHandlerSync("consumer_group.join_consumer_group")
 fn cmd_join_cg(db: const kboot_orm::Db&, stream_id: const stream_ctx::Identifier&,
                topic_id: const stream_ctx::Identifier&, group_id: const stream_ctx::Identifier&,
                client_id: u32, session_id: u64, now_us: u64,
@@ -343,7 +343,7 @@ fn cmd_join_cg(db: const kboot_orm::Db&, stream_id: const stream_ctx::Identifier
     return schema::commit_uow(db, uow, evs);
 }
 
-@kboot_ddd::CommandHandler("LeaveConsumerGroup")
+@kboot_ddd::CommandHandlerSync("consumer_group.leave_consumer_group")
 fn cmd_leave_cg(db: const kboot_orm::Db&, stream_id: const stream_ctx::Identifier&,
                 topic_id: const stream_ctx::Identifier&, group_id: const stream_ctx::Identifier&,
                 client_id: u32, now_us: u64, corr: const kboot_ddd::CorrelationContext&) -> kboot_ddd::DomainError {
@@ -370,7 +370,7 @@ fn cmd_leave_cg(db: const kboot_orm::Db&, stream_id: const stream_ctx::Identifie
 
 // Cooperative SyncConsumerGroup: returns current generation, state, assigned & revoked partitions,
 // and acknowledges revocations for this member.
-@kboot_ddd::CommandHandler("SyncConsumerGroup")
+@kboot_ddd::CommandHandlerSync("consumer_group.sync_consumer_group")
 fn cmd_sync_cg(db: const kboot_orm::Db&, stream_id: const stream_ctx::Identifier&,
                topic_id: const stream_ctx::Identifier&, group_id: const stream_ctx::Identifier&,
                client_id: u32, gen_out: u32&, state_out: u8&,

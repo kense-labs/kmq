@@ -222,7 +222,7 @@ async fn tls_write_chunked_async(fd: i64, ch: crypto_tls::Channel&, data: const 
 }
 
 fn process_http_frame(db: const kboot_orm::Db&, rbuf: u8[>..]&, wbuf: u8[>..]&,
-                      req: kboot_http::Request&, resp: kboot_http::Response&, want_close: bool&) -> i32 {
+                      req: kboot_http::RequestSync&, resp: kboot_http::ResponseSync&, want_close: bool&) -> i32 {
     let parsed = net_transport::try_parse_http_request(rbuf, req, want_close);
     if parsed <= 0 { return parsed; }
     resp.status = 200;
@@ -243,8 +243,8 @@ async fn handle_http_conn(fd: i64) {
     let _ = net::raw_set_nonblock((fd - 1) as! u64, true);
     var rbuf: u8[>..] = [];
     var wbuf: u8[>..] = [];
-    var req = kboot_http::Request { .. };
-    var resp = kboot_http::Response { .. };
+    var req = kboot_http::RequestSync { .. };
+    var resp = kboot_http::ResponseSync { .. };
     while !is_cancelled() {
         var want_close = false;
         var parsed = process_http_frame(g_srv_db, rbuf, wbuf, req, resp, want_close);
@@ -309,8 +309,8 @@ async fn handle_tls_conn(fd: i64) {
         return;
     }
     var rbuf: u8[>..] = []; var wbuf: u8[>..] = [];
-    var req = kboot_http::Request { .. };
-    var resp = kboot_http::Response { .. };
+    var req = kboot_http::RequestSync { .. };
+    var resp = kboot_http::ResponseSync { .. };
     while !is_cancelled() {
         var want_close = false;
         var parsed = process_http_frame(g_srv_db, rbuf, wbuf, req, resp, want_close);
@@ -394,19 +394,22 @@ fn dispatch_vsr_step(db: const kboot_orm::Db&, sess: binary_router::BinarySessio
     return 1;
 }
 
+fn disconnect_session(client_id: u32) {
+    if client_id > 0 {
+        system_service::cmd_disconnect_client(g_srv_db, client_id, (kboot_ddd::now_ms() as! u64) * 1000);
+    }
+}
+
 async fn handle_tcp_vsr_conn(fd: i64) {
     hot_engine::conn_opened();
     defer hot_engine::conn_closed();
     defer net::close(fd);
     let _ = net::raw_set_nodelay((fd - 1) as! u64, true);
     let _ = net::raw_set_nonblock((fd - 1) as! u64, true);
-    var sess = binary_router::BinarySession { transport: cluster_ctx::TRANSPORT_TCP, .. };
-    defer if sess.client_id > 0 {
-        system_service::cmd_disconnect_client(g_srv_db, sess.client_id, (kboot_ddd::now_ms() as! u64) * 1000);
-    };
     var rbuf: u8[>..] = [];
     var rpos: i64 = 0;
     var wbuf: u8[>..] = [];
+    var sess = binary_router::BinarySession { transport: cluster_ctx::TRANSPORT_TCP, .. };
     while !is_cancelled() {
         var dslot: i64 = -1; var dwait: i64 = 0;
         var rc = dispatch_vsr_step(g_srv_db, sess, rbuf, rpos, wbuf, dslot, dwait);
@@ -415,23 +418,24 @@ async fn handle_tcp_vsr_conn(fd: i64) {
             if n == -2 {
                 n = await net::read_async(fd, rbuf, 1048576, 60000);
             }
-            if n <= 0 { return; }
+            if n <= 0 { rc = -1; break; }
             rc = dispatch_vsr_step(g_srv_db, sess, rbuf, rpos, wbuf, dslot, dwait);
         }
-        if rc < 0 { return; }
+        if rc < 0 { break; }
         if dslot >= 0 {
             let cancelled = await wait_deferred_slot_async(dslot, dwait);
             finish_deferred_slot(g_srv_db, dslot, cancelled, wbuf);
         }
         if wbuf.len > 0 {
             let sent = try_write_hot(fd, wbuf[..]);
-            if sent < 0 { return; }
+            if sent < 0 { break; }
             if sent < wbuf.len {
-                if !(await write_chunked_async(fd, wbuf[sent..], 30000)) { return; }
+                if !(await write_chunked_async(fd, wbuf[sent..], 30000)) { break; }
             }
         }
-        if sess.evicted { return; }
+        if sess.evicted { break; }
     }
+    disconnect_session(sess.client_id);
 }
 
 async fn handle_ws_vsr_conn(fd: i64) {
@@ -451,26 +455,24 @@ async fn handle_ws_vsr_conn(fd: i64) {
     if hs != 1 { return; }
     if !(await write_chunked_async(fd, hs_resp[..], 10000)) { return; }
 
-    var sess = binary_router::BinarySession { transport: cluster_ctx::TRANSPORT_WS, .. };
-    defer if sess.client_id > 0 {
-        system_service::cmd_disconnect_client(g_srv_db, sess.client_id, (kboot_ddd::now_ms() as! u64) * 1000);
-    };
     var payload: u8[>..] = [];
     var reply_raw: u8[>..] = [];
     var ws_out: u8[>..] = [];
+    var sess = binary_router::BinarySession { transport: cluster_ctx::TRANSPORT_WS, .. };
     while !is_cancelled() {
         var op: u8 = 0;
         var fr = net_transport::try_decode_ws_frame(rbuf, op, payload);
         while fr == 0 {
             let n = await net::read_async(fd, rbuf, 65536, 60000);
-            if n <= 0 { return; }
+            if n <= 0 { break; }
             fr = net_transport::try_decode_ws_frame(rbuf, op, payload);
         }
+        if fr == 0 { break; }
         if fr < 0 || op == net_transport::WS_OP_CLOSE {
             ws_out.clear();
             net_transport::encode_ws_frame(net_transport::WS_OP_CLOSE, "", ws_out);
             let _ = await write_chunked_async(fd, ws_out[..], 5000);
-            return;
+            break;
         }
         if op == net_transport::WS_OP_PING {
             ws_out.clear();
@@ -481,17 +483,18 @@ async fn handle_ws_vsr_conn(fd: i64) {
         if op == net_transport::WS_OP_BINARY && payload.len >= wire_ctx::VSR_HEADER_SIZE {
             var dslot: i64 = -1; var dwait: i64 = 0; var ws_rpos: i64 = 0;
             let rc = dispatch_vsr_step(g_srv_db, sess, payload, ws_rpos, reply_raw, dslot, dwait);
-            if rc != 1 { return; }
+            if rc != 1 { break; }
             if dslot >= 0 {
                 let cancelled = await wait_deferred_slot_async(dslot, dwait);
                 finish_deferred_slot(g_srv_db, dslot, cancelled, reply_raw);
             }
             ws_out.clear();
             net_transport::encode_ws_frame(net_transport::WS_OP_BINARY, reply_raw[..], ws_out);
-            if !(await write_chunked_async(fd, ws_out[..], 30000)) { return; }
-            if sess.evicted { return; }
+            if !(await write_chunked_async(fd, ws_out[..], 30000)) { break; }
+            if sess.evicted { break; }
         }
     }
+    disconnect_session(sess.client_id);
 }
 
 async fn accept_loop(listen_fd: i64, ch: channel::Channel<i64>) {

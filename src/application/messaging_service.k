@@ -211,7 +211,7 @@ fn store_idemp_producer(db: const kboot_orm::Db&, stream_id: u32, topic_id: u32,
 
 // Zero-copy TCP hot-path send: stamps client wire batch IN-PLACE and appends via HotPartition engine.
 // ZERO MessageList allocation, ZERO payload copy, ZERO per-request SQLite transaction!
-@kboot_ddd::CommandHandler("SendClientBatchInPlace")
+@kboot_ddd::CommandHandlerSync("message.send_client_batch_in_place")
 fn cmd_send_client_batch_in_place(db: const kboot_orm::Db&, data_dir: const u8[:],
                                   enc: const crypto_kmq::EncryptionConfig&,
                                   t: const stream_ctx::TopicAggregate&,
@@ -267,7 +267,7 @@ fn cmd_send_client_batch_in_place(db: const kboot_orm::Db&, data_dir: const u8[:
     return kboot_ddd::ok_err();
 }
 
-@kboot_ddd::CommandHandler("SendMessages")
+@kboot_ddd::CommandHandlerSync("message.send_messages")
 fn cmd_send_messages(db: const kboot_orm::Db&, data_dir: const u8[:],
                      enc: const crypto_kmq::EncryptionConfig&,
                      stream_id: const stream_ctx::Identifier&,
@@ -385,7 +385,7 @@ fn resolve_consumer_and_partition(db: const kboot_orm::Db&, t: const stream_ctx:
     return kboot_ddd::ok_err();
 }
 
-@kboot_ddd::CommandHandler("StoreConsumerOffset")
+@kboot_ddd::CommandHandlerSync("message.store_consumer_offset")
 fn cmd_store_consumer_offset(db: const kboot_orm::Db&, consumer: const message_ctx::ConsumerRef&,
                              client_id: u32, claimed_gen: u32,
                              stream_id: const stream_ctx::Identifier&,
@@ -421,7 +421,7 @@ fn cmd_store_consumer_offset(db: const kboot_orm::Db&, consumer: const message_c
     return kboot_ddd::ok_err();
 }
 
-@kboot_ddd::QueryHandler("GetConsumerOffset")
+@kboot_ddd::QueryHandlerSync("message.get_consumer_offset")
 fn qry_get_consumer_offset(db: const kboot_orm::Db&, consumer: const message_ctx::ConsumerRef&,
                            client_id: u32, stream_id: const stream_ctx::Identifier&,
                            topic_id: const stream_ctx::Identifier&,
@@ -459,7 +459,7 @@ fn qry_get_consumer_offset(db: const kboot_orm::Db&, consumer: const message_ctx
     return kboot_ddd::ok_err();
 }
 
-@kboot_ddd::CommandHandler("DeleteConsumerOffset")
+@kboot_ddd::CommandHandlerSync("message.delete_consumer_offset")
 fn cmd_delete_consumer_offset(db: const kboot_orm::Db&, consumer: const message_ctx::ConsumerRef&,
                               client_id: u32, stream_id: const stream_ctx::Identifier&,
                               topic_id: const stream_ctx::Identifier&,
@@ -566,7 +566,7 @@ fn try_poll_http_json_fast(db: const kboot_orm::Db&, enc: const crypto_kmq::Encr
     return hot_engine::try_poll_hot_http_json(db, t.stream_id, t.topic_id, pid, start_off, max_c, m_op, enc, out_json);
 }
 
-@kboot_ddd::QueryHandler("PollMessages")
+@kboot_ddd::QueryHandlerSync("message.poll_messages")
 fn qry_poll_messages(db: const kboot_orm::Db&, data_dir: const u8[:],
                      enc: const crypto_kmq::EncryptionConfig&,
                      consumer: const message_ctx::ConsumerRef&,

@@ -23,7 +23,7 @@ flowchart TD
 - **`src/domain/`**: Strictly pure value objects, aggregates, entities, domain invariants, hashing (`xxhash32`, `xxhash3_64`), and wire/batch binary codecs. Zero filesystem, zero SQLite, zero sockets, zero OS/FFI calls.
 - **`src/infrastructure/`**: Concrete adapters for cryptography (`SHA-1`, `PBKDF2-SHA256`, `HS256 JWT`, `KMQE1` Encrypt-then-MAC), SQLite3 WAL metadata & `kboot_ddd` Outbox persistence, Apache Iggy segment `.log`/`.index` disk engine with bounded streaming indexed cold reader & uncommitted-tail truncation (`segment_store.k`), the write-through hot zero-copy engine (`hot_engine.k`: 2×32 MiB double-buffered canonical batch slab, O(1) hash + LRU across 256 hot partitions, 512 KiB coalescing log buffer, configurable `--fsync-mode`, backpressure rate-limiter, zero-copy JWT/User/Topic/VSR caches), Pure-K TLS 1.3 (with zero-downtime cert hot-reload) / HTTP 1.1 / TCP VSR / RFC 6455 WebSocket transport, and multi-node physical TCP VSR replication + quorum `vote_view` RPC (`vsr_replicator.k`).
 - **`src/application/`**: Transactional CQRS Command/Query handlers orchestrating Domain invariants and Infrastructure adapters inside SQLite `BEGIN IMMEDIATE` transactions with `UnitOfWork` and Outbox commits.
-- **`src/interfaces/`**: Multi-protocol transport routers (HTTP REST `:3000`, TCP 256B VSR `:8090`, WebSocket VSR `:8092`), Pure-K TCP client SDK, and `cordis_cli` CLI / async reactor.
+- **`src/interfaces/`**: Multi-protocol transport routers (HTTP REST `:3000`, TCP 256B VSR `:8090`, WebSocket VSR `:8092`), Pure-K TCP client SDK, and `kcli` CLI / async reactor.
 
 ## 2. Bounded Contexts
 
@@ -43,7 +43,7 @@ flowchart TD
 - **24-Byte Sparse Index**: `(offset: u64 LE, timestamp: u64 LE, position: u64 LE)` enabling binary-search offset seeks.
 - **Bitrot & Crash Safety**: Every batch carries `XxHash3_64` header & payload checksums verified on every read; startup runs `recover_segment_tail` to atomically truncate any torn tail and rebuild `.index`.
 - **Encryption-at-Rest (`KMQE1`)**: Optional `KMQE1SEG` authenticated segment framing (SHA-256-CTR + Encrypt-then-MAC HMAC-SHA256); zero plaintext on disk when enabled.
-- **Transport Security**: Pure-K ECDSA P-256 X.509v3 PKI & TLS 1.3 (`vendor/k-crypto-tls`) for HTTPS (`:3000`) and TLS VSR.
+- **Transport Security**: Pure-K ECDSA P-256 X.509v3 PKI & TLS 1.3 (`kense-labs/k-crypto-tls`) for HTTPS (`:3000`) and TLS VSR.
 
 ## 4. Formal Verification (TLA+ / TLC)
 
