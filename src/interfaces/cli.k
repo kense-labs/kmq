@@ -39,6 +39,7 @@ import src.domain.wire_ctx;
 import src.infrastructure.crypto_kmq;
 import src.infrastructure.schema;
 import src.infrastructure.segment_store;
+import src.infrastructure.segment_gc;
 import src.infrastructure.hot_engine;
 import src.infrastructure.net_transport;
 import src.infrastructure.vsr_replicator;
@@ -576,7 +577,9 @@ fn cleaner_step(tick: i64&) {
         tick = 0;
         let now_us: u64 = (kboot_ddd::now_ms() as! u64) * 1000;
         let _ = identity_service::cmd_sweep_expired_pats(g_srv_db.connection, now_us);
-        let _ = topology_service::cmd_sweep_retention(g_srv_db.connection, g_srv_ctx.data_dir[..], now_us);
+        if topology_service::cmd_sweep_retention(g_srv_db.connection, g_srv_ctx.data_dir[..], now_us) < 0 {
+            write_stderr("kmq: retention checkpoint failed, retrying on next sweep\n");
+        }
     }
 }
 
@@ -966,6 +969,10 @@ fn cmd_server(app: const kcli::AppSpec&, inv: const kcli::Invocation&) -> i64 {
     }
     defer if ws_fd > 0 { net::close(ws_fd); };
 
+    if !segment_gc::drain(g_srv_db.connection, data_dir) {
+        write_stderr("fatal: pending file cleanup failed, check storage permissions and metadata\n");
+        return 1;
+    }
     if !schema::commit_startup(g_srv_db) {
         write_stderr("fatal: cannot commit startup transaction\n");
         return 1;

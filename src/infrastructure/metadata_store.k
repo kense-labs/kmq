@@ -1,16 +1,40 @@
 // Checked SQLite writes shared by log checkpoints and VSR metadata.
 namespace metadata_store;
 
+import std;
 import kboot_orm;
 import src.domain.message_ctx;
 
-fn update_one(db: const kboot_orm::Db&, sql: const u8[:], args: const i64[:]) -> bool {
+fn execute_count(db: const kboot_orm::Db&, sql: const u8[:], args: const i64[:]) -> i64 {
     using var query = kboot_orm::db_stmt_using(db, sql);
-    if query.stmt == 0 { return false; }
+    if query.stmt == 0 { return -1; }
     for i in args.len {
-        if kboot_orm::sqlite_bind_int(query.stmt, (i + 1) as! i32, args[i]) != kboot_orm::SQLITE_OK { return false; }
+        if kboot_orm::sqlite_bind_int(query.stmt, (i + 1) as! i32, args[i]) != kboot_orm::SQLITE_OK { return -1; }
     }
-    return kboot_orm::sqlite_step(query.stmt) == kboot_orm::SQLITE_DONE && kboot_orm::sqlite_changes(db.handle) == 1;
+    if kboot_orm::sqlite_step(query.stmt) != kboot_orm::SQLITE_DONE { return -1; }
+    return kboot_orm::sqlite_changes(db.handle);
+}
+
+fn update_one(db: const kboot_orm::Db&, sql: const u8[:], args: const i64[:]) -> bool {
+    return execute_count(db, sql, args) == 1;
+}
+
+// Match the affected rows against the same predicate in the caller's
+// transaction. SQLite reports SQLITE_DONE for ignored trigger writes.
+fn delete_matching(db: const kboot_orm::Db&, predicate: const u8[:], args: const i64[:]) -> bool {
+    let count_sql = str("SELECT COUNT(*) FROM ", predicate);
+    var expected: i64 = 0;
+    {
+        using var count = kboot_orm::db_stmt_using(db, count_sql[..]);
+        if count.stmt == 0 { return false; }
+        for i in args.len {
+            if kboot_orm::sqlite_bind_int(count.stmt, (i + 1) as! i32, args[i]) != kboot_orm::SQLITE_OK { return false; }
+        }
+        if kboot_orm::sqlite_step(count.stmt) != kboot_orm::SQLITE_ROW { return false; }
+        expected = kboot_orm::sqlite_col_int(count.stmt, 0);
+    }
+    let remove_sql = str("DELETE FROM ", predicate);
+    return execute_count(db, remove_sql[..], args) == expected;
 }
 
 fn bind_offset_key(stmt: u64, stream_id: u32, topic_id: u32, pid: u32,

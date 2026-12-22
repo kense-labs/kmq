@@ -271,6 +271,88 @@ def run(data):
         status, reply = send_idempotent(request())
         assert status == 201 and reply["base_offset"] == 2, (status, reply)
         assert log.read_bytes() == appended, "replayed producer appended duplicate frame"
+    # Exercise failed SQL writes using the running broker's actual WAL.
+    # Each rejection must leave both the metadata graph and the files intact.
+    with broker():
+        token = request()
+        route = "/streams/orders/topics/updates"
+        def change(method, path, args=None):
+            with contextlib.closing(http.client.HTTPConnection(HOST, http_port, timeout=5)) as conn:
+                conn.request(method, path, json.dumps(args) if args else None,
+                             {"Content-Type": "application/json", "Authorization": f"Bearer {token}"})
+                response = conn.getresponse()
+                response.read()
+                return response.status
+
+        def topology(db):
+            tables = ("meta_state", "streams", "topics", "partitions", "segments",
+                      "producer_state", "consumer_offsets", "meta_changes")
+            return [db.execute(f"SELECT * FROM kmq_{name} ORDER BY rowid").fetchall() for name in tables]
+
+        with contextlib.closing(sqlite3.connect(data / "meta.db")) as db:
+            before = topology(db)
+            for clause, method, path, args in (
+                ("INSERT ON kmq_partitions", "POST", route + "/partitions", {"partitions_count": 2}),
+                ("INSERT ON kmq_segments", "POST", route + "/partitions", {"partitions_count": 2}),
+                ("UPDATE OF partitions_count ON kmq_topics", "POST", route + "/partitions", {"partitions_count": 2}),
+                ("DELETE ON kmq_segments", "DELETE", route, None),
+                ("DELETE ON kmq_topics", "DELETE", "/streams/orders", None),
+            ):
+                db.execute(f"CREATE TRIGGER reject_change BEFORE {clause} BEGIN SELECT RAISE(ABORT,'change'); END")
+                try:
+                    status = change(method, path, args)
+                    assert status == 500, (clause, status)
+                    assert topology(db) == before and log.read_bytes() == appended, clause
+                finally:
+                    db.execute("DROP TRIGGER reject_change")
+            assert change("POST", route + "/partitions", {"partitions_count": 1}) == 201
+            db.execute("""CREATE TRIGGER ignore_partition BEFORE DELETE ON kmq_partitions
+                          BEGIN SELECT RAISE(IGNORE); END""")
+            before = topology(db)
+            delete_tail = route + "/partitions?partitions_count=1"
+            assert change("DELETE", delete_tail) == 500
+            assert topology(db) == before
+            db.execute("DROP TRIGGER ignore_partition")
+            assert change("DELETE", delete_tail) == 204
+            assert change("POST", route + "/partitions", {"partitions_count": 1}) == 201
+            assert db.execute("SELECT messages_count FROM kmq_partitions ORDER BY partition_id").fetchall() == [(3,), (0,)]
+            assert change("DELETE", delete_tail) == 204
+            archive = "/streams/orders/topics/archive"
+            assert change("POST", "/streams/orders/topics",
+                          {"name": "archive", "partitions_count": 1, "segment_size": 512}) == 201
+            for i in range(2):
+                sent = cli("message", "send", "--stream", "orders", "--topic", "archive",
+                           "--payload", f"archive-{i}")
+                assert f"sent offset={i}" in sent, sent
+            assert request(token, archive) == 200
+            folder = data / "streams/1/topics/2/partitions/0"
+            sealed, active = sorted(folder.glob("*.log"))
+            retire = archive + "/partitions/0/segments?segments_count=1"
+            before = topology(db)
+            db.execute("""CREATE TRIGGER reject_retention BEFORE UPDATE OF segments_count ON kmq_partitions
+                          BEGIN SELECT RAISE(ABORT,'retention'); END""")
+            assert change("DELETE", retire) == 500
+            assert topology(db) == before and sealed.exists() and active.exists()
+            db.execute("DROP TRIGGER reject_retention")
+            # Force the window between actual file removal and acknowledgment
+            # of the tombstone. Reopening the WAL must retry idempotently.
+            db.execute("""CREATE TRIGGER reject_cleanup BEFORE DELETE ON kmq_pending_deletions
+                          BEGIN SELECT RAISE(ABORT,'cleanup'); END""")
+            assert change("DELETE", retire) == 204
+            assert not sealed.exists() and active.exists()
+            assert db.execute("SELECT start_offset FROM kmq_pending_deletions").fetchall() == [(0,)]
+            assert change("POST", archive + "/partitions", {"partitions_count": 1}) == 500
+    reject("pending file cleanup failed")
+    with contextlib.closing(sqlite3.connect(data / "meta.db")) as db:
+        db.execute("DROP TRIGGER reject_cleanup")
+    with broker():
+        with contextlib.closing(sqlite3.connect(data / "meta.db")) as db:
+            assert db.execute("SELECT COUNT(*) FROM kmq_pending_deletions").fetchone() == (0,)
+        assert "archive-1" in cli("message", "poll", "--stream", "orders", "--topic", "archive",
+                                  "--offset", "1", "--count", "1")
+        assert log.read_bytes() == appended
+    print("PASS sealed-segment rollback, crash between unlink and acknowledgment, retry with active log preserved")
+    print("PASS topology creation, rollback, unchanged-row detection and partition reuse")
     print("PASS producer write fault and replay between fsync and SQLite commit")
     print("PASS failed SQLite checkpoints reject stale metadata reads and retry on recovery")
     print("PASS startup guards, ephemeral and configured JWT keys, key rotation")

@@ -181,6 +181,16 @@ CREATE TABLE IF NOT EXISTS kmq_segments (
     PRIMARY KEY(stream_id, topic_id, partition_id, start_offset)
 );
 
+CREATE TABLE IF NOT EXISTS kmq_pending_deletions (
+    stream_id INTEGER NOT NULL CHECK (stream_id BETWEEN 0 AND 4294967295),
+    topic_id INTEGER NOT NULL CHECK (topic_id BETWEEN -1 AND 4294967295),
+    partition_id INTEGER NOT NULL CHECK (partition_id BETWEEN -1 AND 4294967295),
+    start_offset INTEGER NOT NULL CHECK (start_offset >= -1),
+    CHECK (topic_id >= 0 OR partition_id = -1),
+    CHECK (partition_id >= 0 OR start_offset = -1),
+    UNIQUE(stream_id, topic_id, partition_id, start_offset)
+);
+
 CREATE TABLE IF NOT EXISTS kmq_consumer_groups (
     stream_id INTEGER NOT NULL,
     topic_id INTEGER NOT NULL,

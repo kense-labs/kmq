@@ -131,6 +131,12 @@ fn ensure_partition_dir(data_dir: const u8[:], stream_id: u32, topic_id: u32, pa
     return mkdir_p(dir[..]);
 }
 
+fn partition_path_available(data_dir: const u8[:], stream_id: u32, topic_id: u32, pid: u32) -> bool {
+    var path: u8[>..] = [];
+    partition_dir_path(data_dir, stream_id, topic_id, pid, path);
+    return stat_kind(path[..], false) == 0;
+}
+
 fn init_segment_files(data_dir: const u8[:], stream_id: u32, topic_id: u32,
                       partition_id: u32, start_offset: u64) -> bool {
     if !ensure_partition_dir(data_dir, stream_id, topic_id, partition_id) { return false; }
@@ -570,30 +576,31 @@ fn truncate_segment_to_max_msgs(data_dir: const u8[:], stream_id: u32, topic_id:
 }
 
 fn delete_segment_files(data_dir: const u8[:], stream_id: u32, topic_id: u32,
-                        partition_id: u32, start_offset: u64) {
+                        partition_id: u32, start_offset: u64) -> bool {
     var lp: u8[>..] = []; var ip: u8[>..] = [];
     segment_paths(data_dir, stream_id, topic_id, partition_id, start_offset, lp, ip);
-    let _ = delete_file(lp[..]);
-    let _ = delete_file(ip[..]);
-    let _ = delete_file(str(lp[..], ".commit")[..]);
+    let marker = str(lp[..], ".commit");
+    return (stat_kind(lp[..], false) == 0 || delete_file(lp[..])) &&
+           (stat_kind(ip[..], false) == 0 || delete_file(ip[..])) &&
+           (stat_kind(marker[..], false) == 0 || delete_file(marker[..]));
 }
 
-fn delete_partition_dir(data_dir: const u8[:], stream_id: u32, topic_id: u32, partition_id: u32) {
+fn delete_partition_dir(data_dir: const u8[:], stream_id: u32, topic_id: u32, partition_id: u32) -> bool {
     var dir: u8[>..] = [];
     partition_dir_path(data_dir, stream_id, topic_id, partition_id, dir);
-    let _ = rm_rf(dir[..]);
+    return rm_rf(dir[..]);
 }
 
-fn delete_topic_dir(data_dir: const u8[:], stream_id: u32, topic_id: u32) {
+fn delete_topic_dir(data_dir: const u8[:], stream_id: u32, topic_id: u32) -> bool {
     var dir: u8[>..] = [];
     format(dir, data_dir, "/streams/", stream_id, "/topics/", topic_id);
-    let _ = rm_rf(dir[..]);
+    return rm_rf(dir[..]);
 }
 
-fn delete_stream_dir(data_dir: const u8[:], stream_id: u32) {
+fn delete_stream_dir(data_dir: const u8[:], stream_id: u32) -> bool {
     var dir: u8[>..] = [];
     format(dir, data_dir, "/streams/", stream_id);
-    let _ = rm_rf(dir[..]);
+    return rm_rf(dir[..]);
 }
 
 // Crash-consistent online SQLite snapshot via VACUUM INTO (returned as raw snapshot bytes)

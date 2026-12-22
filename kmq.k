@@ -10,6 +10,7 @@ import src.domain.wire_ctx;
 import src.infrastructure.crypto_kmq;
 import src.infrastructure.schema;
 import src.infrastructure.segment_store;
+import src.infrastructure.segment_gc;
 import src.infrastructure.net_transport;
 import src.infrastructure.vsr_replicator;
 import src.application.identity_service;

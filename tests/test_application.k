@@ -16,6 +16,7 @@ import kmq.src.domain.cluster_ctx;
 import kmq.src.infrastructure.crypto_kmq;
 import kmq.src.infrastructure.schema;
 import kmq.src.infrastructure.segment_store;
+import kmq.src.infrastructure.segment_gc;
 import kmq.src.application.identity_service;
 import kmq.src.application.topology_service;
 import kmq.src.application.consumer_group_service;
@@ -154,11 +155,37 @@ fn test_topology_messaging_segment_roll_and_idempotent_dedup() {
     assert(!kboot_ddd::is_err(messaging_service::qry_get_consumer_offset(db, c1, 0, sid, tid, true, 0, found, offset)));
     assert(found && offset.stored_offset == 2);
 
+    // A trigger failure in a retention pass must preserve both sealed logs,
+    // their index rows and the exact partition accounting.
+    assert(!kboot_ddd::is_err(kboot_orm::db_exec(db,
+        "UPDATE kmq_topics SET message_expiry_us=1")));
+    assert(!kboot_ddd::is_err(kboot_orm::db_exec(db,
+        "CREATE TRIGGER reject_retire BEFORE DELETE ON kmq_segments WHEN OLD.start_offset=1 BEGIN SELECT RAISE(ABORT,'retire'); END")));
+    assert(topology_service::cmd_sweep_retention(db, tmp[..], 4000) == -1);
+    assert(!kboot_ddd::is_err(kboot_orm::db_exec(db, "DROP TRIGGER reject_retire")));
+    for i in 3 {
+        var lp: u8[>..] = []; var ip: u8[>..] = [];
+        segment_store::segment_paths(tmp[..], st.stream_id, top.topic_id, 0, i as u64, lp, ip);
+        assert(stat_size(lp[..], false) > 0 && stat_size(ip[..], false) == 24);
+    }
+    parts.clear();
+    assert(!kboot_ddd::is_err(topology_service::qry_list_partitions(db, st.stream_id, top.topic_id, parts)));
+    assert(parts[0].segments_count == 3 && parts[0].messages_count == 3);
+    // A stale cleanup record must never unlink an active path.
+    assert(segment_gc::schedule(db, st.stream_id, top.topic_id, 0, 2));
+    assert(!segment_gc::drain(db, tmp[..]));
+    var active_log: u8[>..] = []; var active_idx: u8[>..] = [];
+    segment_store::segment_paths(tmp[..], st.stream_id, top.topic_id, 0, 2, active_log, active_idx);
+    assert(stat_size(active_log[..], false) > 0 && stat_size(active_idx[..], false) == 24);
+    assert(!kboot_ddd::is_err(kboot_orm::db_exec(db, "DELETE FROM kmq_pending_deletions")));
+
     // Delete 10 segments -> MUST delete ONLY the 2 sealed segments and keep active segment intact!
     assert(!kboot_ddd::is_err(topology_service::cmd_delete_segments(db, tmp[..], sid, tid, 0, 10, 4000, corr)));
     parts.clear();
     assert(!kboot_ddd::is_err(topology_service::qry_list_partitions(db, st.stream_id, top.topic_id, parts)));
     assert(parts[0].segments_count == 1);
+    assert(topology_service::cmd_sweep_retention(db, tmp[..], 5000) == 0);
+    assert(stat_size(active_log[..], false) > 0 && stat_size(active_idx[..], false) == 24);
 
     // Stats check
     var stats = system_service::SystemStats { .. };
