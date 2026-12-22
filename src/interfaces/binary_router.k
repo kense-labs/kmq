@@ -556,9 +556,15 @@ fn dispatch(ctx: const broker_runtime::ServerCtx&, db: const schema::BrokerStore
             return;
         }
         var cs = cluster_ctx::ClientSessionEntity { .. };
-        let _ = system_service::cmd_register_session(db.connection, u.user_id, sess.transport, sess.address[..],
+        let rerr = system_service::cmd_register_session(db.connection, u.user_id, sess.transport, sess.address[..],
             req_h.client_lo, req_h.client_hi, now_us, cs);
+        if kboot_ddd::is_err(rerr) {
+            write_reply(db, req_h, identity_ctx::domain_err_code(rerr), "", now_us, out_frame);
+            return;
+        }
         sess.client_id = cs.client_id;
+        sess.client_lo = req_h.client_lo;
+        sess.client_hi = req_h.client_hi;
         sess.session_id = cs.session_id;
         sess.user_id = u.user_id;
         sess.authenticated = true;
@@ -641,10 +647,11 @@ fn dispatch(ctx: const broker_runtime::ServerCtx&, db: const schema::BrokerStore
 
     // --- Logout & Session ---
     if code == wire_ctx::CMD_LOGOUT_USER {
-        system_service::cmd_logout_session(db.connection, sess.client_id, now_us);
+        let logged_out = system_service::cmd_logout_session(db.connection, sess.client_id, now_us);
         sess.authenticated = false;
         sess.evicted = true;
-        write_reply(db, req_h, identity_ctx::ERR_OK, "", now_us, out_frame);
+        let status = if logged_out { identity_ctx::ERR_OK } else { identity_ctx::ERR_ERROR };
+        write_reply(db, req_h, status, "", now_us, out_frame);
         return;
     }
     if code == wire_ctx::CMD_BIND_SESSION {

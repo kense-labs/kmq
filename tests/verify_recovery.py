@@ -29,6 +29,11 @@ def verify_anchors():
     checked(set(anchors) == {
         "src/infrastructure/segment_store.k",
         "src/infrastructure/segment_gc.k",
+        "src/application/consumer_group_service.k",
+        "src/application/identity_service.k",
+        "src/interfaces/binary_router.k",
+        "specs/recovery/SessionRecovery.tla",
+        "specs/recovery/SessionRecovery.cfg",
         "src/application/topology_service.k",
         "src/domain/stream_ctx.k",
         "specs/recovery/FileReclamation.tla",
@@ -319,4 +324,12 @@ if __name__ == "__main__":
         "DetachedFilesScheduled": ("pending' = pending \\cup {p}", "pending' = pending"),
         "NoReuseBeforeAcknowledgment": ("p \\notin pending", "TRUE"),
         "CleanupTerminates": ("pending' = pending \\ {p}", "pending' = pending"),
+    })
+    verify_tlc("SessionRecovery", "SessionRecoveryTerminates", {
+        "AuthenticatedSessionsPersisted": (
+            "active' = IF saved THEN active \\cup {c} ELSE active", "active' = active \\cup {c}"),
+        "MembershipHasSession": ("members' = IF saved THEN members \\ {c} ELSE members", "members' = members"),
+        "LostAssignmentsFenced": (
+            "generation' = IF members = {} THEN generation ELSE generation + 1", "generation' = generation"),
+        "SessionRecoveryTerminates": ("recovering' = FALSE", "recovering' = TRUE"),
     })

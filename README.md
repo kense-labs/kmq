@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md) · [Architecture](ARCHITECTURE.md) · [GitHub Actions](https://github.com/kense-labs/kmq/actions/workflows/release.yml) · [Releases](https://github.com/kense-labs/kmq/releases/latest)
 
-KMQ is a standalone Pure K message broker built on KBoot. Its live suite covers a declared inventory of 161 HTTP, VSR, CLI, engine and transport cases plus three-node failover and encrypted crash recovery. The formal checks include 16 bounded TLA+ models and three source-derived Z3 proofs.
+KMQ is a standalone Pure K message broker built on KBoot. Its live suite covers a declared inventory of 161 HTTP, VSR, CLI, engine and transport cases plus three-node failover and encrypted crash recovery. The formal checks include 17 bounded TLA+ models and three source-derived Z3 proofs.
 
 ---
 
@@ -75,7 +75,7 @@ make bench         # Reproducible head-to-head benchmark vs upstream iggy-server
 make e2e           # Live multi-protocol E2E + 3-node quorum-VSR E2E + 100% surface coverage audit
 make e2e-cluster   # Live 3-node VSR replication, follower fencing, quorum auto-failover, catch-up, minority refusal
 make e2e-coverage  # Full-platform surface coverage ledger (52/52 HTTP, 61/61 VSR, 21/21 CLI, 27/27 Enterprise/Chaos = 161/161)
-make verify-recovery  # Recovery, producer and file cleanup models with three Z3 proofs
+make verify-recovery  # Recovery, producer, cleanup and session models with three Z3 proofs
 make verify-ci        # Portable TLC and Z3 suite from CI
 make verify           # Includes local action coverage and escape-hatch checks
 ```
@@ -86,6 +86,7 @@ The E2E suite uses curl and an independent OpenSSL 3+ client for mutual TLS. For
 
 - Use `IGGY_ROOT_USERNAME` and `IGGY_ROOT_PASSWORD` at first boot. The default root option below is for isolated local testing. CLI user creation requires `KMQ_NEW_PASSWORD` or `--new-password`. Set `KMQ_PASSWORD` for CLI login.
 - Set `KMQ_JWT_SECRET` to a random 32–127 byte secret for sessions that must survive restarts. Otherwise the server generates an ephemeral key at each start. Use `KMQ_ENCRYPTION_KEY` for the optional 16–127 byte storage key. Keep the key with your protected backups.
+- Live TCP and WebSocket sessions end with the connection. Startup drops interrupted sessions and increments the generation of groups that lost members. Stored consumer offsets survive.
 - Encrypted quotas and segment rolls use the full stored frame size. File deletions are queued in SQLite and retried after a crash. If cleanup fails, preserve the database and log directory together and check storage permissions.
 - Run one server per data directory. If recovery fails, preserve the original files and check the key, permissions, log and commit markers before retrying. Do not delete the lock or marker files. Automatic failover requires a majority and distinct peer IDs and addresses.
 

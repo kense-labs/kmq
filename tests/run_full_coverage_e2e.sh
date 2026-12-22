@@ -468,6 +468,20 @@ k, _, pat_p = vsr_call(s, "CMD_CREATE_PAT", wire_name("vpat") + struct.pack("<Q"
 assert k == "ok"; vpat_raw = pat_p[1:1 + pat_p[0]].decode()
 assert vsr_call(s, "CMD_GET_PATS", b"", session=sess)[0] == "ok"
 
+# Both PAT login variants must reject a client whose session row failed.
+with contextlib.closing(sqlite3.connect(os.path.join(data_dir, "meta.db"))) as db:
+    before = db.execute("SELECT next_client_id, op, commit_op FROM kmq_meta_state").fetchone()
+    db.execute("""CREATE TRIGGER reject_pat_session BEFORE INSERT ON kmq_clients
+                  BEGIN SELECT RAISE(ABORT, 'pat session'); END""")
+    try:
+        for name in ("CMD_LOGIN_WITH_PAT", "CMD_LOGIN_REGISTER_WITH_PAT"):
+            with socket.create_connection(("127.0.0.1", tcp_port), timeout=15) as rejected:
+                status, reason, _ = vsr_call(rejected, name, wire_name(vpat_raw), client_lo=9019)
+                assert (status, reason) == ("err", 1), (name, status, reason)
+                assert db.execute("SELECT next_client_id, op, commit_op FROM kmq_meta_state").fetchone() == before
+    finally:
+        db.execute("DROP TRIGGER reject_pat_session")
+
 # Test secondary connections for LOGIN_USER, LOGIN_WITH_PAT, LOGIN_REGISTER_WITH_PAT, LOGOUT_USER
 for cname, body_fn in [
     ("CMD_LOGIN_USER", lambda: wire_name("iggy") + wire_name("iggy")),

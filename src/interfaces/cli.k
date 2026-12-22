@@ -415,7 +415,9 @@ fn dispatch_vsr_step(db: const schema::BrokerStore&, sess: binary_router::Binary
 
 fn disconnect_session(client_id: u32) {
     if client_id > 0 {
-        system_service::cmd_disconnect_client(g_srv_db.connection, client_id, (kboot_ddd::now_ms() as! u64) * 1000);
+        if !system_service::cmd_disconnect_client(g_srv_db.connection, client_id, (kboot_ddd::now_ms() as! u64) * 1000) {
+            write_stderr("kmq: deferred disconnected client cleanup\n");
+        }
     }
 }
 
@@ -576,6 +578,9 @@ fn cleaner_step(tick: i64&) {
     if tick >= 100 {
         tick = 0;
         let now_us: u64 = (kboot_ddd::now_ms() as! u64) * 1000;
+        if !system_service::retry_evicted_sessions(g_srv_db.connection, now_us) {
+            write_stderr("kmq: evicted client cleanup failed, retrying on next sweep\n");
+        }
         let _ = identity_service::cmd_sweep_expired_pats(g_srv_db.connection, now_us);
         if topology_service::cmd_sweep_retention(g_srv_db.connection, g_srv_ctx.data_dir[..], now_us) < 0 {
             write_stderr("kmq: retention checkpoint failed, retrying on next sweep\n");
@@ -969,6 +974,10 @@ fn cmd_server(app: const kcli::AppSpec&, inv: const kcli::Invocation&) -> i64 {
     }
     defer if ws_fd > 0 { net::close(ws_fd); };
 
+    if !system_service::expire_sessions(g_srv_db.connection) {
+        write_stderr("fatal: session cleanup failed\n");
+        return 1;
+    }
     if !segment_gc::drain(g_srv_db.connection, data_dir) {
         write_stderr("fatal: pending file cleanup failed, check storage permissions and metadata\n");
         return 1;

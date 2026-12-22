@@ -23,7 +23,7 @@ concurrency:
 
 jobs:
   verify-tla:
-    name: Formal Verification (16 TLA+ Specs and Z3)
+    name: Formal Verification (17 TLA+ Specs and Z3)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:

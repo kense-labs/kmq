@@ -47,17 +47,20 @@ flowchart TD
 - Topic quota and roll decisions use the exact encrypted frame that will be stored. Index appends require aligned entries, and the broker retains unflushed entries on error.
 - `metadata_store` checks SQLite binding, execution and affected rows for checkpoint and view updates. Both decoded and direct poll paths use its offset writer. A failed auto-commit returns an error.
 - Idempotent sends stage their producer row in a transaction before log I/O. The broker syncs the frame and commit marker, then commits the row. If commit fails the partition requires recovery. At startup the broker replays producer records beyond the previous checkpoint in the same transaction as the partition metadata. This covers a crash between log sync and SQLite commit.
+- Password and PAT registration publish a session only after the row and metadata operation commit. Disconnected clients awaiting cleanup are marked evicted. The cleaner retries them. Startup removes stale transport sessions and group assignments, advancing the generation of each affected group once.
 - A deletion removes metadata and queues numeric identifiers in `kmq_pending_deletions` within one SQLite transaction. `segment_gc` checks for live references under a writer lock, unlinks the requested files and acknowledges cleanup. Startup and retention retry pending work. Reused partitions must have an unoccupied path. An empty partition creates files on its first append.
 - `broker_runtime` shares node role and replication decisions between the HTTP and binary routers. The CLI opens the store before starting its listeners, and commits startup only after binding the configured sockets in the native reactor. The KBoot reactor binds its own HTTP listener.
 - Optional `KMQE1SEG` framing authenticates encrypted segment data. HTTPS uses TLS 1.3 via `kense-labs/k-crypto-tls` on port 3443 when enabled. The TCP and WebSocket VSR listeners require a protected network.
 
 ## 4. Formal verification
 
-`make verify-recovery` runs TLC on three models in `specs/recovery/` and translates K and embedded SQL guards into Z3 queries. Every anchored file is checked against `anchors.sha256` before either solver runs. Review changed source and the property correspondence before updating hashes.
+`make verify-recovery` runs TLC on four models in `specs/recovery/` and translates K and embedded SQL guards into Z3 queries. Every anchored file is checked against `anchors.sha256` before either solver runs. Review changed source and the property correspondence before updating hashes.
 
 The recovery model varies the verified prefix, both checkpoints, authentication, and transaction success independently. It explores 3,210 distinct states for up to four batches. Each of the two invariants and the liveness property has a separate mutant with a required counterexample and an empty TLC queue. `ProducerRecovery` checks a single partition with two producers, a fixed epoch, four attempts and three sequence numbers. Its 1,164 distinct states cover rejected writes, acknowledgements after sync, interrupted commits and replay. Its three invariants and one liveness property each have an independent, fully explored counterexample.
 
 `FileReclamation` explores 5,184 distinct states across three paths, three generations per path and two transient failures. It checks that live files survive, detached files remain scheduled and paths cannot be reused until acknowledgment. Cleanup must finish under weak fairness and bounded failures. All four properties have separate counterexamples with an empty TLC queue.
+
+`SessionRecovery` explores 645 distinct states for three clients, one group, five operations and two transient startup failures. It checks that authenticated connections and assignments have stored client rows, that recovery fences lost assignments, and that recovery terminates under weak fairness. Each of its four properties has an independent counterexample.
 
 The three Z3 proofs cover `covers_checkpoint` and `can_grant_view_vote` across their full input widths, and the embedded SQL in `retire_segment_tx` for nonnegative signed 64-bit counts and sizes. Each has three independently checked counterexamples. These results cover the stated guards and bounded models. They do not establish whole-program refinement or physical storage durability.
 

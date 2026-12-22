@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文 · [架构与验证文档](ARCHITECTURE.md) · [GitHub Actions](https://github.com/kense-labs/kmq/actions/workflows/release.yml) · [Releases](https://github.com/kense-labs/kmq/releases/latest)
 
-KMQ 是基于 KBoot 的纯 K 消息服务。实测清单包含 161 个 HTTP、VSR、CLI、存储及传输场景，另有三节点故障切换和加密日志崩溃恢复测试。形式化门禁包含 16 个有界 TLA+ 模型和三项从 K 源码提取的 Z3 证明。
+KMQ 是基于 KBoot 的纯 K 消息服务。实测清单包含 161 个 HTTP、VSR、CLI、存储及传输场景，另有三节点故障切换和加密日志崩溃恢复测试。形式化门禁包含 17 个有界 TLA+ 模型和三项从 K 源码提取的 Z3 证明。
 
 ---
 
@@ -75,7 +75,7 @@ make bench         # 可复现同机压测对比上游 iggy-server & iggy-bench
 make e2e           # 多协议 E2E + 3 节点 Quorum VSR 集群 E2E + 100% 覆盖率审计
 make e2e-cluster   # 3 节点物理 VSR 复制、从节点围栏、Quorum 投票选主、重连追齐、少数派拒绝自选主
 make e2e-coverage  # 全平台接口覆盖账本（52/52 HTTP、61/61 VSR、21/21 CLI、27/27 企业/混沌 = 161/161）
-make verify-recovery  # 恢复、生产者与文件清理模型及三项 Z3 证明
+make verify-recovery  # 恢复、生产者、文件清理与会话模型及三项 Z3 证明
 make verify-ci        # CI 使用的 TLC 与 Z3 验证
 make verify           # 包括本地动作覆盖检查与逃生舱审计
 ```
@@ -86,6 +86,7 @@ make verify           # 包括本地动作覆盖检查与逃生舱审计
 
 - 首次启动使用 `IGGY_ROOT_USERNAME` 和 `IGGY_ROOT_PASSWORD`。下方默认根账号选项仅供本地隔离测试。CLI 登录可使用 `KMQ_PASSWORD`，创建用户须传入 `KMQ_NEW_PASSWORD` 或 `--new-password`。
 - 每次启动默认随机生成 JWT 签名密钥。若需重启后保留登录状态，请设置 32–127 字节的随机 `KMQ_JWT_SECRET`。可选的存储密钥 `KMQ_ENCRYPTION_KEY` 长度为 16–127 字节，请妥善备份。
+- TCP 和 WebSocket 会话与连接绑定。服务重启时清理残留会话，为失去成员的消费组递增代次，已提交的消费偏移量保留。
 - 加密日志使用完整的落盘帧大小计算配额和分段边界。SQLite 记录待删除文件，进程崩溃后会重试清理。如清理失败，请完整保留数据库和日志目录，并核实存储权限。
 - 同一数据目录只运行一个服务端。若启动恢复失败，请保留原始文件，检查密钥、权限、日志和提交标记。请勿删除锁文件和提交标记。自动故障切换需要多数票，节点 ID 和地址须分别唯一。
 

@@ -216,6 +216,8 @@ CREATE TABLE IF NOT EXISTS kmq_cg_members (
     PRIMARY KEY(stream_id, topic_id, group_id, client_id)
 );
 
+CREATE INDEX IF NOT EXISTS idx_kmq_cg_members_client ON kmq_cg_members(client_id);
+
 CREATE TABLE IF NOT EXISTS kmq_consumer_offsets (
     stream_id INTEGER NOT NULL,
     topic_id INTEGER NOT NULL,

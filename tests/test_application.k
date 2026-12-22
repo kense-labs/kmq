@@ -223,6 +223,14 @@ fn test_consumer_group_cooperative_rebalance_and_fencing_service() {
     assert(!kboot_ddd::is_err(consumer_group_service::cmd_sync_cg(db, sid, tid, gid, 10, g1, st1, a1, r1)));
     assert(g1 == 2 && a1.len == 4 && r1.len == 0);
 
+    // A partial member rewrite must roll back the new generation.
+    assert(!kboot_ddd::is_err(kboot_orm::db_exec(db,
+        "CREATE TRIGGER reject_join BEFORE INSERT ON kmq_cg_members WHEN NEW.client_id=20 BEGIN SELECT RAISE(ABORT,'join'); END")));
+    assert(kboot_ddd::is_err(consumer_group_service::cmd_join_cg(db, sid, tid, gid, 20, 200, 1200, corr)));
+    assert(!kboot_ddd::is_err(kboot_orm::db_exec(db, "DROP TRIGGER reject_join")));
+    assert(!kboot_ddd::is_err(consumer_group_service::qry_get_cg(db, sid, tid, gid, cg)));
+    assert(cg.generation == 2 && cg.member_count == 1 && cg.members[0].client_id == 10);
+
     // Client 20 joins -> gen=3; client 10 has partitions 1 & 3 revoked!
     assert(!kboot_ddd::is_err(consumer_group_service::cmd_join_cg(db, sid, tid, gid, 20, 200, 1200, corr)));
     // Client 10 polling with stale gen=2 -> FENCED!
@@ -235,14 +243,32 @@ fn test_consumer_group_cooperative_rebalance_and_fencing_service() {
 
     // Client 10 syncs -> receives gen=3, assigned=[0,2], revoked=[1,3], then polls partition 0 cleanly!
     var g2: u32 = 0; var st2: u8 = 0;
+    assert(!kboot_ddd::is_err(kboot_orm::db_exec(db,
+        "CREATE TRIGGER ignore_sync BEFORE UPDATE ON kmq_consumer_groups BEGIN SELECT RAISE(IGNORE); END")));
+    assert(kboot_ddd::is_err(consumer_group_service::cmd_sync_cg(db, sid, tid, gid, 10, g2, st2, a1, r1)));
+    assert(g2 == 0 && a1.len == 0 && r1.len == 0);
+    assert(!kboot_ddd::is_err(kboot_orm::db_exec(db, "DROP TRIGGER ignore_sync")));
     assert(!kboot_ddd::is_err(consumer_group_service::cmd_sync_cg(db, sid, tid, gid, 10, g2, st2, a1, r1)));
     assert(g2 == 3 && a1.len == 2 && r1.len == 2);
     assert(!kboot_ddd::is_err(messaging_service::qry_poll_messages(db, tmp[..], no_enc, cg_ref, 10, g2, sid, tid, true, 0, strat, 5, false, 1400, pr, out)));
 
     // Client 20 disconnects -> client 10 automatically regains all 4 partitions!
-    system_service::cmd_disconnect_client(db, 20, 1500);
+    assert(!kboot_ddd::is_err(kboot_orm::db_exec(db,
+        "CREATE TRIGGER reject_leave BEFORE DELETE ON kmq_cg_members BEGIN SELECT RAISE(ABORT,'leave'); END")));
+    assert(!system_service::cmd_disconnect_client(db, 20, 1500));
+    assert(!kboot_ddd::is_err(kboot_orm::db_exec(db, "DROP TRIGGER reject_leave")));
+    assert(!kboot_ddd::is_err(consumer_group_service::qry_get_cg(db, sid, tid, gid, cg)));
+    assert(cg.member_count == 2 && cg.generation == 3);
+    assert(system_service::cmd_disconnect_client(db, 20, 1500));
     assert(!kboot_ddd::is_err(consumer_group_service::cmd_sync_cg(db, sid, tid, gid, 10, g2, st2, a1, r1)));
     assert(g2 == 4 && a1.len == 4);
+    for _ in 2 {
+        assert(!kboot_ddd::is_err(kboot_orm::db_begin(db)));
+        assert(system_service::expire_sessions(db));
+        assert(!kboot_ddd::is_err(kboot_orm::db_commit(db)));
+        assert(!kboot_ddd::is_err(consumer_group_service::qry_get_cg(db, sid, tid, gid, cg)));
+        assert(cg.member_count == 0 && cg.generation == 5 && !cg.rebalancing);
+    }
 }
 
 fn test_vsr_quorum_vote_persistence_and_cg_lag_metrics() {

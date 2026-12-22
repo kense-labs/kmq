@@ -351,6 +351,36 @@ def run(data):
         assert "archive-1" in cli("message", "poll", "--stream", "orders", "--topic", "archive",
                                   "--offset", "1", "--count", "1")
         assert log.read_bytes() == appended
+    with broker():
+        with contextlib.closing(sqlite3.connect(data / "meta.db")) as db:
+            state = "SELECT next_client_id, op, commit_op FROM kmq_meta_state"
+            for cause in ("INSERT ON kmq_clients", "UPDATE OF next_client_id ON kmq_meta_state"):
+                before = db.execute(state).fetchone()
+                db.execute(f"CREATE TRIGGER reject_session BEFORE {cause} BEGIN SELECT RAISE(ABORT, 'register'); END")
+                result = subprocess.run([BIN, "stream", "list", "--tcp-port", str(port)],
+                                        text=True, capture_output=True, timeout=5)
+                db.execute("DROP TRIGGER reject_session")
+                assert result.returncode == 1, (cause, result.returncode)
+                assert db.execute(state).fetchone() == before
+                assert db.execute("SELECT COUNT(*) FROM kmq_clients").fetchone() == (0,)
+            db.execute("""CREATE TRIGGER reject_disconnect BEFORE DELETE ON kmq_clients
+                          BEGIN SELECT RAISE(ABORT, 'disconnect'); END""")
+            assert cli("stream", "list").strip() == "streams_count=1"
+            assert request(request(), "/streams/orders") == 200
+            deadline = time.monotonic() + 4
+            while time.monotonic() < deadline:
+                row = db.execute("SELECT authenticated, evicted FROM kmq_clients").fetchall()
+                if row == [(0, 1)]:
+                    break
+                time.sleep(0.025)
+            assert row == [(0, 1)], row
+    reject("session cleanup failed")
+    with contextlib.closing(sqlite3.connect(data / "meta.db")) as db:
+        db.execute("DROP TRIGGER reject_disconnect")
+    with broker():
+        with contextlib.closing(sqlite3.connect(data / "meta.db")) as db:
+            assert db.execute("SELECT COUNT(*) FROM kmq_clients").fetchone() == (0,)
+    print("PASS session registration rollback and interrupted disconnect cleanup")
     print("PASS sealed-segment rollback, crash between unlink and acknowledgment, retry with active log preserved")
     print("PASS topology creation, rollback, unchanged-row detection and partition reuse")
     print("PASS producer write fault and replay between fsync and SQLite commit")

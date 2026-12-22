@@ -136,13 +136,24 @@ fn cmd_register_session(db: const kboot_orm::Db&, user_id: u32, transport: u8,
     let eb = kboot_orm::db_begin(db);
     if kboot_ddd::is_err(eb) { return eb; }
 
-    let id_st, _ = kboot_orm::db_prepare(db, "SELECT next_client_id FROM kmq_meta_state WHERE id = 1");
-    var cid: u32 = 1;
-    if kboot_orm::sqlite_step(id_st) == kboot_orm::SQLITE_ROW {
-        cid = kboot_orm::sqlite_col_int(id_st, 0) as! u32;
+    var cid: u32 = 0;
+    {
+        using var state = kboot_orm::db_stmt_using(db, """
+            SELECT next_client_id FROM kmq_meta_state
+            WHERE id=1 AND next_client_id BETWEEN 1 AND 4294967295
+            """);
+        if state.stmt == 0 || kboot_orm::sqlite_step(state.stmt) != kboot_orm::SQLITE_ROW {
+            let _ = kboot_orm::db_rollback(db);
+            return identity_ctx::err_iggy(identity_ctx::ERR_ERROR, "client allocator unavailable");
+        }
+        cid = kboot_orm::sqlite_col_int(state.stmt, 0) as! u32;
     }
-    kboot_orm::sqlite_finalize(id_st);
-    let _ = kboot_orm::db_exec(db, "UPDATE kmq_meta_state SET next_client_id = next_client_id + 1 WHERE id = 1");
+    let key: i64[1] = [cid];
+    if !metadata_store::update_one(db,
+        "UPDATE kmq_meta_state SET next_client_id=next_client_id+1 WHERE id=1 AND next_client_id=?", key[..]) {
+        let _ = kboot_orm::db_rollback(db);
+        return identity_ctx::err_iggy(identity_ctx::ERR_ERROR, "failed allocating client id");
+    }
 
     let op, eop = schema::next_meta_op(db, "session.registered", cid, address, now_us);
     if kboot_ddd::is_err(eop) { let _ = kboot_orm::db_rollback(db); return eop; }
@@ -150,18 +161,27 @@ fn cmd_register_session(db: const kboot_orm::Db&, user_id: u32, transport: u8,
     var cu_hex: u8[>..] = [];
     format(cu_hex, client_hi, ":", client_lo);
 
-    let st, perr = kboot_orm::db_prepare(db,
-        "INSERT INTO kmq_clients (client_id, client_u128_hex, session_id, user_id, authenticated, evicted, last_request, transport, address, created_at_us) VALUES (?, ?, ?, ?, 1, 0, 0, ?, ?, ?)");
-    if kboot_ddd::is_err(perr) { let _ = kboot_orm::db_rollback(db); return perr; }
-    let _ = kboot_orm::sqlite_bind_int(st, 1, cid);
-    let _ = kboot_orm::sqlite_bind_text(st, 2, cu_hex[..]);
-    let _ = kboot_orm::sqlite_bind_int(st, 3, op as! i64);
-    let _ = kboot_orm::sqlite_bind_int(st, 4, user_id);
-    let _ = kboot_orm::sqlite_bind_int(st, 5, transport);
-    let _ = kboot_orm::sqlite_bind_text(st, 6, address);
-    let _ = kboot_orm::sqlite_bind_int(st, 7, now_us as! i64);
-    let _ = kboot_orm::sqlite_step(st);
-    kboot_orm::sqlite_finalize(st);
+    {
+        using var row = kboot_orm::db_stmt_using(db, """
+            INSERT INTO kmq_clients (client_id, client_u128_hex, session_id, user_id, authenticated,
+                                     evicted, last_request, transport, address, created_at_us)
+            VALUES (?, ?, ?, ?, 1, 0, 0, ?, ?, ?)
+            """);
+        let st = row.stmt;
+        if st == 0 ||
+           kboot_orm::sqlite_bind_int(st, 1, cid) != kboot_orm::SQLITE_OK ||
+           kboot_orm::sqlite_bind_text(st, 2, cu_hex[..]) != kboot_orm::SQLITE_OK ||
+           kboot_orm::sqlite_bind_int(st, 3, op as! i64) != kboot_orm::SQLITE_OK ||
+           kboot_orm::sqlite_bind_int(st, 4, user_id) != kboot_orm::SQLITE_OK ||
+           kboot_orm::sqlite_bind_int(st, 5, transport) != kboot_orm::SQLITE_OK ||
+           kboot_orm::sqlite_bind_text(st, 6, address) != kboot_orm::SQLITE_OK ||
+           kboot_orm::sqlite_bind_int(st, 7, now_us as! i64) != kboot_orm::SQLITE_OK ||
+           kboot_orm::sqlite_step(st) != kboot_orm::SQLITE_DONE ||
+           kboot_orm::sqlite_changes(db.handle) != 1 {
+            let _ = kboot_orm::db_rollback(db);
+            return identity_ctx::err_iggy(identity_ctx::ERR_ERROR, "failed registering session");
+        }
+    }
 
     var evs = kboot_ddd::EventCollector { .. };
     let _ = kboot_ddd::uow_mark_dirty(uow);
@@ -184,27 +204,103 @@ fn cmd_register_session(db: const kboot_orm::Db&, user_id: u32, transport: u8,
     return kboot_ddd::ok_err();
 }
 
-@kboot_ddd::CommandHandlerSync("cluster.logout_client_session")
-fn cmd_logout_session(db: const kboot_orm::Db&, client_id: u32, now_us: u64) {
-    let st, err = kboot_orm::db_prepare(db, "UPDATE kmq_clients SET authenticated = 0, evicted = 1 WHERE client_id = ?");
-    if !kboot_ddd::is_err(err) {
-        let _ = kboot_orm::sqlite_bind_int(st, 1, client_id);
-        let _ = kboot_orm::sqlite_step(st);
-        kboot_orm::sqlite_finalize(st);
+// Sessions and group assignments are bound to live transport connections.
+// Invalidate them in the startup transaction, keeping committed offsets.
+fn expire_sessions(db: const kboot_orm::Db&) -> bool {
+    var affected: i64 = 0;
+    {
+        using var rows = kboot_orm::db_stmt_using(db, """
+            SELECT COUNT(*) FROM (
+                SELECT DISTINCT stream_id, topic_id, group_id FROM kmq_cg_members)
+            """);
+        if rows.stmt == 0 || kboot_orm::sqlite_step(rows.stmt) != kboot_orm::SQLITE_ROW { return false; }
+        affected = kboot_orm::sqlite_col_int(rows.stmt, 0);
     }
-    consumer_group_service::cmd_remove_client_from_all_cgs(db, client_id, now_us);
+    var args: i64[>..] = [];
+    if affected > 0 && metadata_store::execute_count(db, """
+        UPDATE kmq_consumer_groups SET generation=generation+1, rebalancing=0
+        WHERE generation<4294967295 AND EXISTS (
+            SELECT 1 FROM kmq_cg_members m
+            WHERE m.stream_id=kmq_consumer_groups.stream_id AND m.topic_id=kmq_consumer_groups.topic_id
+              AND m.group_id=kmq_consumer_groups.group_id)
+        """, args[..]) != affected {
+        return false;
+    }
+    return metadata_store::delete_matching(db, "kmq_cg_members", args[..]) &&
+           metadata_store::delete_matching(db, "kmq_clients", args[..]);
+}
+
+fn evict_session(db: const kboot_orm::Db&, client_id: u32) -> bool {
+    let key: i64[1] = [client_id];
+    return metadata_store::update_one(db,
+        "UPDATE kmq_clients SET authenticated=0, evicted=1 WHERE client_id=?", key[..]);
+}
+
+fn finish_session(db: const kboot_orm::Db&, client_id: u32, now_us: u64, logout: bool) -> bool {
+    if client_id == 0 { return !logout; }
+    // Rebalancing reads partition totals. Finish outstanding checkpoints
+    // before a nested group transaction can roll them back.
+    var joined = false;
+    {
+        using var check = kboot_orm::db_stmt_using(db, "SELECT 1 FROM kmq_cg_members WHERE client_id=? LIMIT 1");
+        if check.stmt == 0 ||
+           kboot_orm::sqlite_bind_int(check.stmt, 1, client_id) != kboot_orm::SQLITE_OK { return false; }
+        let rc = kboot_orm::sqlite_step(check.stmt);
+        if rc != kboot_orm::SQLITE_DONE && rc != kboot_orm::SQLITE_ROW { return false; }
+        joined = rc == kboot_orm::SQLITE_ROW;
+    }
+    if joined && !hot_engine::flush_all(db) { return false; }
+    if kboot_ddd::is_err(kboot_orm::db_begin(db)) { return false; }
+    var committed = false;
+    defer if !committed { let _ = kboot_orm::db_rollback(db); };
+    let key: i64[1] = [client_id];
+    if logout {
+        if !evict_session(db, client_id) { return false; }
+    } else if !metadata_store::delete_matching(db, "kmq_clients WHERE client_id=?", key[..]) {
+        return false;
+    }
+    if joined && !consumer_group_service::cmd_remove_client_from_all_cgs(db, client_id, now_us) {
+        return false;
+    }
+    if kboot_ddd::is_err(kboot_orm::db_commit(db)) { return false; }
+    committed = true;
+    return true;
+}
+
+@kboot_ddd::CommandHandlerSync("cluster.logout_client_session")
+fn cmd_logout_session(db: const kboot_orm::Db&, client_id: u32, now_us: u64) -> bool {
+    return finish_session(db, client_id, now_us, true);
 }
 
 @kboot_ddd::CommandHandlerSync("cluster.disconnect_client")
-fn cmd_disconnect_client(db: const kboot_orm::Db&, client_id: u32, now_us: u64) {
-    if client_id == 0 { return; }
-    let st, err = kboot_orm::db_prepare(db, "DELETE FROM kmq_clients WHERE client_id = ?");
-    if !kboot_ddd::is_err(err) {
-        let _ = kboot_orm::sqlite_bind_int(st, 1, client_id);
-        let _ = kboot_orm::sqlite_step(st);
-        kboot_orm::sqlite_finalize(st);
+fn cmd_disconnect_client(db: const kboot_orm::Db&, client_id: u32, now_us: u64) -> bool {
+    if finish_session(db, client_id, now_us, false) { return true; }
+    // The socket is already closed. Persist an eviction so the cleaner
+    // can retry. Restart discards all stale sessions even after I/O errors.
+    if !evict_session(db, client_id) {
+        write_stderr("kmq: session cleanup unavailable, retry on broker restart\n");
     }
-    consumer_group_service::cmd_remove_client_from_all_cgs(db, client_id, now_us);
+    return false;
+}
+
+fn retry_evicted_sessions(db: const kboot_orm::Db&, now_us: u64) -> bool {
+    var clients: u32[>..] = [];
+    {
+        using var rows = kboot_orm::db_stmt_using(db,
+            "SELECT client_id FROM kmq_clients WHERE evicted=1 ORDER BY client_id LIMIT 256");
+        if rows.stmt == 0 { return false; }
+        while true {
+            let rc = kboot_orm::sqlite_step(rows.stmt);
+            if rc == kboot_orm::SQLITE_DONE { break; }
+            if rc != kboot_orm::SQLITE_ROW { return false; }
+            clients.push(kboot_orm::sqlite_col_int(rows.stmt, 0) as! u32);
+        }
+    }
+    var complete = true;
+    for id in clients {
+        if !finish_session(db, id, now_us, false) { complete = false; }
+    }
+    return complete;
 }
 
 @kboot_ddd::QueryHandlerSync("cluster.get_client")
