@@ -648,7 +648,9 @@ fn cmd_delete_topic(db: const kboot_orm::Db&, data_dir: const u8[:], stream_id: 
 @kboot_ddd::QueryHandlerSync("stream.list_partitions")
 fn qry_list_partitions(db: const kboot_orm::Db&, stream_id: u32, topic_id: u32,
                        out: stream_ctx::PartitionEntity[>..]&) -> kboot_ddd::DomainError {
-    hot_engine::flush_all(db);
+    if !hot_engine::flush_all(db) {
+        return identity_ctx::err_iggy(identity_ctx::ERR_ERROR, "partition checkpoint failed");
+    }
     let st, err = kboot_orm::db_prepare(db,
         "SELECT partition_id, created_at_us, segments_count, current_offset, has_messages, size_bytes, messages_count, incarnation, owner_generation FROM kmq_partitions WHERE stream_id = ? AND topic_id = ? ORDER BY partition_id ASC");
     if kboot_ddd::is_err(err) { return err; }
@@ -778,7 +780,9 @@ fn cmd_delete_segments(db: const kboot_orm::Db&, data_dir: const u8[:],
                        partition_id: u32, segments_count: u32, now_us: u64,
                        corr: const kboot_ddd::CorrelationContext&) -> kboot_ddd::DomainError {
     if segments_count == 0 { return kboot_ddd::ok_err(); }
-    hot_engine::flush_all(db);
+    if !hot_engine::flush_all(db) {
+        return identity_ctx::err_iggy(identity_ctx::ERR_ERROR, "partition checkpoint failed");
+    }
     var t = stream_ctx::TopicAggregate { .. };
     let qerr = qry_get_topic(db, stream_id, topic_id, t);
     if kboot_ddd::is_err(qerr) { return qerr; }
@@ -854,7 +858,7 @@ fn cmd_delete_segments(db: const kboot_orm::Db&, data_dir: const u8[:],
 
 @kboot_ddd::CommandHandlerSync("stream.sweep_retention")
 fn cmd_sweep_retention(db: const kboot_orm::Db&, data_dir: const u8[:], now_us: u64) -> i64 {
-    hot_engine::flush_all(db);
+    if !hot_engine::flush_all(db) { return 0; }
     var deleted_total: i64 = 0;
     let st, err = kboot_orm::db_prepare(db,
         "SELECT s.stream_id, s.topic_id, s.partition_id, s.start_offset, s.size_bytes, s.messages_count, s.last_timestamp_us, t.message_expiry_us FROM kmq_segments s JOIN kmq_topics t ON s.stream_id = t.stream_id AND s.topic_id = t.topic_id WHERE s.sealed = 1 AND t.message_expiry_us > 0");

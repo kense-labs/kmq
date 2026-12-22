@@ -637,7 +637,9 @@ fn qry_poll_messages(db: const kboot_orm::Db&, data_dir: const u8[:],
 
     if !served_hot {
         hot_engine::record_hot_miss();
-        hot_engine::flush_partition(db, t.stream_id, t.topic_id, pid);
+        if !hot_engine::flush_partition(db, t.stream_id, t.topic_id, pid) {
+            return identity_ctx::err_iggy(identity_ctx::ERR_ERROR, "failed flushing partition for cold read");
+        }
         // List candidate segments in order
         let qsegs, _ = kboot_orm::db_prepare(db,
             "SELECT start_offset, end_offset FROM kmq_segments WHERE stream_id = ? AND topic_id = ? AND partition_id = ? ORDER BY start_offset ASC");

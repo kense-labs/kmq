@@ -641,7 +641,8 @@ fn cluster_tick_step(db: const kboot_orm::Db&, auto_failover: bool,
                 // Quorum-voted VSR View-Change handshake (prevents asymmetric partition split-brain!)
                 // Anchored in VsrQuorumViewChangeAndFencing.tla (`QuorumIntersectionPreventsSplitBrain`, `MinorityPartitionNeverElects`).
                 let cand_view: u32 = local_vsr.view + 1;
-                let cand_log_len: u64 = system_service::qry_total_committed_messages(db);
+                let cand_log_len, complete = system_service::qry_total_committed_messages(db);
+                if !complete { return; }
                 var self_v: u32 = 0;
                 if system_service::cmd_vote_view(db, cand_view, local_id, cand_log_len, now_us, self_v) {
                     var votes: u32 = 1;
@@ -768,6 +769,15 @@ fn cmd_server(app: const kcli::AppSpec&, inv: const kcli::Invocation&) -> i64 {
     let rl_rps_i, _ = cli_int(inv, F_RATE_LIMIT_RPS);
     let max_batch_i, _ = cli_int(inv, F_MAX_BATCH_BYTES);
 
+    if enc_key.len > 0 && (enc_key.len < 16 || enc_key.len > 127) {
+        write_stderr("fatal: encryption key must contain 16 to 127 bytes\n");
+        return 1;
+    }
+    if fsync_s != "os" && fsync_s != "interval" && fsync_s != "periodic" &&
+       fsync_s != "always" && fsync_s != "sync" {
+        write_stderr("fatal: invalid fsync mode\n");
+        return 1;
+    }
     let fsync_mode = stream_ctx::parse_fsync_mode(fsync_s);
     hot_engine::set_fsync_mode(fsync_mode);
     hot_engine::set_rate_limit_rps(if rl_rps_i > 0 { rl_rps_i as! u64 } else { 0 });
@@ -815,6 +825,10 @@ fn cmd_server(app: const kcli::AppSpec&, inv: const kcli::Invocation&) -> i64 {
 
     // Crash recovery: verify open segments & truncate any torn tails
     let recovered = system_service::cmd_recover_all_segments(db, data_dir, enc_cfg);
+    if recovered < 0 {
+        write_stderr("fatal: segment recovery failed, check the key, log integrity and storage permissions\n");
+        return 1;
+    }
 
     let init_role: u8 = if role_s == "follower" { cluster_ctx::NODE_ROLE_FOLLOWER } else { cluster_ctx::NODE_ROLE_LEADER };
     var nname: u8[>..] = [];

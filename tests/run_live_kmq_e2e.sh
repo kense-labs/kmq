@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+unset PYTHONOPTIMIZE
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 KMQ_BIN="${KMQ_BIN:-$ROOT/build/kmq}"

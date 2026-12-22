@@ -297,3 +297,76 @@ fn test_streaming_cold_read_fsync_always_and_uncommitted_truncation() {
     assert(!kboot_ddd::is_err(segment_store::read_segment_messages(tmp[..], 1, 1, 0, 0, 0, false, 0, 20, no_enc, after_trunc)));
     assert(after_trunc.metas.len == 4 && after_trunc.metas[3].offset == 3);
 }
+
+fn test_checkpoint_retries_pending_writes_and_rolls_back_failed_rolls() {
+    var uid: u8[>..] = [];
+    kboot_ddd::uuid_v4(uid);
+    let tmp = str("/tmp/kmq-dirty-checkpoint-", uid[..]);
+    assert(segment_store::mkdir_p(tmp[..]));
+    defer segment_store::rm_rf(tmp[..]);
+    var db, oerr = kboot_orm::db_open_sqlite(str(tmp[..], "/meta.db")[..]);
+    assert(!kboot_ddd::is_err(oerr));
+    defer kboot_orm::db_close(db);
+    assert(!kboot_ddd::is_err(schema::migrate_all(db)));
+    assert(!kboot_ddd::is_err(kboot_orm::db_exec(db,
+        "INSERT INTO kmq_partitions (stream_id,topic_id,partition_id,created_at_us) VALUES (1,1,0,1)")));
+    assert(segment_store::init_segment_files(tmp[..], 1, 1, 0, 0));
+    var lp: u8[>..] = []; var ip: u8[>..] = [];
+    segment_store::segment_paths(tmp[..], 1, 1, 0, 0, lp, ip);
+    let no_enc = crypto_kmq::EncryptionConfig { enabled: false, .. };
+    hot_engine::set_fsync_mode(stream_ctx::FSYNC_OS);
+    let topic = stream_ctx::TopicAggregate { stream_id: 1, topic_id: 1, partitions_count: 1, segment_max_bytes: 800, .. };
+    let slot = hot_engine::load_or_get_partition(db, tmp[..], topic, 0);
+    assert(slot >= 0);
+    var msgs = message_ctx::MessageList { .. };
+    message_ctx::msg_list_push(msgs, 0, 1000, 1000, 0, 1, 0, "retry-message", "");
+    var batch: u8[>..] = [];
+    var written: u64 = 0;
+    for i in 2 {
+        batch.clear();
+        assert(!kboot_ddd::is_err(message_ctx::build_canonical_batch(0, i as u64, 1000, 0, 0, 0, 0, msgs, batch)));
+        assert(!kboot_ddd::is_err(hot_engine::append_placed_batch(db, tmp[..], slot, i as u64, 1, 1000, batch[..], no_enc, written)));
+    }
+    // Second batch is pending. Fail its disk write, then the index write,
+    // then the SQLite transaction. Each retry must preserve the first batch.
+    var first: u8[>..] = [];
+    assert(read_file(lp[..], first) && first.len == batch.len);
+    assert(delete_file(lp[..]) && make_dir(lp[..]));
+    assert(!hot_engine::flush_all(db));
+    assert(delete_dir(lp[..]) && write_file(lp[..], first[..]));
+    assert(delete_file(ip[..]) && make_dir(ip[..]));
+    assert(!hot_engine::flush_all(db));
+    assert(stat_size(lp[..], false) == batch.len * 2);
+    assert(delete_dir(ip[..]));
+    assert(!kboot_ddd::is_err(kboot_orm::db_exec(db,
+        "CREATE TRIGGER reject_checkpoint BEFORE UPDATE ON kmq_partitions BEGIN SELECT RAISE(ABORT,'checkpoint'); END")));
+    assert(!hot_engine::flush_all(db));
+    assert(!kboot_ddd::is_err(kboot_orm::db_exec(db, "DROP TRIGGER reject_checkpoint")));
+    {
+        using var row = kboot_orm::db_stmt_using(db, "SELECT messages_count FROM kmq_segments");
+        assert(kboot_orm::sqlite_step(row.stmt) == kboot_orm::SQLITE_ROW && kboot_orm::sqlite_col_int(row.stmt, 0) == 0);
+    }
+    assert(hot_engine::flush_all(db) && hot_engine::flush_all(db));
+    assert(stat_size(lp[..], false) == batch.len * 2 && stat_size(ip[..], false) == 48);
+    {
+        using var row = kboot_orm::db_stmt_using(db, "SELECT messages_count FROM kmq_segments");
+        assert(kboot_orm::sqlite_step(row.stmt) == kboot_orm::SQLITE_ROW && kboot_orm::sqlite_col_int(row.stmt, 0) == 2);
+    }
+    // A failed segment INSERT must leave the prior segment open and keep
+    // the same next offset for a subsequent retry.
+    batch.clear();
+    assert(!kboot_ddd::is_err(message_ctx::build_canonical_batch(0, 2, 1000, 0, 0, 0, 0, msgs, batch)));
+    assert(!kboot_ddd::is_err(kboot_orm::db_exec(db,
+        "CREATE TRIGGER reject_roll BEFORE INSERT ON kmq_segments BEGIN SELECT RAISE(ABORT,'roll'); END")));
+    assert(kboot_ddd::is_err(hot_engine::append_placed_batch(db, tmp[..], slot, 2, 1, 1000, batch[..], no_enc, written)));
+    assert(written == 0 && hot_engine::slot_next_base_offset(slot) == 2);
+    {
+        using var row = kboot_orm::db_stmt_using(db, "SELECT sealed FROM kmq_segments WHERE start_offset=0");
+        assert(kboot_orm::sqlite_step(row.stmt) == kboot_orm::SQLITE_ROW && kboot_orm::sqlite_col_int(row.stmt, 0) == 0);
+    }
+    assert(!kboot_ddd::is_err(kboot_orm::db_exec(db, "DROP TRIGGER reject_roll")));
+    assert(!kboot_ddd::is_err(hot_engine::append_placed_batch(db, tmp[..], slot, 2, 1, 1000, batch[..], no_enc, written)));
+    assert(hot_engine::flush_all(db));
+    assert(hot_engine::slot_next_base_offset(slot) == 3);
+    assert(kboot_ddd::is_err(hot_engine::append_placed_batch(db, tmp[..], slot, 2, 1, 1000, batch[..], no_enc, written)));
+}

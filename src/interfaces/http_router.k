@@ -865,7 +865,9 @@ fn dispatch(ctx: const ServerCtx&, db: const kboot_orm::Db&,
         if !identity_ctx::can_manage_servers(actor.user_id, actor.permissions) {
             resp_code_err(resp, identity_ctx::ERR_UNAUTHORIZED, "manage_servers permission required"); return;
         }
-        hot_engine::flush_all(db);
+        if !hot_engine::flush_all(db) {
+            resp_code_err(resp, identity_ctx::ERR_SNAPSHOT_FILE_ERROR, "checkpoint failed"); return;
+        }
         var snap: u8[>..] = [];
         let serr = segment_store::create_snapshot_bytes(ctx.db_path[..], snap);
         if kboot_ddd::is_err(serr) { resp_iggy_err(resp, serr); return; }

@@ -149,12 +149,41 @@ fn init_segment_files(data_dir: const u8[:], stream_id: u32, topic_id: u32,
 // Works identically in both AOT native binaries and JIT unit-test runtime.
 // Anchored in DurabilityFsyncAndBackpressure.tla (`AlwaysFsyncDurableBeforeAck`).
 fn fsync_segment_barrier(log_path: const u8[:], committed_offset: u64, committed_size: u64) -> bool {
+    if !sync_file(log_path) { return false; }
     var sync_p: u8[>..] = [];
     format(sync_p, log_path, ".commit");
     var meta_b: u8[>..] = [];
     binary::write_u64le(meta_b, committed_offset);
     binary::write_u64le(meta_b, committed_size);
     return write_file_atomic(sync_p[..], meta_b[..]);
+}
+
+// A failed write or durability barrier must not be replayed as a successful
+// append on restart. Only roll back bytes from this single-writer append.
+fn append_log(path: const u8[:], expected_size: u64, data: const u8[:],
+              durable: bool, end_offset: u64) -> bool {
+    let size = stat_size(path, false);
+    if size < 0 {
+        if expected_size != 0 || stat_kind(path, false) != 0 { return false; }
+    } else if (size as u64) != expected_size { return false; }
+
+    if append_file(path, data) &&
+       (!durable || fsync_segment_barrier(path, end_offset, expected_size + (data.len as u64))) {
+        return true;
+    }
+    let after = stat_size(path, false);
+    if after > 0 && (after as u64) > expected_size {
+        let before = expected_size as i64;
+        let appended = after - before;
+        var raw: u8[>..] = [];
+        if appended <= data.len && read_file(path, raw) && raw.len == after &&
+           raw[before..] == data[..appended] {
+            if !write_file_atomic(path, raw[..before]) {
+                write_stderr("kmq: failed rolling back segment append, disk size mismatch will block further appends\n");
+            }
+        }
+    }
+    return false;
 }
 
 // Append a canonical batch to segment .log + 24-byte sparse index entry to .index.
@@ -305,13 +334,14 @@ fn read_segment_messages(data_dir: const u8[:], stream_id: u32, topic_id: u32, p
         batch_plain.clear();
         var frame_len: i64 = 0;
         if pfx[0..8] == ENC_SEG_MAGIC {
-            let elen = binary::u64le(pfx[..], 8) as i64;
-            if elen < 54 || pos + 16 + elen > file_sz {
+            let raw_len = binary::u64le(pfx[..], 8);
+            if raw_len < 54 || file_sz - pos < 16 || raw_len > ((file_sz - pos - 16) as u64) {
                 return identity_ctx::err_iggy(identity_ctx::ERR_INVALID_MESSAGE_CHECKSUM, "corrupt encrypted segment frame");
             }
             if !enc.enabled {
                 return identity_ctx::err_iggy(identity_ctx::ERR_CANNOT_DECRYPT_DATA, "segment is encrypted but encryption key not configured");
             }
+            let elen = raw_len as i64;
             enc_buf.clear();
             if stream_read_exact(rid, enc_buf, elen) != 1 {
                 return identity_ctx::err_iggy(identity_ctx::ERR_INVALID_MESSAGE_CHECKSUM, "corrupt truncated encrypted segment frame");
@@ -325,10 +355,10 @@ fn read_segment_messages(data_dir: const u8[:], stream_id: u32, topic_id: u32, p
                 return identity_ctx::err_iggy(identity_ctx::ERR_INVALID_MESSAGE_CHECKSUM, "corrupt truncated batch header in segment");
             }
             let bh, bok = message_ctx::decode_batch_header(batch_plain[..], 0);
-            let blen = bh.batch_length as i64;
-            if !bok || blen < message_ctx::BATCH_HEADER_SIZE || pos + blen > file_sz {
+            if !bok || bh.batch_length < (message_ctx::BATCH_HEADER_SIZE as u64) || bh.batch_length > ((file_sz - pos) as u64) {
                 return identity_ctx::err_iggy(identity_ctx::ERR_INVALID_MESSAGE_CHECKSUM, "corrupt batch_length in segment");
             }
+            let blen = bh.batch_length as i64;
             let body_rem = blen - message_ctx::BATCH_HEADER_SIZE;
             if body_rem > 0 && stream_read_exact(rid, batch_plain, body_rem) != 1 {
                 return identity_ctx::err_iggy(identity_ctx::ERR_INVALID_MESSAGE_CHECKSUM, "corrupt truncated batch body in segment");
@@ -355,18 +385,79 @@ fn read_segment_messages(data_dir: const u8[:], stream_id: u32, topic_id: u32, p
     return kboot_ddd::ok_err();
 }
 
-// Crash recovery: scan a segment .log from byte 0, keep every intact verified batch,
-// atomically truncate any torn partial tail write, and rebuild the 24-byte .index cleanly.
-// Anchored in SegmentBitrotAndCrashRecovery.tla (`TornTailTruncatedCleanly`).
-fn recover_segment_tail(data_dir: const u8[:], stream_id: u32, topic_id: u32, partition_id: u32,
-                        start_offset: u64, enc: const crypto_kmq::EncryptionConfig&,
-                        valid_bytes_out: u64&, valid_msgs_out: u64&,
-                        last_offset_out: u64&, truncated_out: bool&) -> kboot_ddd::DomainError {
+// A torn write may only be discarded beyond every durable checkpoint.
+// This predicate is translated and checked by tests/verify_recovery.py.
+fn covers_checkpoint(valid_bytes: u64, valid_msgs: u64, db_bytes: u64,
+                     db_msgs: u64, synced_bytes: u64) -> bool {
+    return valid_bytes >= db_bytes && valid_msgs >= db_msgs && valid_bytes >= synced_bytes;
+}
+
+// A complete frame that fails authentication, checksum or placement checks
+// is corruption, never a torn tail. Use subtraction before any length cast.
+fn decode_recovery_frame(raw: const u8[:], enc: const crypto_kmq::EncryptionConfig&,
+                         partition_id: u32, next_offset: u64, hdr: message_ctx::BatchHeader&,
+                         frame_len: i64&) -> kboot_ddd::DomainError {
+    frame_len = 0;
+    var plain: u8[>..] = [];
+    if raw.len >= 8 && raw[..8] == ENC_SEG_MAGIC {
+        if !enc.enabled {
+            return identity_ctx::err_iggy(identity_ctx::ERR_CANNOT_DECRYPT_DATA, "encrypted segment requires an encryption key");
+        }
+        if raw.len < 16 { return kboot_ddd::ok_err(); }
+        let elen = binary::u64le(raw, 8);
+        if elen < 54 || elen > 9223372036854775791 {
+            return identity_ctx::err_iggy(identity_ctx::ERR_INVALID_MESSAGE_CHECKSUM, "invalid encrypted frame length");
+        }
+        if elen > ((raw.len - 16) as u64) { return kboot_ddd::ok_err(); }
+        frame_len = 16 + (elen as i64);
+        let derr = crypto_kmq::decrypt_envelope(enc.key[..], raw[16..frame_len], plain);
+        if kboot_ddd::is_err(derr) { return derr; }
+    } else {
+        if raw.len < message_ctx::BATCH_HEADER_SIZE { return kboot_ddd::ok_err(); }
+        let bh, ok = message_ctx::decode_batch_header(raw, 0);
+        if !ok || bh.batch_length < (message_ctx::BATCH_HEADER_SIZE as u64) ||
+           bh.batch_length > 9223372036854775807 || bh.partition_id != partition_id ||
+           bh.base_offset != next_offset {
+            return identity_ctx::err_iggy(identity_ctx::ERR_INVALID_MESSAGE_CHECKSUM, "invalid segment header");
+        }
+        if bh.batch_length > (raw.len as u64) { return kboot_ddd::ok_err(); }
+        frame_len = bh.batch_length as i64;
+        plain.append(raw[..frame_len]);
+    }
+    var tmp = message_ctx::MessageList { .. };
+    let verr = message_ctx::verify_and_decode_batch(plain[..], hdr, tmp);
+    if kboot_ddd::is_err(verr) { return verr; }
+    if hdr.partition_id != partition_id || hdr.base_offset != next_offset {
+        return identity_ctx::err_iggy(identity_ctx::ERR_INVALID_MESSAGE_CHECKSUM, "noncontiguous segment");
+    }
+    return kboot_ddd::ok_err();
+}
+
+// One scanner and index builder for startup and VSR suffix reconciliation.
+// Only VSR may explicitly shorten a verified log below its checkpoint.
+fn reconcile_segment(data_dir: const u8[:], stream_id: u32, topic_id: u32, partition_id: u32,
+                     start_offset: u64, enc: const crypto_kmq::EncryptionConfig&,
+                     db_bytes: u64, db_msgs: u64, trim_suffix: bool, keep_end: u64,
+                     valid_bytes_out: u64&, valid_msgs_out: u64&, last_offset_out: u64&,
+                     truncated_out: bool&) -> kboot_ddd::DomainError {
     valid_bytes_out = 0; valid_msgs_out = 0; last_offset_out = start_offset; truncated_out = false;
     var lp: u8[>..] = []; var ip: u8[>..] = [];
     segment_paths(data_dir, stream_id, topic_id, partition_id, start_offset, lp, ip);
-    if !file_exists(lp[..]) { return kboot_ddd::ok_err(); }
-
+    let marker = str(lp[..], ".commit");
+    var synced_bytes: u64 = 0;
+    if stat_kind(marker[..], false) != 0 {
+        var meta: u8[>..] = [];
+        if stat_size(marker[..], false) != 16 || !read_file(marker[..], meta) || meta.len != 16 {
+            return identity_ctx::err_iggy(identity_ctx::ERR_ERROR, "unreadable segment commit marker");
+        }
+        synced_bytes = binary::u64le(meta[..], 8);
+    }
+    if stat_kind(lp[..], false) == 0 {
+        if !covers_checkpoint(0, 0, db_bytes, db_msgs, synced_bytes) || stat_size(ip[..], false) > 0 {
+            return identity_ctx::err_iggy(identity_ctx::ERR_SEGMENT_NOT_FOUND, "missing checkpointed segment");
+        }
+        return kboot_ddd::ok_err();
+    }
     var raw: u8[>..] = [];
     if !read_file(lp[..], raw) {
         return identity_ctx::err_iggy(identity_ctx::ERR_SEGMENT_NOT_FOUND, "failed reading segment during recovery");
@@ -374,111 +465,66 @@ fn recover_segment_tail(data_dir: const u8[:], stream_id: u32, topic_id: u32, pa
     var pos: i64 = 0;
     var rebuilt_idx: u8[>..] = [];
     while pos < raw.len {
-        var batch_plain: u8[>..] = [];
         var frame_len: i64 = 0;
-        if pos + 16 <= raw.len && raw[pos..pos + 8] == ENC_SEG_MAGIC {
-            let elen = binary::u64le(raw[..], pos + 8) as i64;
-            if elen < 54 || pos + 16 + elen > raw.len { truncated_out = true; break; }
-            if !enc.enabled { truncated_out = true; break; }
-            let derr = crypto_kmq::decrypt_envelope(enc.key[..], raw[pos + 16..pos + 16 + elen], batch_plain);
-            if kboot_ddd::is_err(derr) { truncated_out = true; break; }
-            frame_len = 16 + elen;
-        } else {
-            if pos + message_ctx::BATCH_HEADER_SIZE > raw.len { truncated_out = true; break; }
-            let bh, bok = message_ctx::decode_batch_header(raw[..], pos);
-            let blen = bh.batch_length as i64;
-            if !bok || blen < message_ctx::BATCH_HEADER_SIZE || pos + blen > raw.len { truncated_out = true; break; }
-            batch_plain.append(raw[pos..pos + blen]);
-            frame_len = blen;
+        var hdr = message_ctx::BatchHeader { .. };
+        let ferr = decode_recovery_frame(raw[pos..], enc, partition_id,
+            start_offset + valid_msgs_out, hdr, frame_len);
+        if kboot_ddd::is_err(ferr) { return ferr; }
+        if frame_len == 0 {
+            if trim_suffix {
+                return identity_ctx::err_iggy(identity_ctx::ERR_INVALID_MESSAGE_CHECKSUM, "incomplete segment during catch-up");
+            }
+            break;
         }
-        var bhdr = message_ctx::BatchHeader { .. };
-        var tmp = message_ctx::MessageList { .. };
-        let verr = message_ctx::verify_and_decode_batch(batch_plain[..], bhdr, tmp);
-        if kboot_ddd::is_err(verr) { truncated_out = true; break; }
-
+        if trim_suffix && hdr.base_offset + hdr.message_count > keep_end { break; }
         let ie = stream_ctx::IndexEntry {
-            offset: bhdr.base_offset,
-            timestamp: bhdr.base_timestamp,
-            position: pos as u64,
+            offset: hdr.base_offset, timestamp: hdr.base_timestamp, position: pos as u64,
         };
         stream_ctx::encode_index_entry(ie, rebuilt_idx);
-        valid_msgs_out += bhdr.message_count;
-        if bhdr.message_count > 0 {
-            last_offset_out = bhdr.base_offset + bhdr.message_count - 1;
-        }
+        valid_msgs_out += hdr.message_count;
+        last_offset_out = hdr.base_offset + hdr.message_count - 1;
         pos += frame_len;
     }
     valid_bytes_out = pos as u64;
-    if truncated_out {
+    if !trim_suffix && !covers_checkpoint(valid_bytes_out, valid_msgs_out, db_bytes, db_msgs, synced_bytes) {
+        return identity_ctx::err_iggy(identity_ctx::ERR_INVALID_MESSAGE_CHECKSUM, "segment shorter than checkpoint");
+    }
+    if pos < raw.len {
         if !write_file_atomic(lp[..], raw[..pos]) {
-            return identity_ctx::err_iggy(identity_ctx::ERR_ERROR, "failed truncating torn segment tail");
+            return identity_ctx::err_iggy(identity_ctx::ERR_ERROR, "failed truncating segment tail");
         }
-        let _ = write_file_atomic(ip[..], rebuilt_idx[..]);
-    } else if rebuilt_idx.len > 0 && stat_size(ip[..], false) != rebuilt_idx.len {
-        let _ = write_file_atomic(ip[..], rebuilt_idx[..]);
+        truncated_out = true;
+        if trim_suffix && synced_bytes > valid_bytes_out &&
+           !fsync_segment_barrier(lp[..], last_offset_out, valid_bytes_out) {
+            return identity_ctx::err_iggy(identity_ctx::ERR_ERROR, "failed updating commit marker after truncation");
+        }
+    }
+    var existing: u8[>..] = [];
+    if stat_size(ip[..], false) != rebuilt_idx.len || !read_file(ip[..], existing) || existing[..] != rebuilt_idx[..] {
+        if !write_file_atomic(ip[..], rebuilt_idx[..]) {
+            return identity_ctx::err_iggy(identity_ctx::ERR_ERROR, "failed repairing segment index");
+        }
     }
     return kboot_ddd::ok_err();
 }
 
-// Truncate uncommitted divergent tail batches in a segment so returning partitioned old primaries
-// strictly match the new quorum leader's committed prefix (`keep_max_offset` exclusive).
-// Anchored in VsrQuorumViewChangeAndFencing.tla (`ElectedLeaderHasCommittedLog`).
+fn recover_segment_tail(data_dir: const u8[:], stream_id: u32, topic_id: u32, partition_id: u32,
+                        start_offset: u64, enc: const crypto_kmq::EncryptionConfig&,
+                        valid_bytes_out: u64&, valid_msgs_out: u64&,
+                        last_offset_out: u64&, truncated_out: bool&,
+                        db_bytes: u64 = 0, db_msgs: u64 = 0) -> kboot_ddd::DomainError {
+    return reconcile_segment(data_dir, stream_id, topic_id, partition_id, start_offset, enc,
+        db_bytes, db_msgs, false, 0, valid_bytes_out, valid_msgs_out, last_offset_out, truncated_out);
+}
+
 fn truncate_segment_to_max_msgs(data_dir: const u8[:], stream_id: u32, topic_id: u32, partition_id: u32,
                                 start_offset: u64, keep_max_offset_excl: u64,
                                 enc: const crypto_kmq::EncryptionConfig&,
                                 valid_bytes_out: u64&, valid_msgs_out: u64&,
                                 last_offset_out: u64&) -> kboot_ddd::DomainError {
-    valid_bytes_out = 0; valid_msgs_out = 0; last_offset_out = start_offset;
-    var lp: u8[>..] = []; var ip: u8[>..] = [];
-    segment_paths(data_dir, stream_id, topic_id, partition_id, start_offset, lp, ip);
-    if !file_exists(lp[..]) { return kboot_ddd::ok_err(); }
-
-    var raw: u8[>..] = [];
-    if !read_file(lp[..], raw) {
-        return identity_ctx::err_iggy(identity_ctx::ERR_SEGMENT_NOT_FOUND, "failed reading segment during log truncation");
-    }
-    var pos: i64 = 0;
-    var rebuilt_idx: u8[>..] = [];
-    while pos < raw.len {
-        var batch_plain: u8[>..] = [];
-        var frame_len: i64 = 0;
-        if pos + 16 <= raw.len && raw[pos..pos + 8] == ENC_SEG_MAGIC {
-            let elen = binary::u64le(raw[..], pos + 8) as i64;
-            if elen < 54 || pos + 16 + elen > raw.len || !enc.enabled { break; }
-            if kboot_ddd::is_err(crypto_kmq::decrypt_envelope(enc.key[..], raw[pos + 16..pos + 16 + elen], batch_plain)) { break; }
-            frame_len = 16 + elen;
-        } else {
-            if pos + message_ctx::BATCH_HEADER_SIZE > raw.len { break; }
-            let bh, bok = message_ctx::decode_batch_header(raw[..], pos);
-            let blen = bh.batch_length as i64;
-            if !bok || blen < message_ctx::BATCH_HEADER_SIZE || pos + blen > raw.len { break; }
-            batch_plain.append(raw[pos..pos + blen]);
-            frame_len = blen;
-        }
-        var bhdr = message_ctx::BatchHeader { .. };
-        var tmp = message_ctx::MessageList { .. };
-        if kboot_ddd::is_err(message_ctx::verify_and_decode_batch(batch_plain[..], bhdr, tmp)) { break; }
-        if bhdr.base_offset + bhdr.message_count > keep_max_offset_excl { break; }
-        let ie = stream_ctx::IndexEntry {
-            offset: bhdr.base_offset,
-            timestamp: bhdr.base_timestamp,
-            position: pos as u64,
-        };
-        stream_ctx::encode_index_entry(ie, rebuilt_idx);
-        valid_msgs_out += bhdr.message_count;
-        if bhdr.message_count > 0 {
-            last_offset_out = bhdr.base_offset + bhdr.message_count - 1;
-        }
-        pos += frame_len;
-    }
-    valid_bytes_out = pos as u64;
-    if pos < raw.len {
-        if !write_file_atomic(lp[..], raw[..pos]) {
-            return identity_ctx::err_iggy(identity_ctx::ERR_ERROR, "failed truncating uncommitted segment suffix");
-        }
-        let _ = write_file_atomic(ip[..], rebuilt_idx[..]);
-    }
-    return kboot_ddd::ok_err();
+    var truncated = false;
+    return reconcile_segment(data_dir, stream_id, topic_id, partition_id, start_offset, enc,
+        0, 0, true, keep_max_offset_excl, valid_bytes_out, valid_msgs_out, last_offset_out, truncated);
 }
 
 fn delete_segment_files(data_dir: const u8[:], stream_id: u32, topic_id: u32,
@@ -487,6 +533,7 @@ fn delete_segment_files(data_dir: const u8[:], stream_id: u32, topic_id: u32,
     segment_paths(data_dir, stream_id, topic_id, partition_id, start_offset, lp, ip);
     let _ = delete_file(lp[..]);
     let _ = delete_file(ip[..]);
+    let _ = delete_file(str(lp[..], ".commit")[..]);
 }
 
 fn delete_partition_dir(data_dir: const u8[:], stream_id: u32, topic_id: u32, partition_id: u32) {

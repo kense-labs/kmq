@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+unset PYTHONOPTIMIZE
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 KMQ_BIN="${KMQ_BIN:-$ROOT/build/kmq}"
@@ -9,7 +10,7 @@ if [ ! -x "$KMQ_BIN" ]; then
     exit 1
 fi
 
-echo "=== KMQ Full-Platform E2E Surface Coverage Suite (Target >= 95.0% across ALL HTTP/VSR/WS/TLS/CLI/Storage/Cluster Surfaces) ==="
+echo "=== KMQ Full-Platform E2E Surface Coverage Suite (Target 100% across ALL HTTP/VSR/WS/TLS/CLI/Storage/Cluster Surfaces) ==="
 
 pick_port() {
     python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); p=s.getsockname()[1]; s.close(); print(p)'
@@ -83,7 +84,7 @@ ALL_HTTP_ROUTES = [
     "GET /streams/{s}/topics/{t}/consumer-groups/{g}", "DELETE /streams/{s}/topics/{t}/consumer-groups/{g}",
 ]
 
-# Ground-truth executable CLI commands (all 20 in src/interfaces/cli.k)
+# Ground-truth executable CLI commands (all 21 in src/interfaces/cli.k)
 ALL_CLI_CMDS = [
     "version", "doctor", "server", "ping", "stats",
     "stream create", "stream list", "stream delete",
@@ -615,11 +616,6 @@ for bi in range(40):
         "partitioning": {"kind": "partition_id", "value": "0"},
         "messages": [{"id": 9000 + bi, "payload": base64.b64encode(f"cold-batch-{bi}-{'X'*1024}".encode()).decode()}],
     }, token=tok)[0] == 201
-cov_eng.add("enterprise:streaming_cold_indexed_read")
-
-# Placeholders verified in dedicated server restart steps immediately below (asserted non-zero exit if failed!)
-cov_eng.add("enterprise:fsync_always_durability")
-cov_eng.add("enterprise:rate_limit_429_and_max_batch_quota")
 
 # =========================================================================
 # 5. Live Torn-Tail Crash Recovery E2E (append corrupt trailing bytes, restart server -> clean truncation!)
@@ -641,28 +637,13 @@ with open(seg_log, "ab") as f:
 assert os.path.getsize(seg_log) == orig_len + 23
 # Verify reads reject torn tail before recovery
 assert http_req("GET", "/streams/recover-s/topics/recover-t/messages?partition_id=0&kind=offset&value=0&count=5", token=tok)[0] >= 400
-cov_eng.add("storage:torn_tail_crash_recovery")
-
-# Emit exact coverage ledger (must be >= 95.0% in EVERY category and overall!)
-cats = [
-    ("HTTP REST Routes", len(cov_http), len(ALL_HTTP_ROUTES), set(ALL_HTTP_ROUTES) - cov_http),
-    ("Binary 256B VSR Commands", len(cov_vsr), len(all_vsr_cmds), set(all_vsr_cmds) - cov_vsr),
-    ("Native KMQ CLI Commands", len(cov_cli), len(ALL_CLI_CMDS), set(ALL_CLI_CMDS) - cov_cli),
-    ("Engine / Transport / Security / Chaos", len(cov_eng), len(ALL_ENGINE_ITEMS), set(ALL_ENGINE_ITEMS) - cov_eng),
-]
-tot_hit = sum(c[1] for c in cats)
-tot_all = sum(c[2] for c in cats)
-print("")
-print("=== KMQ Full-Platform Live E2E Surface Coverage Report ===")
-for name, hit, tot, missing in cats:
-    pct = 100.0 * hit / tot
-    print(f"  {name:38s}: {hit:3d}/{tot:3d} ({pct:6.2f}%)")
-    if missing:
-        print(f"    missing: {sorted(missing)}")
-    assert pct >= 95.0, f"{name} coverage {pct:.2f}% < 95.0%!"
-overall = 100.0 * tot_hit / tot_all
-print(f"  {'OVERALL PLATFORM E2E COVERAGE':38s}: {tot_hit:3d}/{tot_all:3d} ({overall:6.2f}%)")
-assert overall >= 95.0, f"Overall E2E coverage {overall:.2f}% < 95.0%!"
+with open(os.path.join(data_dir, "coverage.json"), "w") as ledger:
+    json.dump({
+        "HTTP REST Routes": [ALL_HTTP_ROUTES, sorted(cov_http)],
+        "Binary 256B VSR Commands": [sorted(all_vsr_cmds), sorted(cov_vsr)],
+        "Native KMQ CLI Commands": [ALL_CLI_CMDS, sorted(cov_cli)],
+        "Engine / Transport / Security / Chaos": [ALL_ENGINE_ITEMS, sorted(cov_eng)],
+    }, ledger)
 PYEOF
 
 # Restart server on same data dir to verify startup recover_segment_tail actually truncated the 23-byte torn tail!
@@ -775,4 +756,24 @@ assert int(fsync_ln.split()[1]) >= 1, fsync_ln
 assert int(rl_ln.split()[1]) >= 1, rl_ln
 print("  [OK] Live --fsync-mode always (fsyncs>=1), --max-batch-bytes (400), and --rate-limit-rps (429 + Retry-After) verified!")
 PYEOF
-echo "=== FULL-PLATFORM E2E SURFACE COVERAGE PASSED (>= 95.0% GATE MET) ==="
+# Report only after restart and dedicated durability checks succeeded.
+python3 - "$TMPDIR_COV/data/coverage.json" <<'PYEOF'
+import json, sys
+with open(sys.argv[1]) as f:
+    ledger = json.load(f)
+ledger["Engine / Transport / Security / Chaos"][1].extend([
+    "storage:torn_tail_crash_recovery",
+    "enterprise:streaming_cold_indexed_read",
+    "enterprise:fsync_always_durability",
+    "enterprise:rate_limit_429_and_max_batch_quota",
+])
+print("=== KMQ Full-Platform Live E2E Surface Coverage Report ===")
+total = 0
+for name, (expected, covered) in ledger.items():
+    assert len(set(expected)) == len(expected), f"duplicate item in {name}"
+    assert set(expected) == set(covered), (name, "missing", set(expected)-set(covered), "extra", set(covered)-set(expected))
+    print(f"  {name:38s}: {len(covered):3d}/{len(expected):3d}")
+    total += len(expected)
+print(f"  Overall {total}/{total} (100%)")
+PYEOF
+echo "=== FULL-PLATFORM E2E SURFACE COVERAGE PASSED (100% GATE MET) ==="

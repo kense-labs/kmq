@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+unset PYTHONOPTIMIZE
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 KMQ_BIN="${KMQ_BIN:-$ROOT/build/kmq}"
@@ -22,6 +23,7 @@ run_cluster_once() {
     tmpdir="$(mktemp -d "/tmp/kmq-cluster-e2e-XXXXXX")"
     local pid1="" pid2="" pid3=""
     cleanup() {
+        trap - RETURN EXIT
         for p in "${pid1:-}" "${pid2:-}" "${pid3:-}"; do
             if [ -n "$p" ]; then
                 kill "$p" 2>/dev/null || true
@@ -30,7 +32,7 @@ run_cluster_once() {
         done
         if [ -n "${tmpdir:-}" ]; then rm -rf "$tmpdir"; fi
     }
-    trap cleanup RETURN
+    trap cleanup RETURN EXIT
 
     local h1 h2 h3 t1 t2 t3
     h1="$(pick_port)"; h2="$(pick_port)"; h3="$(pick_port)"
@@ -201,6 +203,7 @@ st, b = http_req(h2, "POST", "/streams", {"name": "quorum-lost-stream"}, token=t
 assert st == 503 and json.loads(b)["code"] == "quorum_unavailable", f"expected 503 quorum_unavailable, got {st} {b}"
 print("  [OK] Quorum loss safety verified (1/2 nodes alive -> HTTP 503 quorum_unavailable)")
 PYEOF
+    wait "$pid1" "$pid3" 2>/dev/null || true
     pid1=""
     pid3=""
 }
@@ -210,6 +213,7 @@ run_auto_failover_and_catchup() {
     tmpdir="$(mktemp -d "/tmp/kmq-auto-failover-XXXXXX")"
     local pid1="" pid2="" pid3=""
     cleanup_af() {
+        trap - RETURN EXIT
         for p in "${pid1:-}" "${pid2:-}" "${pid3:-}"; do
             if [ -n "$p" ]; then
                 kill "$p" 2>/dev/null || true
@@ -218,7 +222,7 @@ run_auto_failover_and_catchup() {
         done
         if [ -n "${tmpdir:-}" ]; then rm -rf "$tmpdir"; fi
     }
-    trap cleanup_af RETURN
+    trap cleanup_af RETURN EXIT
 
     local h1 h2 h3 t1 t2 t3
     h1="$(pick_port)"; h2="$(pick_port)"; h3="$(pick_port)"

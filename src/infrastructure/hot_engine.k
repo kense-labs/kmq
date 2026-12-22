@@ -221,21 +221,17 @@ fn flush_log_buf() -> bool {
     }
     let slot = g_wbuf_slot;
     let n = g_wbuf_len;
-    g_wbuf_len = 0;
-    g_wbuf_slot = -1;
-    if !g_hot_parts[slot].active { return true; }
+    if !g_hot_parts[slot].active { return false; }
     var tmp: u8[>..] = [];
-    let _ = ffi::bytes(g_wbuf_ptr, n, tmp);
-    if !append_file(g_hot_parts[slot].log_path[..], tmp[..]) {
+    let durable = stream_ctx::needs_interval_fsync(g_fsync_mode);
+    if !ffi::bytes(g_wbuf_ptr, n, tmp) || tmp.len != n ||
+       !segment_store::append_log(g_hot_parts[slot].log_path[..], g_hot_parts[slot].last_disk_size as u64,
+                                  tmp[..], durable, g_hot_parts[slot].current_offset) {
         return false;
     }
-    if stream_ctx::needs_interval_fsync(g_fsync_mode) {
-        if !segment_store::fsync_segment_barrier(g_hot_parts[slot].log_path[..],
-                g_hot_parts[slot].current_offset, (g_hot_parts[slot].last_disk_size + n) as! u64) {
-            return false;
-        }
-        g_metric_fsyncs += 1;
-    }
+    if durable { g_metric_fsyncs += 1; }
+    g_wbuf_len = 0;
+    g_wbuf_slot = -1;
     g_hot_parts[slot].last_disk_size += n;
     return true;
 }
@@ -633,91 +629,86 @@ fn find_hot_part(stream_id: u32, topic_id: u32, partition_id: u32) -> i64 {
     return -1;
 }
 
-fn flush_slot_idx(slot: i64) {
-    if slot < 0 || slot >= MAX_HOT_PARTITIONS { return; }
-    if !g_hot_parts[slot].active || !g_hot_parts[slot].dirty_idx { return; }
+fn flush_slot_idx(slot: i64) -> bool {
+    if slot < 0 || slot >= MAX_HOT_PARTITIONS { return false; }
+    if !g_hot_parts[slot].active || !g_hot_parts[slot].dirty_idx { return true; }
     if g_hot_parts[slot].pending_idx.len > 0 {
-        let _ = append_file(g_hot_parts[slot].idx_path[..], g_hot_parts[slot].pending_idx[..]);
+        if !append_file(g_hot_parts[slot].idx_path[..], g_hot_parts[slot].pending_idx[..]) { return false; }
         g_hot_parts[slot].pending_idx = "";
     }
     g_hot_parts[slot].dirty_idx = false;
+    return true;
 }
 
-fn flush_slot_sql_in_tx(db: const kboot_orm::Db&, slot: i64) {
-    if slot < 0 || slot >= MAX_HOT_PARTITIONS { return; }
-    if !g_hot_parts[slot].active || !g_hot_parts[slot].dirty_sql { return; }
-
-    let useg, e1 = kboot_orm::db_prepare(db,
-        "UPDATE kmq_segments SET end_offset = ?, size_bytes = ?, messages_count = ?, last_timestamp_us = ? WHERE stream_id = ? AND topic_id = ? AND partition_id = ? AND start_offset = ?");
-    if !kboot_ddd::is_err(e1) {
-        let _ = kboot_orm::sqlite_bind_int(useg, 1, g_hot_parts[slot].current_offset as! i64);
-        let _ = kboot_orm::sqlite_bind_int(useg, 2, g_hot_parts[slot].active_seg_size as! i64);
-        let _ = kboot_orm::sqlite_bind_int(useg, 3, g_hot_parts[slot].active_seg_msgs as! i64);
-        let _ = kboot_orm::sqlite_bind_int(useg, 4, g_hot_parts[slot].active_seg_last_ts as! i64);
-        let _ = kboot_orm::sqlite_bind_int(useg, 5, g_hot_parts[slot].stream_id);
-        let _ = kboot_orm::sqlite_bind_int(useg, 6, g_hot_parts[slot].topic_id);
-        let _ = kboot_orm::sqlite_bind_int(useg, 7, g_hot_parts[slot].partition_id);
-        let _ = kboot_orm::sqlite_bind_int(useg, 8, g_hot_parts[slot].active_seg_start as! i64);
-        let _ = kboot_orm::sqlite_step(useg);
-        kboot_orm::sqlite_finalize(useg);
+fn update_one(db: const kboot_orm::Db&, sql: const u8[:], args: const i64[:]) -> bool {
+    using var query = kboot_orm::db_stmt_using(db, sql);
+    if query.stmt == 0 { return false; }
+    for i in args.len {
+        if kboot_orm::sqlite_bind_int(query.stmt, (i + 1) as! i32, args[i]) != kboot_orm::SQLITE_OK { return false; }
     }
-
-    let upart, e2 = kboot_orm::db_prepare(db,
-        "UPDATE kmq_partitions SET current_offset = ?, has_messages = ?, size_bytes = ?, messages_count = ? WHERE stream_id = ? AND topic_id = ? AND partition_id = ?");
-    if !kboot_ddd::is_err(e2) {
-        let _ = kboot_orm::sqlite_bind_int(upart, 1, g_hot_parts[slot].current_offset as! i64);
-        let _ = kboot_orm::sqlite_bind_int(upart, 2, if g_hot_parts[slot].has_messages { 1 } else { 0 });
-        let _ = kboot_orm::sqlite_bind_int(upart, 3, g_hot_parts[slot].size_bytes as! i64);
-        let _ = kboot_orm::sqlite_bind_int(upart, 4, g_hot_parts[slot].messages_count as! i64);
-        let _ = kboot_orm::sqlite_bind_int(upart, 5, g_hot_parts[slot].stream_id);
-        let _ = kboot_orm::sqlite_bind_int(upart, 6, g_hot_parts[slot].topic_id);
-        let _ = kboot_orm::sqlite_bind_int(upart, 7, g_hot_parts[slot].partition_id);
-        let _ = kboot_orm::sqlite_step(upart);
-        kboot_orm::sqlite_finalize(upart);
-    }
-
-    g_hot_parts[slot].dirty_sql = false;
+    return kboot_orm::sqlite_step(query.stmt) == kboot_orm::SQLITE_DONE && kboot_orm::sqlite_changes(db.handle) == 1;
 }
 
-// Flush all dirty hot partitions' coalesced .log buffer, .index buffers, and SQLite accounting in one atomic WAL tx.
-fn flush_all(db: const kboot_orm::Db&) {
-    bind_db(db);
-    let _ = flush_log_buf();
-    if !g_any_dirty { return; }
+fn flush_slot_sql_in_tx(db: const kboot_orm::Db&, slot: i64) -> bool {
+    if slot < 0 || slot >= MAX_HOT_PARTITIONS || !g_hot_parts[slot].active { return false; }
+    if !g_hot_parts[slot].dirty_sql { return true; }
+    let seg: i64[8] = [
+        g_hot_parts[slot].current_offset as! i64, g_hot_parts[slot].active_seg_size as! i64,
+        g_hot_parts[slot].active_seg_msgs as! i64, g_hot_parts[slot].active_seg_last_ts as! i64,
+        g_hot_parts[slot].stream_id, g_hot_parts[slot].topic_id, g_hot_parts[slot].partition_id,
+        g_hot_parts[slot].active_seg_start as! i64,
+    ];
+    let part: i64[7] = [
+        g_hot_parts[slot].current_offset as! i64, if g_hot_parts[slot].has_messages { 1 } else { 0 },
+        g_hot_parts[slot].size_bytes as! i64, g_hot_parts[slot].messages_count as! i64,
+        g_hot_parts[slot].stream_id, g_hot_parts[slot].topic_id, g_hot_parts[slot].partition_id,
+    ];
+    return update_one(db,
+        "UPDATE kmq_segments SET end_offset=?, size_bytes=?, messages_count=?, last_timestamp_us=? WHERE stream_id=? AND topic_id=? AND partition_id=? AND start_offset=?", seg[..]) &&
+        update_one(db,
+        "UPDATE kmq_partitions SET current_offset=?, has_messages=?, size_bytes=?, messages_count=? WHERE stream_id=? AND topic_id=? AND partition_id=?", part[..]);
+}
+
+// Publish dirty flags only after the transaction commits. SQLite can reject
+// COMMIT after every individual UPDATE succeeded.
+fn checkpoint_slots(db: const kboot_orm::Db&, first: i64, end: i64) -> bool {
     var need_sql = false;
-    for i in MAX_HOT_PARTITIONS {
+    for i in first..end {
         if g_hot_parts[i].active {
-            if g_hot_parts[i].dirty_idx { flush_slot_idx(i); }
+            if !flush_slot_idx(i) { return false; }
             if g_hot_parts[i].dirty_sql { need_sql = true; }
         }
     }
-    if need_sql {
-        let eb = kboot_orm::db_begin(db);
-        if !kboot_ddd::is_err(eb) {
-            for i in MAX_HOT_PARTITIONS {
-                if g_hot_parts[i].active && g_hot_parts[i].dirty_sql {
-                    flush_slot_sql_in_tx(db, i);
-                }
-            }
-            let _ = kboot_orm::db_commit(db);
-        }
+    if !need_sql { return true; }
+    if kboot_ddd::is_err(kboot_orm::db_begin(db)) { return false; }
+    var committed = false;
+    defer if !committed { let _ = kboot_orm::db_rollback(db); };
+    for i in first..end {
+        if g_hot_parts[i].active && !flush_slot_sql_in_tx(db, i) { return false; }
     }
-    g_any_dirty = false;
+    if kboot_ddd::is_err(kboot_orm::db_commit(db)) { return false; }
+    committed = true;
+    for i in first..end {
+        if g_hot_parts[i].active { g_hot_parts[i].dirty_sql = false; }
+    }
+    return true;
 }
 
-fn flush_partition(db: const kboot_orm::Db&, stream_id: u32, topic_id: u32, partition_id: u32) {
+fn flush_all(db: const kboot_orm::Db&) -> bool {
+    bind_db(db);
+    if !flush_log_buf() { return false; }
+    if !g_any_dirty { return true; }
+    if !checkpoint_slots(db, 0, MAX_HOT_PARTITIONS) { return false; }
+    g_any_dirty = false;
+    return true;
+}
+
+fn flush_partition(db: const kboot_orm::Db&, stream_id: u32, topic_id: u32, partition_id: u32) -> bool {
     bind_db(db);
     let slot = find_hot_part(stream_id, topic_id, partition_id);
-    if slot < 0 { return; }
-    if g_wbuf_slot == slot { let _ = flush_log_buf(); }
-    if g_hot_parts[slot].dirty_idx { flush_slot_idx(slot); }
-    if g_hot_parts[slot].dirty_sql {
-        let eb = kboot_orm::db_begin(db);
-        if !kboot_ddd::is_err(eb) {
-            flush_slot_sql_in_tx(db, slot);
-            let _ = kboot_orm::db_commit(db);
-        }
-    }
+    if slot < 0 { return true; }
+    if g_wbuf_slot == slot && !flush_log_buf() { return false; }
+    return checkpoint_slots(db, slot, slot + 1);
 }
 
 fn invalidate_partition(stream_id: u32, topic_id: u32, partition_id: u32) {
@@ -846,15 +837,11 @@ fn load_or_get_partition(db: const kboot_orm::Db&, data_dir: const u8[:],
     kboot_orm::sqlite_finalize(qseg);
 
     if !has_seg {
-        let ins, _ = kboot_orm::db_prepare(db,
-            "INSERT INTO kmq_segments (stream_id, topic_id, partition_id, start_offset, end_offset, size_bytes, messages_count, sealed, last_timestamp_us) VALUES (?, ?, ?, ?, ?, 0, 0, 0, 0)");
-        let _ = kboot_orm::sqlite_bind_int(ins, 1, t.stream_id);
-        let _ = kboot_orm::sqlite_bind_int(ins, 2, t.topic_id);
-        let _ = kboot_orm::sqlite_bind_int(ins, 3, pid);
-        let _ = kboot_orm::sqlite_bind_int(ins, 4, seg_start as! i64);
-        let _ = kboot_orm::sqlite_bind_int(ins, 5, seg_start as! i64);
-        let _ = kboot_orm::sqlite_step(ins);
-        kboot_orm::sqlite_finalize(ins);
+        let args: i64[5] = [t.stream_id, t.topic_id, pid, seg_start as! i64, seg_start as! i64];
+        if !update_one(db,
+            "INSERT INTO kmq_segments (stream_id, topic_id, partition_id, start_offset, end_offset, size_bytes, messages_count, sealed, last_timestamp_us) VALUES (?, ?, ?, ?, ?, 0, 0, 0, 0)", args[..]) {
+            return -1;
+        }
     }
 
     var slot: i64 = -1;
@@ -871,7 +858,7 @@ fn load_or_get_partition(db: const kboot_orm::Db&, data_dir: const u8[:],
                 lru_slot = i;
             }
         }
-        flush_partition(db, g_hot_parts[lru_slot].stream_id, g_hot_parts[lru_slot].topic_id, g_hot_parts[lru_slot].partition_id);
+        if !flush_partition(db, g_hot_parts[lru_slot].stream_id, g_hot_parts[lru_slot].topic_id, g_hot_parts[lru_slot].partition_id) { return -1; }
         g_hot_parts[lru_slot].active = false;
         rebuild_part_index();
         slot = lru_slot;
@@ -925,19 +912,17 @@ fn slot_next_base_offset(slot: i64) -> u64 {
     return 0;
 }
 
-fn live_topic_size_bytes(db: const kboot_orm::Db&, stream_id: u32, topic_id: u32) -> u64 {
-    flush_all(db);
-    let st, err = kboot_orm::db_prepare(db,
+fn live_topic_size_bytes(db: const kboot_orm::Db&, stream_id: u32, topic_id: u32) -> u64, bool {
+    if !flush_all(db) { return 0, false; }
+    using var query = kboot_orm::db_stmt_using(db,
         "SELECT COALESCE(SUM(size_bytes), 0) FROM kmq_partitions WHERE stream_id = ? AND topic_id = ?");
-    if kboot_ddd::is_err(err) { return 0; }
-    let _ = kboot_orm::sqlite_bind_int(st, 1, stream_id);
-    let _ = kboot_orm::sqlite_bind_int(st, 2, topic_id);
-    var v: u64 = 0;
-    if kboot_orm::sqlite_step(st) == kboot_orm::SQLITE_ROW {
-        v = kboot_orm::sqlite_col_int(st, 0) as! u64;
-    }
-    kboot_orm::sqlite_finalize(st);
-    return v;
+    let st = query.stmt;
+    if st == 0 || kboot_orm::sqlite_bind_int(st, 1, stream_id) != kboot_orm::SQLITE_OK ||
+       kboot_orm::sqlite_bind_int(st, 2, topic_id) != kboot_orm::SQLITE_OK ||
+       kboot_orm::sqlite_step(st) != kboot_orm::SQLITE_ROW { return 0, false; }
+    let n = kboot_orm::sqlite_col_int(st, 0);
+    if n < 0 { return 0, false; }
+    return n as u64, true;
 }
 
 // Write-through append of an ALREADY-stamped canonical placed batch to `.log` + hot batch slab.
@@ -952,8 +937,14 @@ fn append_placed_batch(db: const kboot_orm::Db&, data_dir: const u8[:], slot: i6
         return identity_ctx::err_iggy(identity_ctx::ERR_PARTITION_NOT_FOUND, "hot partition inactive");
     }
 
+    if msg_cnt == 0 || base_offset != slot_next_base_offset(slot) {
+        return identity_ctx::err_iggy(identity_ctx::ERR_CANNOT_APPEND_MESSAGE, "stale append offset or empty batch");
+    }
     if g_hot_parts[slot].max_topic_size > 0 {
-        let cur_topic_sz = live_topic_size_bytes(db, g_hot_parts[slot].stream_id, g_hot_parts[slot].topic_id);
+        let cur_topic_sz, complete = live_topic_size_bytes(db, g_hot_parts[slot].stream_id, g_hot_parts[slot].topic_id);
+        if !complete {
+            return identity_ctx::err_iggy(identity_ctx::ERR_CANNOT_APPEND_MESSAGE, "cannot verify topic quota");
+        }
         if cur_topic_sz + (batch_bytes.len as u64) > g_hot_parts[slot].max_topic_size {
             return identity_ctx::err_iggy(identity_ctx::ERR_MAX_TOPIC_SIZE_EXCEEDED, "max_topic_size exceeded");
         }
@@ -961,42 +952,30 @@ fn append_placed_batch(db: const kboot_orm::Db&, data_dir: const u8[:], slot: i6
 
     // Roll segment if active segment would exceed seg_max_bytes
     if stream_ctx::should_roll_segment(g_hot_parts[slot].active_seg_size, batch_bytes.len as u64, g_hot_parts[slot].seg_max_bytes) {
-        if g_wbuf_slot == slot { let _ = flush_log_buf(); }
-        flush_slot_idx(slot);
+        if (g_wbuf_slot == slot && !flush_log_buf()) || !flush_slot_idx(slot) {
+            return identity_ctx::err_iggy(identity_ctx::ERR_CANNOT_APPEND_MESSAGE, "failed flushing before segment roll");
+        }
         let eb = kboot_orm::db_begin(db);
         if kboot_ddd::is_err(eb) { return eb; }
-        flush_slot_sql_in_tx(db, slot);
-
-        let seal_st, _ = kboot_orm::db_prepare(db,
-            "UPDATE kmq_segments SET sealed = 1 WHERE stream_id = ? AND topic_id = ? AND partition_id = ? AND start_offset = ?");
-        let _ = kboot_orm::sqlite_bind_int(seal_st, 1, g_hot_parts[slot].stream_id);
-        let _ = kboot_orm::sqlite_bind_int(seal_st, 2, g_hot_parts[slot].topic_id);
-        let _ = kboot_orm::sqlite_bind_int(seal_st, 3, g_hot_parts[slot].partition_id);
-        let _ = kboot_orm::sqlite_bind_int(seal_st, 4, g_hot_parts[slot].active_seg_start as! i64);
-        let _ = kboot_orm::sqlite_step(seal_st);
-        kboot_orm::sqlite_finalize(seal_st);
-
-        let new_st, _ = kboot_orm::db_prepare(db,
-            "INSERT INTO kmq_segments (stream_id, topic_id, partition_id, start_offset, end_offset, size_bytes, messages_count, sealed, last_timestamp_us) VALUES (?, ?, ?, ?, ?, 0, 0, 0, ?)");
-        let _ = kboot_orm::sqlite_bind_int(new_st, 1, g_hot_parts[slot].stream_id);
-        let _ = kboot_orm::sqlite_bind_int(new_st, 2, g_hot_parts[slot].topic_id);
-        let _ = kboot_orm::sqlite_bind_int(new_st, 3, g_hot_parts[slot].partition_id);
-        let _ = kboot_orm::sqlite_bind_int(new_st, 4, base_offset as! i64);
-        let _ = kboot_orm::sqlite_bind_int(new_st, 5, base_offset as! i64);
-        let _ = kboot_orm::sqlite_bind_int(new_st, 6, now_us as! i64);
-        let _ = kboot_orm::sqlite_step(new_st);
-        kboot_orm::sqlite_finalize(new_st);
-
-        let up_sc, _ = kboot_orm::db_prepare(db,
-            "UPDATE kmq_partitions SET segments_count = segments_count + 1 WHERE stream_id = ? AND topic_id = ? AND partition_id = ?");
-        let _ = kboot_orm::sqlite_bind_int(up_sc, 1, g_hot_parts[slot].stream_id);
-        let _ = kboot_orm::sqlite_bind_int(up_sc, 2, g_hot_parts[slot].topic_id);
-        let _ = kboot_orm::sqlite_bind_int(up_sc, 3, g_hot_parts[slot].partition_id);
-        let _ = kboot_orm::sqlite_step(up_sc);
-        kboot_orm::sqlite_finalize(up_sc);
-
+        var committed = false;
+        defer if !committed { let _ = kboot_orm::db_rollback(db); };
+        let seal_args: i64[4] = [
+            g_hot_parts[slot].stream_id, g_hot_parts[slot].topic_id, g_hot_parts[slot].partition_id,
+            g_hot_parts[slot].active_seg_start as! i64,
+        ];
+        let open_args: i64[6] = [
+            seal_args[0], seal_args[1], seal_args[2], base_offset as! i64, base_offset as! i64, now_us as! i64,
+        ];
+        if !flush_slot_sql_in_tx(db, slot) ||
+           !update_one(db, "UPDATE kmq_segments SET sealed=1 WHERE stream_id=? AND topic_id=? AND partition_id=? AND start_offset=? AND sealed=0", seal_args[..]) ||
+           !update_one(db, "INSERT INTO kmq_segments (stream_id,topic_id,partition_id,start_offset,end_offset,size_bytes,messages_count,sealed,last_timestamp_us) VALUES (?,?,?,?,?,0,0,0,?)", open_args[..]) ||
+           !update_one(db, "UPDATE kmq_partitions SET segments_count=segments_count+1 WHERE stream_id=? AND topic_id=? AND partition_id=?", seal_args[..3]) {
+            return identity_ctx::err_iggy(identity_ctx::ERR_CANNOT_APPEND_MESSAGE, "failed rolling segment");
+        }
         let ec = kboot_orm::db_commit(db);
-        if kboot_ddd::is_err(ec) { let _ = kboot_orm::db_rollback(db); return ec; }
+        if kboot_ddd::is_err(ec) { return ec; }
+        committed = true;
+        g_hot_parts[slot].dirty_sql = false;
 
         var lp: u8[>..] = []; var ip: u8[>..] = [];
         segment_store::segment_paths(data_dir, g_hot_parts[slot].stream_id, g_hot_parts[slot].topic_id,
@@ -1018,6 +997,11 @@ fn append_placed_batch(db: const kboot_orm::Db&, data_dir: const u8[:], slot: i6
         g_hot_parts[slot].dir_ensured = true;
     }
 
+    if g_hot_parts[slot].pending_idx.len + stream_ctx::INDEX_ENTRY_SIZE > 1023 {
+        if (g_wbuf_slot == slot && !flush_log_buf()) || !flush_slot_idx(slot) {
+            return identity_ctx::err_iggy(identity_ctx::ERR_CANNOT_APPEND_MESSAGE, "failed flushing pending index");
+        }
+    }
     let log_pos = g_hot_parts[slot].active_seg_size;
     let imm_fsync = stream_ctx::needs_immediate_fsync(g_fsync_mode);
     var written: u64 = 0;
@@ -1034,16 +1018,10 @@ fn append_placed_batch(db: const kboot_orm::Db&, data_dir: const u8[:], slot: i6
         to_write.append(segment_store::ENC_SEG_MAGIC);
         binary::write_u64le(to_write, env.len as u64);
         to_write.append(env[..]);
-        if !append_file(g_hot_parts[slot].log_path[..], to_write[..]) {
-            return identity_ctx::err_iggy(identity_ctx::ERR_CANNOT_APPEND_MESSAGE, "failed appending encrypted segment .log");
+        if !segment_store::append_log(g_hot_parts[slot].log_path[..], log_pos, to_write[..], imm_fsync, base_offset + msg_cnt - 1) {
+            return identity_ctx::err_iggy(identity_ctx::ERR_CANNOT_APPEND_MESSAGE, "failed writing segment or durability marker");
         }
-        if imm_fsync {
-            if !segment_store::fsync_segment_barrier(g_hot_parts[slot].log_path[..],
-                    base_offset + msg_cnt - 1, log_pos + (to_write.len as u64)) {
-                return identity_ctx::err_iggy(identity_ctx::ERR_CANNOT_APPEND_MESSAGE, "failed fsync on encrypted segment .log");
-            }
-            g_metric_fsyncs += 1;
-        }
+        if imm_fsync { g_metric_fsyncs += 1; }
         written = to_write.len as u64;
         g_hot_parts[slot].last_disk_size += to_write.len;
     } else if imm_fsync || log_pos == 0 || batch_bytes.len >= WRITE_COALESCE_BYTES || !ensure_wbuf_alloc() {
@@ -1054,16 +1032,10 @@ fn append_placed_batch(db: const kboot_orm::Db&, data_dir: const u8[:], slot: i6
                 return identity_ctx::err_iggy(identity_ctx::ERR_CANNOT_APPEND_MESSAGE, "failed flushing coalesced segment .log");
             }
         }
-        if !append_file(g_hot_parts[slot].log_path[..], batch_bytes) {
-            return identity_ctx::err_iggy(identity_ctx::ERR_CANNOT_APPEND_MESSAGE, "failed appending segment .log");
+        if !segment_store::append_log(g_hot_parts[slot].log_path[..], log_pos, batch_bytes, imm_fsync, base_offset + msg_cnt - 1) {
+            return identity_ctx::err_iggy(identity_ctx::ERR_CANNOT_APPEND_MESSAGE, "failed writing segment or durability marker");
         }
-        if imm_fsync {
-            if !segment_store::fsync_segment_barrier(g_hot_parts[slot].log_path[..],
-                    base_offset + msg_cnt - 1, log_pos + (batch_bytes.len as u64)) {
-                return identity_ctx::err_iggy(identity_ctx::ERR_CANNOT_APPEND_MESSAGE, "failed fsync on segment .log");
-            }
-            g_metric_fsyncs += 1;
-        }
+        if imm_fsync { g_metric_fsyncs += 1; }
         written = batch_bytes.len as u64;
         g_hot_parts[slot].last_disk_size += batch_bytes.len;
     } else {
@@ -1073,16 +1045,15 @@ fn append_placed_batch(db: const kboot_orm::Db&, data_dir: const u8[:], slot: i6
                 return identity_ctx::err_iggy(identity_ctx::ERR_CANNOT_APPEND_MESSAGE, "failed flushing coalesced segment .log");
             }
         }
-        let _ = ffi::write_bytes(g_wbuf_ptr + (g_wbuf_len as u64), batch_bytes);
+        if !ffi::write_bytes(g_wbuf_ptr + (g_wbuf_len as u64), batch_bytes) {
+            return identity_ctx::err_iggy(identity_ctx::ERR_CANNOT_APPEND_MESSAGE, "failed buffering segment");
+        }
         g_wbuf_len += batch_bytes.len;
         g_wbuf_slot = slot;
         written = batch_bytes.len as u64;
     }
 
     // Buffer 24-byte sparse index entry in inline 1024B buffer (zero heap alloc, flushed every 42 batches or checkpoint)
-    if g_hot_parts[slot].pending_idx.len + stream_ctx::INDEX_ENTRY_SIZE > 1023 {
-        flush_slot_idx(slot);
-    }
     var ie_arr: u8[24] = [0; 24];
     message_ctx::write_u64le_at(ie_arr[..], 0, base_offset);
     message_ctx::write_u64le_at(ie_arr[..], 8, now_us);
