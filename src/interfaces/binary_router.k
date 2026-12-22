@@ -1312,8 +1312,13 @@ fn dispatch(ctx: const http_router::ServerCtx&, db: const kboot_orm::Db&,
         // Zero-copy hot-slab TCP poll fast path (0 decode, 0 re-encode, 0 re-hash, direct reply frame!)
         if code == wire_ctx::CMD_POLL_MESSAGES {
             var raw_batch: u8[>..] = [];
-            if messaging_service::try_poll_raw_fast(db, ctx.enc, t, cref, has_pid, raw_pid,
-                    strat, cnt, do_commit, now_us, pr, raw_batch) == 1 {
+            let hit = messaging_service::try_poll_raw_fast(db, ctx.enc, t, cref, has_pid, raw_pid,
+                    strat, cnt, do_commit, now_us, pr, raw_batch);
+            if hit < 0 {
+                write_reply(db, req_h, identity_ctx::ERR_ERROR, "", now_us, out_frame);
+                return;
+            }
+            if hit == 1 {
                 write_reply_poll_raw_direct(db, req_h, pr, raw_batch[..], false, now_us, out_frame);
                 return;
             }

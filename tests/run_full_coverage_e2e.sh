@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
-unset PYTHONOPTIMIZE
+unset PYTHONOPTIMIZE KMQ_PASSWORD KMQ_NEW_PASSWORD KMQ_JWT_SECRET KMQ_ENCRYPTION_KEY
+unset IGGY_ROOT_USERNAME IGGY_ROOT_PASSWORD KMQ_REACTOR
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 KMQ_BIN="${KMQ_BIN:-$ROOT/build/kmq}"
@@ -12,9 +13,6 @@ fi
 
 echo "=== KMQ Full-Platform E2E Surface Coverage Suite (Target 100% across ALL HTTP/VSR/WS/TLS/CLI/Storage/Cluster Surfaces) ==="
 
-pick_port() {
-    python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); p=s.getsockname()[1]; s.close(); print(p)'
-}
 
 TMPDIR_COV="$(mktemp -d "/tmp/kmq-full-cov-XXXXXX")"
 SERVER_PID=""
@@ -24,13 +22,10 @@ cleanup() {
         wait "$SERVER_PID" 2>/dev/null || true
     fi
     rm -rf "$TMPDIR_COV"
+    python3 "$ROOT/tests/loopback_ports.py" closed "$HTTP_PORT" "$HTTPS_PORT" "$TCP_PORT" "$WS_PORT"
 }
+read -r HTTP_PORT HTTPS_PORT TCP_PORT WS_PORT < <(python3 "$ROOT/tests/loopback_ports.py" allocate 4)
 trap cleanup EXIT
-
-HTTP_PORT="$(pick_port)"
-HTTPS_PORT="$(pick_port)"
-TCP_PORT="$(pick_port)"
-WS_PORT="$(pick_port)"
 
 "$KMQ_BIN" server --data-dir "$TMPDIR_COV/data" --host 127.0.0.1 \
     --http-port "$HTTP_PORT" --https-port "$HTTPS_PORT" --tcp-port "$TCP_PORT" --ws-port "$WS_PORT" \
@@ -45,7 +40,7 @@ for _ in $(seq 1 60); do
 done
 
 python3 - "$ROOT" "$KMQ_BIN" "$HTTP_PORT" "$HTTPS_PORT" "$TCP_PORT" "$WS_PORT" "$TMPDIR_COV/data" <<'PYEOF'
-import base64, hashlib, http.client, json, os, re, socket, struct, subprocess, sys, time
+import base64, concurrent.futures, contextlib, hashlib, http.client, json, os, re, socket, sqlite3, struct, subprocess, sys, time
 
 root, kmq_bin = sys.argv[1], sys.argv[2]
 http_port, https_port, tcp_port, ws_port = map(int, sys.argv[3:7])
@@ -276,7 +271,21 @@ assert http_req("OPTIONS", "/streams")[0] == 204; cov_http.add("OPTIONS /*")
 st, b, _ = http_req("POST", "/users/login", {"username": "iggy", "password": "iggy"})
 assert st == 200; tok1 = json.loads(b)["access_token"]["token"]; cov_http.add("POST /users/login")
 
-st, b, _ = http_req("POST", "/users/refresh-token", {"token": tok1})
+# A failed SQLite write must prevent both refresh and successful logout.
+with contextlib.closing(sqlite3.connect(os.path.join(data_dir, "meta.db"))) as db:
+    db.execute("""CREATE TRIGGER reject_logout BEFORE INSERT ON kmq_revoked_jwts
+                  BEGIN SELECT RAISE(ABORT, 'revocation'); END""")
+    st, b, _ = http_req("POST", "/users/refresh-token", {"token": tok1})
+    assert st == 500 and b"access_token" not in b, (st, b)
+    assert http_req("DELETE", "/users/logout", token=tok1)[0] == 500
+    assert http_req("GET", "/streams", token=tok1)[0] == 200
+    db.execute("DROP TRIGGER reject_logout")
+
+# Two distinct client connections contend to consume one token.
+with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+    replies = list(pool.map(lambda _: http_req("POST", "/users/refresh-token", {"token": tok1}), range(2)))
+assert sorted(reply[0] for reply in replies) == [200, 401], [reply[0] for reply in replies]
+st, b, _ = next(reply for reply in replies if reply[0] == 200)
 assert st == 200; tok = json.loads(b)["access_token"]["token"]; cov_http.add("POST /users/refresh-token")
 assert http_req("GET", "/streams", token=tok1)[0] == 401; cov_eng.add("security:jwt_revocation_and_rbac")
 
@@ -774,6 +783,7 @@ for name, (expected, covered) in ledger.items():
     assert set(expected) == set(covered), (name, "missing", set(expected)-set(covered), "extra", set(covered)-set(expected))
     print(f"  {name:38s}: {len(covered):3d}/{len(expected):3d}")
     total += len(expected)
+assert total == 161, total
 print(f"  Overall {total}/{total} (100%)")
 PYEOF
 echo "=== FULL-PLATFORM E2E SURFACE COVERAGE PASSED (100% GATE MET) ==="

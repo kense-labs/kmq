@@ -20,6 +20,7 @@ import src.domain.message_ctx;
 import src.domain.cluster_ctx;
 import src.infrastructure.crypto_kmq;
 import src.infrastructure.segment_store;
+import src.infrastructure.metadata_store;
 
 let MAX_JWT_CACHE: i64       = 128;
 let MAX_USER_CACHE: i64      = 128;
@@ -180,6 +181,7 @@ struct HotPartition {
     max_topic_size: u64 = 0,
     dir_ensured: bool = false,
     dirty_sql: bool = false,
+    recovery_required: bool = false,
     dirty_idx: bool = false,
     log_path: u8[..511] = "",
     idx_path: u8[..511] = "",
@@ -640,15 +642,6 @@ fn flush_slot_idx(slot: i64) -> bool {
     return true;
 }
 
-fn update_one(db: const kboot_orm::Db&, sql: const u8[:], args: const i64[:]) -> bool {
-    using var query = kboot_orm::db_stmt_using(db, sql);
-    if query.stmt == 0 { return false; }
-    for i in args.len {
-        if kboot_orm::sqlite_bind_int(query.stmt, (i + 1) as! i32, args[i]) != kboot_orm::SQLITE_OK { return false; }
-    }
-    return kboot_orm::sqlite_step(query.stmt) == kboot_orm::SQLITE_DONE && kboot_orm::sqlite_changes(db.handle) == 1;
-}
-
 fn flush_slot_sql_in_tx(db: const kboot_orm::Db&, slot: i64) -> bool {
     if slot < 0 || slot >= MAX_HOT_PARTITIONS || !g_hot_parts[slot].active { return false; }
     if !g_hot_parts[slot].dirty_sql { return true; }
@@ -663,9 +656,9 @@ fn flush_slot_sql_in_tx(db: const kboot_orm::Db&, slot: i64) -> bool {
         g_hot_parts[slot].size_bytes as! i64, g_hot_parts[slot].messages_count as! i64,
         g_hot_parts[slot].stream_id, g_hot_parts[slot].topic_id, g_hot_parts[slot].partition_id,
     ];
-    return update_one(db,
+    return metadata_store::update_one(db,
         "UPDATE kmq_segments SET end_offset=?, size_bytes=?, messages_count=?, last_timestamp_us=? WHERE stream_id=? AND topic_id=? AND partition_id=? AND start_offset=?", seg[..]) &&
-        update_one(db,
+        metadata_store::update_one(db,
         "UPDATE kmq_partitions SET current_offset=?, has_messages=?, size_bytes=?, messages_count=? WHERE stream_id=? AND topic_id=? AND partition_id=?", part[..]);
 }
 
@@ -675,7 +668,7 @@ fn checkpoint_slots(db: const kboot_orm::Db&, first: i64, end: i64) -> bool {
     var need_sql = false;
     for i in first..end {
         if g_hot_parts[i].active {
-            if !flush_slot_idx(i) { return false; }
+            if g_hot_parts[i].recovery_required || !flush_slot_idx(i) { return false; }
             if g_hot_parts[i].dirty_sql { need_sql = true; }
         }
     }
@@ -838,7 +831,7 @@ fn load_or_get_partition(db: const kboot_orm::Db&, data_dir: const u8[:],
 
     if !has_seg {
         let args: i64[5] = [t.stream_id, t.topic_id, pid, seg_start as! i64, seg_start as! i64];
-        if !update_one(db,
+        if !metadata_store::update_one(db,
             "INSERT INTO kmq_segments (stream_id, topic_id, partition_id, start_offset, end_offset, size_bytes, messages_count, sealed, last_timestamp_us) VALUES (?, ?, ?, ?, ?, 0, 0, 0, 0)", args[..]) {
             return -1;
         }
@@ -888,6 +881,7 @@ fn load_or_get_partition(db: const kboot_orm::Db&, data_dir: const u8[:],
     g_hot_parts[slot].dir_ensured = disk_sz >= 0;
     g_hot_parts[slot].dirty_sql = false;
     g_hot_parts[slot].dirty_idx = false;
+    g_hot_parts[slot].recovery_required = false;
     g_hot_parts[slot].log_path = kboot_ddd::clip(lp[..], 511);
     g_hot_parts[slot].idx_path = kboot_ddd::clip(ip[..], 511);
     g_hot_parts[slot].last_disk_size = if disk_sz >= 0 { disk_sz } else { 0 };
@@ -937,7 +931,15 @@ fn append_placed_batch(db: const kboot_orm::Db&, data_dir: const u8[:], slot: i6
         return identity_ctx::err_iggy(identity_ctx::ERR_PARTITION_NOT_FOUND, "hot partition inactive");
     }
 
-    if msg_cnt == 0 || base_offset != slot_next_base_offset(slot) {
+    if g_hot_parts[slot].recovery_required {
+        return identity_ctx::err_iggy(identity_ctx::ERR_CANNOT_APPEND_MESSAGE, "producer commit requires restart recovery");
+    }
+    let hdr, header_ok = message_ctx::decode_batch_header(batch_bytes, 0);
+    if !header_ok || hdr.partition_id != g_hot_parts[slot].partition_id ||
+       hdr.message_count != msg_cnt || hdr.base_offset != base_offset ||
+       hdr.batch_length != (batch_bytes.len as u64) ||
+       base_offset > (0x7fffffffffffffff as u64) - msg_cnt ||
+       msg_cnt == 0 || base_offset != slot_next_base_offset(slot) {
         return identity_ctx::err_iggy(identity_ctx::ERR_CANNOT_APPEND_MESSAGE, "stale append offset or empty batch");
     }
     if g_hot_parts[slot].max_topic_size > 0 {
@@ -967,9 +969,9 @@ fn append_placed_batch(db: const kboot_orm::Db&, data_dir: const u8[:], slot: i6
             seal_args[0], seal_args[1], seal_args[2], base_offset as! i64, base_offset as! i64, now_us as! i64,
         ];
         if !flush_slot_sql_in_tx(db, slot) ||
-           !update_one(db, "UPDATE kmq_segments SET sealed=1 WHERE stream_id=? AND topic_id=? AND partition_id=? AND start_offset=? AND sealed=0", seal_args[..]) ||
-           !update_one(db, "INSERT INTO kmq_segments (stream_id,topic_id,partition_id,start_offset,end_offset,size_bytes,messages_count,sealed,last_timestamp_us) VALUES (?,?,?,?,?,0,0,0,?)", open_args[..]) ||
-           !update_one(db, "UPDATE kmq_partitions SET segments_count=segments_count+1 WHERE stream_id=? AND topic_id=? AND partition_id=?", seal_args[..3]) {
+           !metadata_store::update_one(db, "UPDATE kmq_segments SET sealed=1 WHERE stream_id=? AND topic_id=? AND partition_id=? AND start_offset=? AND sealed=0", seal_args[..]) ||
+           !metadata_store::update_one(db, "INSERT INTO kmq_segments (stream_id,topic_id,partition_id,start_offset,end_offset,size_bytes,messages_count,sealed,last_timestamp_us) VALUES (?,?,?,?,?,0,0,0,?)", open_args[..]) ||
+           !metadata_store::update_one(db, "UPDATE kmq_partitions SET segments_count=segments_count+1 WHERE stream_id=? AND topic_id=? AND partition_id=?", seal_args[..3]) {
             return identity_ctx::err_iggy(identity_ctx::ERR_CANNOT_APPEND_MESSAGE, "failed rolling segment");
         }
         let ec = kboot_orm::db_commit(db);
@@ -1003,7 +1005,21 @@ fn append_placed_batch(db: const kboot_orm::Db&, data_dir: const u8[:], slot: i6
         }
     }
     let log_pos = g_hot_parts[slot].active_seg_size;
-    let imm_fsync = stream_ctx::needs_immediate_fsync(g_fsync_mode);
+    // The producer row is staged, then made visible only after its batch
+    // is durable. A crash before COMMIT replays the authenticated frame.
+    let idempotent = (hdr.flags & message_ctx::BATCH_FLAG_PRODUCER) != 0 && hdr.producer_id != 0;
+    let imm_fsync = idempotent || stream_ctx::needs_immediate_fsync(g_fsync_mode);
+    var pending_producer = false;
+    defer if pending_producer { let _ = kboot_orm::db_rollback(db); };
+    if idempotent {
+        let begin_err = kboot_orm::db_begin(db);
+        if kboot_ddd::is_err(begin_err) { return begin_err; }
+        pending_producer = true;
+        if !metadata_store::record_producer(db, g_hot_parts[slot].stream_id, g_hot_parts[slot].topic_id,
+                g_hot_parts[slot].partition_id, hdr) {
+            return identity_ctx::err_iggy(identity_ctx::ERR_CANNOT_APPEND_MESSAGE, "failed staging producer state");
+        }
+    }
     var written: u64 = 0;
     if enc.enabled {
         if g_wbuf_slot == slot {
@@ -1051,6 +1067,18 @@ fn append_placed_batch(db: const kboot_orm::Db&, data_dir: const u8[:], slot: i6
         g_wbuf_len += batch_bytes.len;
         g_wbuf_slot = slot;
         written = batch_bytes.len as u64;
+    }
+
+    if pending_producer {
+        let commit_err = kboot_orm::db_commit(db);
+        if kboot_ddd::is_err(commit_err) {
+            // The log is already durable. Do not accept another append,
+            // evict this slot, or checkpoint an uncertain producer state.
+            g_hot_parts[slot].recovery_required = true;
+            g_any_dirty = true;
+            return identity_ctx::err_iggy(identity_ctx::ERR_CANNOT_APPEND_MESSAGE, "producer commit requires restart recovery");
+        }
+        pending_producer = false;
     }
 
     // Buffer 24-byte sparse index entry in inline 1024B buffer (zero heap alloc, flushed every 42 batches or checkpoint)

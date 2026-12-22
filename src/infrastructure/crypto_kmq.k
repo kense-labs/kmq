@@ -100,14 +100,15 @@ fn verify_password(pw: const u8[:], stored_hash: const u8[:]) -> bool {
     return kboot_auth::password_verify(pw, stored_hash);
 }
 
-fn generate_pat_token(raw_out: u8[>..]&, hash_hex_out: u8[>..]&) {
+fn generate_pat_token(raw_out: u8[>..]&, hash_hex_out: u8[>..]&) -> bool {
     raw_out.clear();
     hash_hex_out.clear();
     var rnd: u8[50] = [0; 50];
-    let _ = random_bytes(rnd[..]);
+    if !random_bytes(rnd[..]) { return false; }
     raw_out.append("iggy_pat_");
     base64::encode(raw_out, rnd[..]);
     hash_pat_token(raw_out[..], hash_hex_out);
+    return true;
 }
 
 fn hash_pat_token(raw_token: const u8[:], hash_hex_out: u8[>..]&) {
@@ -233,7 +234,9 @@ fn encrypt_envelope(key: const u8[:], key_id: const u8[:], plaintext: const u8[:
         return identity_ctx::err_iggy(identity_ctx::ERR_INVALID_ENCRYPTION_KEY, "encryption key must be >= 16 bytes");
     }
     var nonce: u8[16] = [0; 16];
-    let _ = random_bytes(nonce[..]);
+    if !random_bytes(nonce[..]) {
+        return identity_ctx::err_iggy(identity_ctx::ERR_ERROR, "unable to generate encryption nonce");
+    }
     let ek = derive_subkey(key, "ctr");
     let mk = derive_subkey(key, "mac");
 

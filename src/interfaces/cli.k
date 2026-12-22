@@ -11,6 +11,7 @@ import net;
 import channel;
 import binary;
 import kboot;
+import kboot_auth;
 import kboot_ddd;
 import kboot_http;
 import kboot_orm;
@@ -49,7 +50,7 @@ import src.interfaces.http_router;
 import src.interfaces.binary_router;
 import src.interfaces.client_sdk;
 
-let VERSION: const u8[:] = "v0.13.0-kmq (100% Pure-K Enterprise GA Equivalent of Apache Iggy · 4-Layer KBoot DDD · Hot Zero-Copy Engine · Quorum VSR + TCP/WS + HTTP REST + Hot-Reload TLS 1.3 · 13 TLA+ Specs)";
+let VERSION: const u8[:] = "v0.13.0-kmq (Pure K, KBoot DDD, VSR over TCP and WebSocket, HTTP REST, TLS 1.3 HTTPS)";
 
 // Command indices
 let CMD_ROOT: i64           = 0;
@@ -113,7 +114,9 @@ let F_FSYNC_MODE: i64     = 27;
 let F_RATE_LIMIT_RPS: i64 = 28;
 let F_MAX_BATCH_BYTES: i64 = 29;
 
-let CLI_FLAGS: const kcli::FlagSpec[30] = [
+let F_REQUIRE_CLIENT_CERT: i64 = 30;
+
+let CLI_FLAGS: const kcli::FlagSpec[31] = [
     kcli::FlagSpec { name: "data-dir", short: 'd', kind: kcli::KIND_TEXT, value_name: "DIR", default_value: "./local_data", has_default: true, inherit: true, summary: "Data root directory (streams/, meta.db, tls/)", .. },
     kcli::FlagSpec { name: "host", kind: kcli::KIND_TEXT, value_name: "ADDR", default_value: "127.0.0.1", has_default: true, inherit: true, summary: "Bind or target host address", .. },
     kcli::FlagSpec { command: CMD_SERVER, name: "http-port", kind: kcli::KIND_INTEGER, value_name: "PORT", default_value: "3000", has_default: true, summary: "HTTP REST API listen port (0 to disable)", .. },
@@ -122,10 +125,10 @@ let CLI_FLAGS: const kcli::FlagSpec[30] = [
     kcli::FlagSpec { command: CMD_SERVER, name: "ws-port", kind: kcli::KIND_INTEGER, value_name: "PORT", default_value: "8092", has_default: true, summary: "WebSocket 256B VSR binary protocol port (0 to disable)", .. },
     kcli::FlagSpec { command: CMD_SERVER, name: "enable-tls", summary: "Enable Pure-K ECDSA P-256 TLS 1.3 HTTPS listener", .. },
     kcli::FlagSpec { command: CMD_SERVER, name: "with-default-root-credentials", summary: "Create default root user (iggy/iggy) on first boot", .. },
-    kcli::FlagSpec { command: CMD_SERVER, name: "jwt-secret", kind: kcli::KIND_TEXT, value_name: "SECRET", default_value: "kmq-default-hs256-jwt-secret-key!", has_default: true, summary: "HS256 JWT signing secret", .. },
-    kcli::FlagSpec { command: CMD_SERVER, name: "encryption-key", kind: kcli::KIND_TEXT, value_name: "KEY", default_value: "", has_default: true, summary: "Optional encryption-at-rest master key (>= 16 bytes)", .. },
+    kcli::FlagSpec { command: CMD_SERVER, name: "jwt-secret", kind: kcli::KIND_TEXT, value_name: "SECRET", env_var: "KMQ_JWT_SECRET", sensitive: true, summary: "HS256 signing key (32 to 127 bytes, random per boot if omitted)", .. },
+    kcli::FlagSpec { command: CMD_SERVER, name: "encryption-key", kind: kcli::KIND_TEXT, value_name: "KEY", env_var: "KMQ_ENCRYPTION_KEY", sensitive: true, summary: "Optional encryption-at-rest master key (16 to 127 bytes)", .. },
     kcli::FlagSpec { name: "username", short: 'u', kind: kcli::KIND_TEXT, value_name: "USER", default_value: "iggy", has_default: true, inherit: true, summary: "CLI login username", .. },
-    kcli::FlagSpec { name: "password", short: 'p', kind: kcli::KIND_TEXT, value_name: "PASS", default_value: "iggy", has_default: true, inherit: true, summary: "CLI login password", .. },
+    kcli::FlagSpec { name: "password", short: 'p', kind: kcli::KIND_TEXT, value_name: "PASS", default_value: "iggy", has_default: true, inherit: true, env_var: "KMQ_PASSWORD", sensitive: true, summary: "CLI login password", .. },
     kcli::FlagSpec { name: "name", kind: kcli::KIND_TEXT, value_name: "NAME", inherit: true, summary: "Resource name (stream, topic, user, or cg)", .. },
     kcli::FlagSpec { name: "stream", short: 's', kind: kcli::KIND_TEXT, value_name: "ID", inherit: true, summary: "Stream numeric ID or name", .. },
     kcli::FlagSpec { name: "topic", short: 't', kind: kcli::KIND_TEXT, value_name: "ID", inherit: true, summary: "Topic numeric ID or name", .. },
@@ -138,12 +141,13 @@ let CLI_FLAGS: const kcli::FlagSpec[30] = [
     kcli::FlagSpec { command: CMD_SERVER, name: "role", kind: kcli::KIND_TEXT, value_name: "ROLE", default_value: "leader", has_default: true, summary: "Initial cluster role: leader or follower", .. },
     kcli::FlagSpec { command: CMD_SERVER, name: "peers", kind: kcli::KIND_TEXT, value_name: "LIST", default_value: "", has_default: true, summary: "Peer TCP endpoints: id=host:port,...", .. },
     kcli::FlagSpec { command: CMD_SERVER, name: "quorum", kind: kcli::KIND_INTEGER, value_name: "N", default_value: "1", has_default: true, summary: "Required write quorum including primary", .. },
-    kcli::FlagSpec { command: CMD_USER_CREATE, name: "new-password", kind: kcli::KIND_TEXT, value_name: "PASS", default_value: "secret123", has_default: true, summary: "Password for newly created user", .. },
+    kcli::FlagSpec { command: CMD_USER_CREATE, name: "new-password", kind: kcli::KIND_TEXT, value_name: "PASS", env_var: "KMQ_NEW_PASSWORD", sensitive: true, required: true, summary: "Password for newly created user", .. },
     kcli::FlagSpec { command: CMD_SERVER, name: "auto-failover", summary: "Enable automatic quorum-voted VSR failover & returning-node catch-up", .. },
     kcli::FlagSpec { command: CMD_SERVER, name: "heartbeat-ms", kind: kcli::KIND_INTEGER, value_name: "MS", default_value: "250", has_default: true, summary: "Cluster heartbeat & catch-up interval in milliseconds", .. },
     kcli::FlagSpec { command: CMD_SERVER, name: "fsync-mode", kind: kcli::KIND_TEXT, value_name: "MODE", default_value: "os", has_default: true, summary: "Durability fsync mode: os (default), interval, or always", .. },
     kcli::FlagSpec { command: CMD_SERVER, name: "rate-limit-rps", kind: kcli::KIND_INTEGER, value_name: "RPS", default_value: "0", has_default: true, summary: "Optional server-wide request rate limit per second (0 = unlimited)", .. },
     kcli::FlagSpec { command: CMD_SERVER, name: "max-batch-bytes", kind: kcli::KIND_INTEGER, value_name: "BYTES", default_value: "0", has_default: true, summary: "Optional max produce batch payload bytes (0 = default 64 MiB)", .. },
+    kcli::FlagSpec { command: CMD_SERVER, name: "require-client-cert", summary: "Require a verified TLS client certificate with a common name (HTTPS only)", .. },
 ];
 
 // Global immutable server context, DB handle, deferred poll slot state, and hot-reloadable TLS PKI buffers
@@ -221,6 +225,11 @@ async fn tls_write_chunked_async(fd: i64, ch: crypto_tls::Channel&, data: const 
     return true;
 }
 
+fn framing_error(code: i32) -> const u8[:] {
+    if code == -2 { return "HTTP/1.1 413 Content Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"; }
+    return "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+}
+
 fn process_http_frame(db: const kboot_orm::Db&, rbuf: u8[>..]&, wbuf: u8[>..]&,
                       req: kboot_http::RequestSync&, resp: kboot_http::ResponseSync&, want_close: bool&) -> i32 {
     let parsed = net_transport::try_parse_http_request(rbuf, req, want_close);
@@ -257,7 +266,7 @@ async fn handle_http_conn(fd: i64) {
             parsed = process_http_frame(g_srv_db, rbuf, wbuf, req, resp, want_close);
         }
         if parsed < 0 {
-            let _ = await net::write_async(fd, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", 5000);
+            let _ = await net::write_async(fd, framing_error(parsed), 5000);
             return;
         }
         let sent = try_write_hot(fd, wbuf[..]);
@@ -308,6 +317,12 @@ async fn handle_tls_conn(fd: i64) {
     if !(await crypto_tls::tls13_server_handshake_async(fd, l_srv[..], l_key[..], l_ca[..], ch, cli_cn, cli_org, 10000)) {
         return;
     }
+    // The TLS library only returns a client identity after a verified
+    // CertificateVerify. Enforce its presence before reading HTTP bytes.
+    if g_srv_ctx.require_client_cert && cli_cn.len == 0 {
+        await crypto_tls::shutdown_async(fd, ch, 2000);
+        return;
+    }
     var rbuf: u8[>..] = []; var wbuf: u8[>..] = [];
     var req = kboot_http::RequestSync { .. };
     var resp = kboot_http::ResponseSync { .. };
@@ -318,7 +333,10 @@ async fn handle_tls_conn(fd: i64) {
             if !(await crypto_tls::receive_app_async(fd, ch, rbuf, 30000)) { return; }
             parsed = process_http_frame(g_srv_db, rbuf, wbuf, req, resp, want_close);
         }
-        if parsed < 0 { break; }
+        if parsed < 0 {
+            let _ = await tls_write_chunked_async(fd, ch, framing_error(parsed));
+            break;
+        }
         if !(await tls_write_chunked_async(fd, ch, wbuf[..])) { break; }
         if want_close || is_cancelled() { break; }
     }
@@ -580,7 +598,7 @@ fn cluster_tick_step(db: const kboot_orm::Db&, auto_failover: bool,
     tick_no += 1;
     let now_us: u64 = (kboot_ddd::now_ms() as! u64) * 1000;
     var local_vsr = cluster_ctx::VsrMetadataState { .. };
-    system_service::qry_local_vsr_state(db, local_vsr);
+    if !system_service::qry_local_vsr_state(db, local_vsr) { return; }
     let local_id = g_srv_ctx.cluster.node_id;
     let initial_role = http_router::local_node_role(db, g_srv_ctx.cluster);
 
@@ -620,7 +638,7 @@ fn cluster_tick_step(db: const kboot_orm::Db&, auto_failover: bool,
 
     // 1. Step down / advance view if a higher-view active leader is observed (returning old leader!)
     if highest_leader_id > 0 && cluster_ctx::should_step_down_to_follower(local_vsr.view, highest_view, local_id, highest_leader_id) {
-        let _ = system_service::cmd_sync_view(db, highest_view, highest_leader_id);
+        if kboot_ddd::is_err(system_service::cmd_sync_view(db, highest_view, highest_leader_id)) { return; }
         missed_ticks = 0;
         needs_catchup = true;
     }
@@ -640,6 +658,7 @@ fn cluster_tick_step(db: const kboot_orm::Db&, auto_failover: bool,
                     missed_ticks, 3, live_nodes, g_srv_ctx.cluster.quorum) {
                 // Quorum-voted VSR View-Change handshake (prevents asymmetric partition split-brain!)
                 // Anchored in VsrQuorumViewChangeAndFencing.tla (`QuorumIntersectionPreventsSplitBrain`, `MinorityPartitionNeverElects`).
+                if local_vsr.view == 0xffffffff { return; }
                 let cand_view: u32 = local_vsr.view + 1;
                 let cand_log_len, complete = system_service::qry_total_committed_messages(db);
                 if !complete { return; }
@@ -756,8 +775,13 @@ fn cmd_server(app: const kcli::AppSpec&, inv: const kcli::Invocation&) -> i64 {
     let tcp_i, _ = cli_int(inv, F_TCP_PORT);
     let ws_i, _ = cli_int(inv, F_WS_PORT);
     let enable_tls = cli_bool(inv, F_ENABLE_TLS) || https_i > 0;
+    let require_client_cert = cli_bool(inv, F_REQUIRE_CLIENT_CERT);
+    if require_client_cert && (!enable_tls || http_i != 0 || tcp_i != 0 || ws_i != 0) {
+        write_stderr("fatal: --require-client-cert requires HTTPS with HTTP, TCP and WS ports set to 0\n");
+        return 1;
+    }
     let allow_default_root = cli_bool(inv, F_DEFAULT_ROOT);
-    let jwt_secret = cli_get(inv, F_JWT_SECRET);
+    let configured_secret = cli_get(inv, F_JWT_SECRET);
     let enc_key = cli_get(inv, F_ENC_KEY);
     let node_id_i, _ = cli_int(inv, F_NODE_ID);
     let role_s = cli_get(inv, F_ROLE);
@@ -769,6 +793,49 @@ fn cmd_server(app: const kcli::AppSpec&, inv: const kcli::Invocation&) -> i64 {
     let rl_rps_i, _ = cli_int(inv, F_RATE_LIMIT_RPS);
     let max_batch_i, _ = cli_int(inv, F_MAX_BATCH_BYTES);
 
+    if data_dir.len == 0 || data_dir.len + 8 > 255 || host.len == 0 || host.len > 63 ||
+       http_i < 0 || http_i > 65535 || https_i < 0 || https_i > 65535 ||
+       tcp_i < 0 || tcp_i > 65535 || ws_i < 0 || ws_i > 65535 ||
+       rl_rps_i < 0 || max_batch_i < 0 || hb_ms_i <= 0 || hb_ms_i > 2147483647 {
+        write_stderr("fatal: invalid data directory, host, listener port or service limit\n");
+        return 1;
+    }
+    if node_id_i < 1 || node_id_i > 127 || quorum_i < 1 || quorum_i > 9 ||
+       (role_s != "leader" && role_s != "follower") {
+        write_stderr("fatal: invalid node id, role or quorum\n");
+        return 1;
+    }
+    let init_role: u8 = if role_s == "follower" { cluster_ctx::NODE_ROLE_FOLLOWER } else { cluster_ctx::NODE_ROLE_LEADER };
+    var nname: u8[>..] = [];
+    format(nname, "kmq-node-", node_id_i);
+    var cluster_cfg = cluster_ctx::ClusterRuntimeConfig {
+        node_id: node_id_i as! u32,
+        node_name: kboot_ddd::clip(nname[..], 63),
+        role: init_role,
+        quorum: quorum_i as! u32,
+        ..
+    };
+    if !cluster_ctx::parse_peers_spec(peers_s, cluster_cfg) ||
+       quorum_i > cluster_cfg.peer_count + 1 ||
+       (auto_failover && 2 * quorum_i <= cluster_cfg.peer_count + 1) {
+        write_stderr("fatal: invalid peer set or quorum, automatic failover requires a majority\n");
+        return 1;
+    }
+
+    var jwt_secret: u8[>..] = [];
+    if configured_secret.len == 0 {
+        var key: u8[32] = [0; 32];
+        if !random_bytes(key[..]) {
+            write_stderr("fatal: failed generating ephemeral JWT signing key\n");
+            return 1;
+        }
+        kboot_auth::hex_encode(key[..], jwt_secret);
+    } else if configured_secret.len < 32 || configured_secret.len > 127 {
+        write_stderr("fatal: JWT signing key must contain 32 to 127 bytes\n");
+        return 1;
+    } else {
+        jwt_secret.append(configured_secret);
+    }
     if enc_key.len > 0 && (enc_key.len < 16 || enc_key.len > 127) {
         write_stderr("fatal: encryption key must contain 16 to 127 bytes\n");
         return 1;
@@ -792,6 +859,23 @@ fn cmd_server(app: const kcli::AppSpec&, inv: const kcli::Invocation&) -> i64 {
         return 1;
     }
 
+    // Hold a separate SQLite writer lock for the lifetime of this broker.
+    // The segment cache needs a single writer even on different ports, and
+    // the OS releases SQLite locks on SIGKILL without a stale PID file.
+    let lock_path = str(data_dir, "/kmq.lock");
+    var lease, lock_err = kboot_orm::db_open_sqlite(lock_path[..]);
+    if kboot_ddd::is_err(lock_err) {
+        write_stderr("fatal: cannot open data directory lock\n");
+        return 1;
+    }
+    defer kboot_orm::db_close(lease);
+    if kboot_ddd::is_err(kboot_orm::db_exec(lease, "PRAGMA busy_timeout=0")) ||
+       kboot_ddd::is_err(kboot_orm::db_begin(lease)) {
+        write_stderr("fatal: cannot acquire exclusive data directory lock\n");
+        return 1;
+    }
+    defer { let _ = kboot_orm::db_rollback(lease); };
+
     var db_path: u8[>..] = [];
     format(db_path, data_dir, "/meta.db");
     var db, oerr = kboot_orm::db_open_sqlite(db_path[..]);
@@ -805,6 +889,15 @@ fn cmd_server(app: const kcli::AppSpec&, inv: const kcli::Invocation&) -> i64 {
         write_stderr(str("fatal: schema migrate failed: ", merr.message[..], "\n"));
         return 1;
     }
+
+    // Publish first-boot credentials, topology and repaired metadata
+    // together. Inner command transactions use SQLite savepoints.
+    if kboot_ddd::is_err(kboot_orm::db_begin(db)) {
+        write_stderr("fatal: cannot begin startup transaction\n");
+        return 1;
+    }
+    var started = false;
+    defer if !started { let _ = kboot_orm::db_rollback(db); };
 
     // Enforce Apache Iggy first-boot root credential requirement
     var root_u: u8[>..] = []; var root_p: u8[>..] = [];
@@ -823,6 +916,11 @@ fn cmd_server(app: const kcli::AppSpec&, inv: const kcli::Invocation&) -> i64 {
         key_id: "k1",
     };
 
+    if !system_service::ensure_cluster_topology(db, cluster_cfg, host, tcp_port as! u16, http_port as! u16, ws_port as! u16) {
+        write_stderr("fatal: failed committing cluster topology\n");
+        return 1;
+    }
+
     // Crash recovery: verify open segments & truncate any torn tails
     let recovered = system_service::cmd_recover_all_segments(db, data_dir, enc_cfg);
     if recovered < 0 {
@@ -830,46 +928,17 @@ fn cmd_server(app: const kcli::AppSpec&, inv: const kcli::Invocation&) -> i64 {
         return 1;
     }
 
-    let init_role: u8 = if role_s == "follower" { cluster_ctx::NODE_ROLE_FOLLOWER } else { cluster_ctx::NODE_ROLE_LEADER };
-    var nname: u8[>..] = [];
-    format(nname, "kmq-node-", node_id_i);
-    var cluster_cfg = cluster_ctx::ClusterRuntimeConfig {
-        node_id: if node_id_i > 0 { node_id_i as! u32 } else { 1 },
-        node_name: kboot_ddd::clip(nname[..], 63),
-        role: init_role,
-        quorum: if quorum_i > 0 { quorum_i as! u32 } else { 1 },
-        ..
-    };
-    cluster_ctx::parse_peers_spec(peers_s, cluster_cfg);
-    // Align initial primary_node_id in kmq_meta_state if view == 0 (fresh cluster boot)
-    var vsr_boot = cluster_ctx::VsrMetadataState { .. };
-    system_service::qry_local_vsr_state(db, vsr_boot);
-    if vsr_boot.view == 0 {
-        let init_primary: u32 = if init_role == cluster_ctx::NODE_ROLE_LEADER {
-            cluster_cfg.node_id
-        } else if cluster_cfg.node_id != 1 {
-            1
-        } else {
-            2
-        };
-        let u_p, e_p = kboot_orm::db_prepare(db, "UPDATE kmq_meta_state SET primary_node_id = ? WHERE id = 1");
-        if !kboot_ddd::is_err(e_p) {
-            let _ = kboot_orm::sqlite_bind_int(u_p, 1, init_primary);
-            let _ = kboot_orm::sqlite_step(u_p);
-            kboot_orm::sqlite_finalize(u_p);
-        }
-    }
-    system_service::ensure_cluster_topology(db, cluster_cfg, host, tcp_port as! u16, http_port as! u16, ws_port as! u16);
-
     g_tls_dir = "";
     g_tls_cert_mtime = 0;
     g_tls_ca_der = ""; g_tls_srv_der = ""; g_tls_srv_key = "";
     if https_port > 0 {
         let tls_dir = str(data_dir, "/tls");
-        let perr = net_transport::ensure_pki(tls_dir[..]);
-        if kboot_ddd::is_err(perr) {
-            write_stderr(str("fatal: TLS PKI setup failed: ", perr.message[..], "\n"));
-            return 1;
+        if !require_client_cert {
+            let perr = net_transport::ensure_pki(tls_dir[..]);
+            if kboot_ddd::is_err(perr) {
+                write_stderr(str("fatal: TLS PKI setup failed: ", perr.message[..], "\n"));
+                return 1;
+            }
         }
         var t_ca: u8[>..] = []; var t_srv: u8[>..] = []; var t_key: u8[>..] = [];
         if !net_transport::load_pki_der(tls_dir[..], t_ca, t_srv, t_key) ||
@@ -889,7 +958,7 @@ fn cmd_server(app: const kcli::AppSpec&, inv: const kcli::Invocation&) -> i64 {
     let use_kboot = reactor[..] == "kboot";
     if reactor.len > 0 && (!use_kboot || http_port <= 0 || https_port != 0 ||
         tcp_port != 0 || ws_port != 0 || cluster_cfg.peer_count != 0 || cluster_cfg.quorum != 1 ||
-        init_role != cluster_ctx::NODE_ROLE_LEADER) {
+        cluster_cfg.role != cluster_ctx::NODE_ROLE_LEADER) {
         write_stderr("KMQ_REACTOR=kboot requires single-node HTTP with TCP and WS ports set to 0\n");
         return 1;
     }
@@ -921,18 +990,25 @@ fn cmd_server(app: const kcli::AppSpec&, inv: const kcli::Invocation&) -> i64 {
     }
     defer if ws_fd > 0 { net::close(ws_fd); };
 
+    if kboot_ddd::is_err(kboot_orm::db_commit(db)) {
+        write_stderr("fatal: cannot commit startup transaction\n");
+        return 1;
+    }
+    started = true;
+
     let eff_root_u: const u8[:] = if root_u.len > 0 { root_u[..] } else { identity_ctx::DEFAULT_ROOT_USERNAME };
     let eff_root_p: const u8[:] = if root_p.len > 0 { root_p[..] } else { identity_ctx::DEFAULT_ROOT_PASSWORD };
     g_srv_db = db;
     g_srv_ctx = http_router::ServerCtx {
         data_dir: kboot_ddd::clip(data_dir, 255),
         db_path: kboot_ddd::clip(db_path[..], 255),
-        jwt_secret: kboot_ddd::clip(jwt_secret, 127),
+        jwt_secret: kboot_ddd::clip(jwt_secret[..], 127),
         start_time_us: now_us,
         enc: enc_cfg,
         cluster: cluster_cfg,
         root_user: kboot_ddd::clip(eff_root_u, 63),
         root_pass: kboot_ddd::clip(eff_root_p, 63),
+        require_client_cert: require_client_cert,
         max_batch_bytes: if max_batch_i > 0 { max_batch_i as! u64 } else { 0 },
     };
 
@@ -941,14 +1017,18 @@ fn cmd_server(app: const kcli::AppSpec&, inv: const kcli::Invocation&) -> i64 {
         settings.host = kboot_ddd::clip(host,63);
         settings.port = http_port;
         var ticks: i64 = 0;
-        defer hot_engine::flush_all(g_srv_db);
-        return kboot::serve_forever(settings,50) { tick, req, resp, now =>
+        let exit_code = kboot::serve_forever(settings,50) { tick, req, resp, now =>
             if tick { cleaner_step(ticks); }
             else { http_router::dispatch(g_srv_ctx,g_srv_db,req,resp); }
         };
+        if !hot_engine::flush_all(g_srv_db) {
+            write_stderr("fatal: failed flushing pending data during shutdown\n");
+            return 1;
+        }
+        return exit_code;
     }
     write_stderr(str("kmq server (", VERSION, ") ready: node=", cluster_cfg.node_id,
-        " role=", if init_role == cluster_ctx::NODE_ROLE_LEADER { "leader" } else { "follower" },
+        " role=", if cluster_cfg.role == cluster_ctx::NODE_ROLE_LEADER { "leader" } else { "follower" },
         " peers=", cluster_cfg.peer_count, " quorum=", cluster_cfg.quorum,
         " fsync=", fsync_s, " rps=", rl_rps_i,
         " recovered=", recovered,
@@ -982,7 +1062,10 @@ fn cmd_server(app: const kcli::AppSpec&, inv: const kcli::Invocation&) -> i64 {
     ) { scope =>
         scope.join();
     }
-    hot_engine::flush_all(db);
+    if !hot_engine::flush_all(db) {
+        write_stderr("fatal: failed flushing pending data during shutdown\n");
+        return 1;
+    }
     return 0;
 }
 

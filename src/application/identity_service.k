@@ -470,8 +470,8 @@ fn cmd_login_user(db: const kboot_orm::Db&, username: const u8[:], password: con
 fn is_jwt_revoked(db: const kboot_orm::Db&, jti: const u8[:]) -> bool {
     let st, err = kboot_orm::db_prepare(db, "SELECT 1 FROM kmq_revoked_jwts WHERE jti = ?");
     if kboot_ddd::is_err(err) { return true; } // fail closed
-    let _ = kboot_orm::sqlite_bind_text(st, 1, jti);
-    let rev = kboot_orm::sqlite_step(st) == kboot_orm::SQLITE_ROW;
+    let rev = kboot_orm::sqlite_bind_text(st, 1, jti) != kboot_orm::SQLITE_OK ||
+        kboot_orm::sqlite_step(st) != kboot_orm::SQLITE_DONE;
     kboot_orm::sqlite_finalize(st);
     return rev;
 }
@@ -510,13 +510,18 @@ fn cmd_logout_jwt(db: const kboot_orm::Db&, token: const u8[:], jwt_secret: cons
     var claims = crypto_kmq::JwtClaims { .. };
     let verr = crypto_kmq::jwt_verify(token, jwt_secret, now_sec, claims);
     if kboot_ddd::is_err(verr) { return verr; }
-    let st, err = kboot_orm::db_prepare(db, "INSERT OR REPLACE INTO kmq_revoked_jwts (jti, expires_at_sec) VALUES (?, ?)");
+    let st, err = kboot_orm::db_prepare(db, "INSERT INTO kmq_revoked_jwts (jti, expires_at_sec) VALUES (?, ?) ON CONFLICT(jti) DO NOTHING");
     if kboot_ddd::is_err(err) { return err; }
-    let _ = kboot_orm::sqlite_bind_text(st, 1, claims.jti[..]);
-    let _ = kboot_orm::sqlite_bind_int(st, 2, claims.exp);
-    let _ = kboot_orm::sqlite_step(st);
+    let done = kboot_orm::sqlite_bind_text(st, 1, claims.jti[..]) == kboot_orm::SQLITE_OK &&
+        kboot_orm::sqlite_bind_int(st, 2, claims.exp) == kboot_orm::SQLITE_OK &&
+        kboot_orm::sqlite_step(st) == kboot_orm::SQLITE_DONE;
+    let fresh = done && kboot_orm::sqlite_changes(db.handle) == 1;
     kboot_orm::sqlite_finalize(st);
     hot_engine::invalidate_auth_cache();
+    if !done {
+        return identity_ctx::err_iggy(identity_ctx::ERR_ERROR, "token revocation failed");
+    }
+    if !fresh { return identity_ctx::err_iggy(identity_ctx::ERR_INVALID_JWT, "token already revoked"); }
     return kboot_ddd::ok_err();
 }
 
@@ -528,7 +533,8 @@ fn cmd_refresh_jwt(db: const kboot_orm::Db&, old_token: const u8[:], jwt_secret:
     let aerr = qry_authenticate_jwt(db, old_token, jwt_secret, now_sec, u);
     if kboot_ddd::is_err(aerr) { return aerr; }
     // Revoke old jti and issue fresh JWT
-    let _ = cmd_logout_jwt(db, old_token, jwt_secret, now_sec);
+    let revoked = cmd_logout_jwt(db, old_token, jwt_secret, now_sec);
+    if kboot_ddd::is_err(revoked) { return revoked; }
     var jti: u8[>..] = [];
     crypto_kmq::jwt_issue(u.user_id, u.access_revision, jwt_secret, now_sec, crypto_kmq::JWT_DEFAULT_TTL_SEC, token_out, expiry_out, jti);
     user_out = u;
@@ -559,7 +565,10 @@ fn cmd_create_pat(db: const kboot_orm::Db&, user_id: u32, name: const u8[:],
     }
 
     var hash_hex: u8[>..] = [];
-    crypto_kmq::generate_pat_token(raw_token_out, hash_hex);
+    if !crypto_kmq::generate_pat_token(raw_token_out, hash_hex) {
+        let _ = kboot_orm::db_rollback(db);
+        return identity_ctx::err_iggy(identity_ctx::ERR_ERROR, "unable to generate personal access token");
+    }
     let exp_at: u64 = if expiry_us == 0 || expiry_us == 0xFFFFFFFFFFFFFFFF { 0 } else { now_us + expiry_us };
 
     let st, perr = kboot_orm::db_prepare(db,

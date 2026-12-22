@@ -164,6 +164,7 @@ fn iggy_code_name(code: u32) -> const u8[:] {
 
 fn iggy_http_status(code: u32) -> i32 {
     if code == ERR_OK { return 200; }
+    if code == ERR_ERROR || code == ERR_SNAPSHOT_FILE_ERROR || code == ERR_CANNOT_APPEND_MESSAGE { return 500; }
     if code == ERR_USER_NOT_FOUND || code == ERR_PAT_NOT_FOUND || code == ERR_CLIENT_NOT_FOUND ||
        code == ERR_STREAM_ID_NOT_FOUND || code == ERR_STREAM_NAME_NOT_FOUND ||
        code == ERR_TOPIC_ID_NOT_FOUND || code == ERR_TOPIC_NAME_NOT_FOUND ||

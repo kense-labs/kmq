@@ -217,42 +217,60 @@ fn check_rate_limit_window(window_start_ms: i64, now_ms: i64, used_in_window: u6
 }
 
 // Parse `--peers "2=127.0.0.1:8091,3=127.0.0.1:8092"` into ClusterRuntimeConfig.
-fn parse_peers_spec(raw: const u8[:], cfg: ClusterRuntimeConfig&) {
-    cfg.peer_count = 0;
-    if raw.len == 0 { return; }
+fn parse_peers_spec(raw: const u8[:], cfg: ClusterRuntimeConfig&) -> bool {
+    // Parse before publishing any peers. An ignored suffix, repeated voter
+    // or truncated address would silently change the quorum.
+    var peers: ClusterPeerSpec[8] = [ClusterPeerSpec { .. }; 8];
+    var count: i64 = 0;
     var pos: i64 = 0;
-    while pos < raw.len && cfg.peer_count < 8 {
+    while pos < raw.len {
+        if count == peers.len { return false; }
         var end = pos;
         while end < raw.len && raw[end] != ',' { end += 1; }
+        if end == pos || end + 1 == raw.len { return false; }
         let item = raw[pos..end];
-        if item.len > 0 {
-            var eq: i64 = -1;
-            var colon: i64 = -1;
-            for i in item.len {
-                if item[i] == '=' && eq < 0 { eq = i; }
-                if item[i] == ':' { colon = i; }
+        var eq: i64 = -1;
+        var colon: i64 = -1;
+        for i in item.len {
+            if item[i] <= 32 || item[i] == 127 { return false; }
+            if item[i] == '=' {
+                if eq >= 0 { return false; }
+                eq = i;
             }
-            if colon > 0 && colon + 1 < item.len {
-                var nid: u32 = (cfg.peer_count as! u32) + 2;
-                var hstart: i64 = 0;
-                if eq > 0 && eq < colon {
-                    let nv, ok = parse_int(item[..eq], 10);
-                    if ok && nv > 0 { nid = nv as! u32; }
-                    hstart = eq + 1;
-                }
-                let pv, pok = parse_int(item[colon + 1..], 10);
-                if pok && pv > 0 && pv <= 65535 && colon > hstart {
-                    cfg.peers[cfg.peer_count] = ClusterPeerSpec {
-                        node_id: nid,
-                        host: kboot_ddd::clip(item[hstart..colon], 63),
-                        tcp_port: pv as! u16,
-                    };
-                    cfg.peer_count += 1;
-                }
-            }
+            if item[i] == ':' { colon = i; }
         }
+        let hstart = eq + 1;
+        if colon <= hstart || colon - hstart > 63 || colon + 1 >= item.len { return false; }
+        var nid: u32 = (count as! u32) + 2;
+        if eq >= 0 {
+            if eq == 0 || eq > 3 { return false; }
+            for i in eq { if item[i] < '0' || item[i] > '9' { return false; } }
+            let nv, ok = parse_int(item[..eq], 10);
+            if !ok || nv <= 0 || nv > 127 { return false; }
+            nid = nv as! u32;
+        }
+        if nid == cfg.node_id { return false; }
+        let host = item[hstart..colon];
+        let port = item[colon + 1..];
+        if port.len > 5 { return false; }
+        for i in port.len { if port[i] < '0' || port[i] > '9' { return false; } }
+        let pv, pok = parse_int(port, 10);
+        if !pok || pv <= 0 || pv > 65535 { return false; }
+        for i in count {
+            if peers[i].node_id == nid ||
+               (peers[i].tcp_port == pv && peers[i].host[..] == host) { return false; }
+        }
+        peers[count] = ClusterPeerSpec {
+            node_id: nid,
+            host: kboot_ddd::clip(host, 63),
+            tcp_port: pv as! u16,
+        };
+        count += 1;
         pos = end + 1;
     }
+    cfg.peers = peers;
+    cfg.peer_count = count;
+    return true;
 }
 
 // Anchored in VsrMetadataConsensusAndSession.tla (`CommitNeverExceedsOp`, `ViewMonotonic`).

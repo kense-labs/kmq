@@ -34,13 +34,14 @@ import src.application.system_service;
 struct ServerCtx {
     data_dir: u8[..255] = "./local_data",
     db_path: u8[..255] = "./local_data/meta.db",
-    jwt_secret: u8[..127] = "kmq-default-hs256-jwt-secret-key!",
+    jwt_secret: u8[..127] = "",
     start_time_us: u64 = 0,
     enc: crypto_kmq::EncryptionConfig = crypto_kmq::EncryptionConfig { .. },
     cluster: cluster_ctx::ClusterRuntimeConfig = cluster_ctx::ClusterRuntimeConfig { .. },
     root_user: u8[..63] = "iggy",
     root_pass: u8[..63] = "iggy",
     max_batch_bytes: u64 = 0,
+    require_client_cert: bool = false,
 }
 
 fn local_node_role(db: const kboot_orm::Db&, cfg: const cluster_ctx::ClusterRuntimeConfig&) -> u8 {
@@ -48,7 +49,7 @@ fn local_node_role(db: const kboot_orm::Db&, cfg: const cluster_ctx::ClusterRunt
         return cluster_ctx::NODE_ROLE_LEADER;
     }
     var vsr = cluster_ctx::VsrMetadataState { .. };
-    system_service::qry_local_vsr_state(db, vsr);
+    if !system_service::qry_local_vsr_state(db, vsr) { return cluster_ctx::NODE_ROLE_FOLLOWER; }
     return if vsr.primary_node_id == cfg.node_id { cluster_ctx::NODE_ROLE_LEADER } else { cluster_ctx::NODE_ROLE_FOLLOWER };
 }
 
@@ -56,7 +57,9 @@ fn replicate_http_cmd(ctx: const ServerCtx&, db: const kboot_orm::Db&,
                       cmd_code: u32, body: const u8[:]) -> kboot_ddd::DomainError {
     if ctx.cluster.peer_count <= 0 { return kboot_ddd::ok_err(); }
     var vsr = cluster_ctx::VsrMetadataState { .. };
-    system_service::qry_local_vsr_state(db, vsr);
+    if !system_service::qry_local_vsr_state(db, vsr) {
+        return identity_ctx::err_iggy(identity_ctx::ERR_ERROR, "cluster state unavailable");
+    }
     return vsr_replicator::replicate_vsr_cmd(ctx.cluster, vsr.view, ctx.root_user[..], ctx.root_pass[..], cmd_code, body);
 }
 
@@ -622,6 +625,11 @@ fn dispatch(ctx: const ServerCtx&, db: const kboot_orm::Db&,
     schema::read_meta_view_op(db, view, mop, mcm);
     var view_s: u8[>..] = []; format(view_s, view);
     kboot_http::resp_set_header(resp, "Iggy-View", view_s[..]);
+
+    if ctx.jwt_secret.len == 0 {
+        resp_code_err(resp, identity_ctx::ERR_ERROR, "JWT signing key is unavailable");
+        return;
+    }
 
     // Unauthenticated auth endpoints: /users/login, /users/refresh-token, /personal-access-tokens/login
     if method == "POST" && path == "/users/login" {

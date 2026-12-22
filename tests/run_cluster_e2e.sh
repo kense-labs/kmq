@@ -1,10 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
-unset PYTHONOPTIMIZE
+unset PYTHONOPTIMIZE KMQ_PASSWORD KMQ_NEW_PASSWORD KMQ_JWT_SECRET KMQ_ENCRYPTION_KEY
+unset IGGY_ROOT_USERNAME IGGY_ROOT_PASSWORD KMQ_REACTOR
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 KMQ_BIN="${KMQ_BIN:-$ROOT/build/kmq}"
 RUNS="${CLUSTER_RUNS:-1}"
+
+if [[ ! "$RUNS" =~ ^[1-9][0-9]*$ ]]; then
+    echo "Expected a positive number of live runs" >&2
+    exit 1
+fi
 
 if [ ! -x "$KMQ_BIN" ]; then
     echo "FAIL: $KMQ_BIN not found; run 'make build' first" >&2
@@ -13,9 +19,6 @@ fi
 
 echo "=== KMQ Live 3-Node Physical VSR Cluster E2E Suite (Replication + Follower Fencing + Crash Failover + Quorum Loss, runs=$RUNS) ==="
 
-pick_port() {
-    python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); p=s.getsockname()[1]; s.close(); print(p)'
-}
 
 run_cluster_once() {
     local run_id="$1"
@@ -31,12 +34,11 @@ run_cluster_once() {
             fi
         done
         if [ -n "${tmpdir:-}" ]; then rm -rf "$tmpdir"; fi
+        python3 "$ROOT/tests/loopback_ports.py" closed "$h1" "$h2" "$h3" "$t1" "$t2" "$t3"
     }
-    trap cleanup RETURN EXIT
-
     local h1 h2 h3 t1 t2 t3
-    h1="$(pick_port)"; h2="$(pick_port)"; h3="$(pick_port)"
-    t1="$(pick_port)"; t2="$(pick_port)"; t3="$(pick_port)"
+    read -r h1 h2 h3 t1 t2 t3 < <(python3 "$ROOT/tests/loopback_ports.py" allocate 6)
+    trap cleanup RETURN EXIT
 
     echo "--- [Cluster Run $run_id/$RUNS] n1(http=$h1,tcp=$t1) n2(http=$h2,tcp=$t2) n3(http=$h3,tcp=$t3) ---"
 
@@ -221,12 +223,11 @@ run_auto_failover_and_catchup() {
             fi
         done
         if [ -n "${tmpdir:-}" ]; then rm -rf "$tmpdir"; fi
+        python3 "$ROOT/tests/loopback_ports.py" closed "$h1" "$h2" "$h3" "$t1" "$t2" "$t3"
     }
-    trap cleanup_af RETURN EXIT
-
     local h1 h2 h3 t1 t2 t3
-    h1="$(pick_port)"; h2="$(pick_port)"; h3="$(pick_port)"
-    t1="$(pick_port)"; t2="$(pick_port)"; t3="$(pick_port)"
+    read -r h1 h2 h3 t1 t2 t3 < <(python3 "$ROOT/tests/loopback_ports.py" allocate 6)
+    trap cleanup_af RETURN EXIT
 
     echo "--- [Auto-Failover & Returning-Node Catch-Up] n1($h1/$t1) n2($h2/$t2) n3($h3/$t3) ---"
 

@@ -1,10 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
-unset PYTHONOPTIMIZE
+unset PYTHONOPTIMIZE KMQ_PASSWORD KMQ_NEW_PASSWORD KMQ_JWT_SECRET KMQ_ENCRYPTION_KEY
+unset IGGY_ROOT_USERNAME IGGY_ROOT_PASSWORD KMQ_REACTOR
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 KMQ_BIN="${KMQ_BIN:-$ROOT/build/kmq}"
 RUNS="${RUNS:-3}"
+
+if [[ ! "$RUNS" =~ ^[1-9][0-9]*$ ]]; then
+    echo "Expected a positive number of live runs" >&2
+    exit 1
+fi
 
 if [ ! -x "$KMQ_BIN" ]; then
     echo "FATAL: kmq binary not found at $KMQ_BIN (run make build first)" >&2
@@ -17,16 +23,14 @@ echo "curl: $(curl --version | head -n 1)"
 
 run_one() {
     local run_id="$1"
-    local http_port=$((23000 + run_id * 10))
-    local https_port=$((23400 + run_id * 10))
-    local tcp_port=$((28090 + run_id * 10))
-    local ws_port=$((28190 + run_id * 10))
+    local http_port https_port tcp_port ws_port
+    read -r http_port https_port tcp_port ws_port < <(python3 "$ROOT/tests/loopback_ports.py" allocate 4)
     local tmpdir
     tmpdir="$(mktemp -d "/tmp/kmq-e2e-r${run_id}-XXXXXX")"
     local data_dir="$tmpdir/data"
     local srv_log="$tmpdir/server.log"
     local enc_key="kmq-e2e-master-encryption-key-r${run_id}!"
-    local jwt_secret="kmq-e2e-jwt-secret-key-run-${run_id}!!"
+    local jwt_secret="kmq-e2e-jwt-signing-secret-key-run-${run_id}!!"
     local server_pid=""
 
     cleanup_run() {
@@ -36,6 +40,7 @@ run_one() {
             wait "$server_pid" 2>/dev/null || true
         fi
         if [ -n "${tmpdir:-}" ]; then rm -rf "$tmpdir"; fi
+        python3 "$ROOT/tests/loopback_ports.py" closed "$http_port" "$https_port" "$tcp_port" "$ws_port"
     }
     trap cleanup_run RETURN EXIT
 

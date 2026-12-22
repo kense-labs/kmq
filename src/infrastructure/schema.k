@@ -220,24 +220,27 @@ fn next_meta_op(db: const kboot_orm::Db&, kind: const u8[:], res_id: u32,
                 summary: const u8[:], now_us: u64) -> u64, kboot_ddd::DomainError {
     let e1 = kboot_orm::db_exec(db, "UPDATE kmq_meta_state SET op = op + 1, commit_op = op + 1 WHERE id = 1");
     if kboot_ddd::is_err(e1) { return 0, e1; }
-    let st, e2 = kboot_orm::db_prepare(db, "SELECT op FROM kmq_meta_state WHERE id = 1");
-    if kboot_ddd::is_err(e2) { return 0, e2; }
-    var op: u64 = 1;
-    if kboot_orm::sqlite_step(st) == kboot_orm::SQLITE_ROW {
-        op = kboot_orm::sqlite_col_int(st, 0) as! u64;
+    if kboot_orm::sqlite_changes(db.handle) != 1 {
+        return 0, kboot_ddd::err_infra("metadata_unavailable", "metadata state is missing");
     }
-    kboot_orm::sqlite_finalize(st);
-
-    let ins, e3 = kboot_orm::db_prepare(db,
-        "INSERT OR REPLACE INTO kmq_meta_changes (op, timestamp_us, kind, resource_id, summary) VALUES (?, ?, ?, ?, ?)");
-    if kboot_ddd::is_err(e3) { return op, e3; }
-    let _ = kboot_orm::sqlite_bind_int(ins, 1, op as! i64);
-    let _ = kboot_orm::sqlite_bind_int(ins, 2, now_us as! i64);
-    let _ = kboot_orm::sqlite_bind_text(ins, 3, kind);
-    let _ = kboot_orm::sqlite_bind_int(ins, 4, res_id);
-    let _ = kboot_orm::sqlite_bind_text(ins, 5, summary);
-    let _ = kboot_orm::sqlite_step(ins);
-    kboot_orm::sqlite_finalize(ins);
+    using var state = kboot_orm::db_stmt_using(db, "SELECT op FROM kmq_meta_state WHERE id = 1");
+    if state.stmt == 0 || kboot_orm::sqlite_step(state.stmt) != kboot_orm::SQLITE_ROW {
+        return 0, kboot_ddd::err_infra("metadata_unavailable", "failed reading metadata operation");
+    }
+    let op = kboot_orm::sqlite_col_int(state.stmt, 0) as! u64;
+    using var event = kboot_orm::db_stmt_using(db,
+        "INSERT INTO kmq_meta_changes (op, timestamp_us, kind, resource_id, summary) VALUES (?, ?, ?, ?, ?)");
+    let ins = event.stmt;
+    if ins == 0 ||
+       kboot_orm::sqlite_bind_int(ins, 1, op as! i64) != kboot_orm::SQLITE_OK ||
+       kboot_orm::sqlite_bind_int(ins, 2, now_us as! i64) != kboot_orm::SQLITE_OK ||
+       kboot_orm::sqlite_bind_text(ins, 3, kind) != kboot_orm::SQLITE_OK ||
+       kboot_orm::sqlite_bind_int(ins, 4, res_id) != kboot_orm::SQLITE_OK ||
+       kboot_orm::sqlite_bind_text(ins, 5, summary) != kboot_orm::SQLITE_OK ||
+       kboot_orm::sqlite_step(ins) != kboot_orm::SQLITE_DONE ||
+       kboot_orm::sqlite_changes(db.handle) != 1 {
+        return 0, kboot_ddd::err_infra("metadata_write_failed", "failed writing metadata operation");
+    }
     hot_engine::invalidate_meta_cache();
     return op, kboot_ddd::ok_err();
 }

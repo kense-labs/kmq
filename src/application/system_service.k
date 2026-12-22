@@ -16,6 +16,7 @@ import src.domain.cluster_ctx;
 import src.domain.wire_ctx;
 import src.infrastructure.crypto_kmq;
 import src.infrastructure.schema;
+import src.infrastructure.metadata_store;
 import src.infrastructure.segment_store;
 import src.infrastructure.hot_engine;
 import src.infrastructure.vsr_replicator;
@@ -260,155 +261,181 @@ fn qry_list_clients(db: const kboot_orm::Db&, out: cluster_ctx::ClientSessionEnt
 // Cluster Identity, Nodes, Operations & Metadata Change Feed
 // ---------------------------------------------------------------------------
 
-fn ensure_local_cluster_node(db: const kboot_orm::Db&, name: const u8[:], ip: const u8[:],
-                             tcp_port: u16, http_port: u16, ws_port: u16) {
-    let st, err = kboot_orm::db_prepare(db,
-        "INSERT OR REPLACE INTO kmq_cluster_nodes (node_id, name, ip, tcp_port, quic_port, http_port, ws_port, role, status) VALUES (1, ?, ?, ?, 8080, ?, ?, 0, 0)");
-    if kboot_ddd::is_err(err) { return; }
-    let _ = kboot_orm::sqlite_bind_text(st, 1, name);
-    let _ = kboot_orm::sqlite_bind_text(st, 2, ip);
-    let _ = kboot_orm::sqlite_bind_int(st, 3, tcp_port);
-    let _ = kboot_orm::sqlite_bind_int(st, 4, http_port);
-    let _ = kboot_orm::sqlite_bind_int(st, 5, ws_port);
-    let _ = kboot_orm::sqlite_step(st);
-    kboot_orm::sqlite_finalize(st);
+fn save_cluster_node(db: const kboot_orm::Db&, node_id: u32, name: const u8[:], ip: const u8[:],
+                     tcp_port: u16, http_port: u16, ws_port: u16, primary_id: u32) -> bool {
+    using var node = kboot_orm::db_stmt_using(db, """
+        INSERT INTO kmq_cluster_nodes (node_id, name, ip, tcp_port, quic_port, http_port, ws_port, role, status)
+        VALUES (?, ?, ?, ?, 8080, ?, ?, ?, 0)
+        ON CONFLICT(node_id) DO UPDATE SET name=excluded.name, ip=excluded.ip, tcp_port=excluded.tcp_port,
+            http_port=excluded.http_port, ws_port=excluded.ws_port, role=excluded.role, status=excluded.status
+        """);
+    let st = node.stmt;
+    let role = if node_id == primary_id { cluster_ctx::NODE_ROLE_LEADER } else { cluster_ctx::NODE_ROLE_FOLLOWER };
+    return st != 0 &&
+        kboot_orm::sqlite_bind_int(st, 1, node_id) == kboot_orm::SQLITE_OK &&
+        kboot_orm::sqlite_bind_text(st, 2, name) == kboot_orm::SQLITE_OK &&
+        kboot_orm::sqlite_bind_text(st, 3, ip) == kboot_orm::SQLITE_OK &&
+        kboot_orm::sqlite_bind_int(st, 4, tcp_port) == kboot_orm::SQLITE_OK &&
+        kboot_orm::sqlite_bind_int(st, 5, http_port) == kboot_orm::SQLITE_OK &&
+        kboot_orm::sqlite_bind_int(st, 6, ws_port) == kboot_orm::SQLITE_OK &&
+        kboot_orm::sqlite_bind_int(st, 7, role) == kboot_orm::SQLITE_OK &&
+        kboot_orm::sqlite_step(st) == kboot_orm::SQLITE_DONE && kboot_orm::sqlite_changes(db.handle) == 1;
 }
 
-fn ensure_cluster_topology(db: const kboot_orm::Db&, cfg: const cluster_ctx::ClusterRuntimeConfig&,
-                           ip: const u8[:], tcp_port: u16, http_port: u16, ws_port: u16) {
-    let st, err = kboot_orm::db_prepare(db,
-        "INSERT OR REPLACE INTO kmq_cluster_nodes (node_id, name, ip, tcp_port, quic_port, http_port, ws_port, role, status) VALUES (?, ?, ?, ?, 8080, ?, ?, ?, 0)");
-    if !kboot_ddd::is_err(err) {
-        let _ = kboot_orm::sqlite_bind_int(st, 1, cfg.node_id);
-        let _ = kboot_orm::sqlite_bind_text(st, 2, cfg.node_name[..]);
-        let _ = kboot_orm::sqlite_bind_text(st, 3, ip);
-        let _ = kboot_orm::sqlite_bind_int(st, 4, tcp_port);
-        let _ = kboot_orm::sqlite_bind_int(st, 5, http_port);
-        let _ = kboot_orm::sqlite_bind_int(st, 6, ws_port);
-        let _ = kboot_orm::sqlite_bind_int(st, 7, cfg.role);
-        let _ = kboot_orm::sqlite_step(st);
-        kboot_orm::sqlite_finalize(st);
+// The configured role seeds a new cluster only. A restart must preserve
+// the elected primary even if the launch arguments name a different role.
+fn ensure_cluster_topology(db: const kboot_orm::Db&, cfg: cluster_ctx::ClusterRuntimeConfig&,
+                           ip: const u8[:], tcp_port: u16, http_port: u16, ws_port: u16) -> bool {
+    if kboot_ddd::is_err(kboot_orm::db_begin(db)) { return false; }
+    var committed = false;
+    defer if !committed { let _ = kboot_orm::db_rollback(db); };
+    var state = cluster_ctx::VsrMetadataState { .. };
+    if !qry_local_vsr_state(db, state) { return false; }
+    var primary = state.primary_node_id;
+    if state.view == 0 {
+        using var nodes = kboot_orm::db_stmt_using(db, "SELECT 1 FROM kmq_cluster_nodes LIMIT 1");
+        if nodes.stmt == 0 { return false; }
+        let rc = kboot_orm::sqlite_step(nodes.stmt);
+        if rc == kboot_orm::SQLITE_DONE {
+            primary = cfg.node_id;
+            if cfg.role == cluster_ctx::NODE_ROLE_FOLLOWER {
+                primary = if cfg.node_id == 1 { 2 } else { 1 };
+                if cfg.peer_count > 0 {
+                    primary = cfg.peers[0].node_id;
+                    for i in cfg.peer_count {
+                        if cfg.peers[i].node_id < primary { primary = cfg.peers[i].node_id; }
+                    }
+                }
+            }
+            let args: i64[1] = [primary];
+            if !metadata_store::update_one(db, "UPDATE kmq_meta_state SET primary_node_id=? WHERE id=1 AND view=0", args[..]) {
+                return false;
+            }
+        } else if rc != kboot_orm::SQLITE_ROW { return false; }
+    }
+    if primary == 0 || primary > 127 ||
+       !save_cluster_node(db, cfg.node_id, cfg.node_name[..], ip, tcp_port, http_port, ws_port, primary) {
+        return false;
     }
     for i in cfg.peer_count {
         let p = cfg.peers[i];
-        var pname: u8[>..] = [];
-        format(pname, "kmq-node-", p.node_id);
-        let prole: u8 = if cfg.role == cluster_ctx::NODE_ROLE_LEADER {
-            cluster_ctx::NODE_ROLE_FOLLOWER
-        } else if p.node_id == 1 {
-            cluster_ctx::NODE_ROLE_LEADER
-        } else {
-            cluster_ctx::NODE_ROLE_FOLLOWER
-        };
-        let ps, pe = kboot_orm::db_prepare(db,
-            "INSERT OR IGNORE INTO kmq_cluster_nodes (node_id, name, ip, tcp_port, quic_port, http_port, ws_port, role, status) VALUES (?, ?, ?, ?, 8080, 0, 0, ?, 0)");
-        if !kboot_ddd::is_err(pe) {
-            let _ = kboot_orm::sqlite_bind_int(ps, 1, p.node_id);
-            let _ = kboot_orm::sqlite_bind_text(ps, 2, pname[..]);
-            let _ = kboot_orm::sqlite_bind_text(ps, 3, p.host[..]);
-            let _ = kboot_orm::sqlite_bind_int(ps, 4, p.tcp_port);
-            let _ = kboot_orm::sqlite_bind_int(ps, 5, prole);
-            let _ = kboot_orm::sqlite_step(ps);
-            kboot_orm::sqlite_finalize(ps);
-        }
+        let pname = str("kmq-node-", p.node_id);
+        if !save_cluster_node(db, p.node_id, pname[..], p.host[..], p.tcp_port, 0, 0, primary) { return false; }
     }
+    if kboot_ddd::is_err(kboot_orm::db_commit(db)) { return false; }
+    committed = true;
+    cfg.role = if primary == cfg.node_id { cluster_ctx::NODE_ROLE_LEADER } else { cluster_ctx::NODE_ROLE_FOLLOWER };
+    return true;
 }
 
 @kboot_ddd::QueryHandlerSync("cluster.get_vsr_metadata_state")
-fn qry_local_vsr_state(db: const kboot_orm::Db&, out: cluster_ctx::VsrMetadataState&) {
+fn qry_local_vsr_state(db: const kboot_orm::Db&, out: cluster_ctx::VsrMetadataState&) -> bool {
     out = cluster_ctx::VsrMetadataState { .. };
     let st, err = kboot_orm::db_prepare(db, "SELECT view, op, commit_op, primary_node_id FROM kmq_meta_state WHERE id = 1");
-    if kboot_ddd::is_err(err) { return; }
-    if kboot_orm::sqlite_step(st) == kboot_orm::SQLITE_ROW {
+    if kboot_ddd::is_err(err) { return false; }
+    let found = kboot_orm::sqlite_step(st) == kboot_orm::SQLITE_ROW;
+    if found {
         out.view = kboot_orm::sqlite_col_int(st, 0) as! u32;
         out.op = kboot_orm::sqlite_col_int(st, 1) as! u64;
         out.commit = kboot_orm::sqlite_col_int(st, 2) as! u64;
         out.primary_node_id = kboot_orm::sqlite_col_int(st, 3) as! u32;
     }
     kboot_orm::sqlite_finalize(st);
+    return found;
 }
 
-// Sync follower's view when receiving an authenticated frame from a leader in a newer view.
-// Anchored in MultiNodeVsrReplicationAndFailover.tla (`MonotonicClusterView`).
-@kboot_ddd::CommandHandlerSync("cluster.sync_leader_view")
-fn cmd_sync_view(db: const kboot_orm::Db&, incoming_view: u32, primary_node_id: u32) -> kboot_ddd::DomainError {
-    var st = cluster_ctx::VsrMetadataState { .. };
-    qry_local_vsr_state(db, st);
-    let verr = cluster_ctx::can_accept_leader_view(st.view, incoming_view);
-    if kboot_ddd::is_err(verr) { return verr; }
-    if incoming_view > st.view {
-        let aerr = cluster_ctx::vsr_advance_view(st, incoming_view, primary_node_id);
-        if kboot_ddd::is_err(aerr) { return aerr; }
-        let u, err = kboot_orm::db_prepare(db, "UPDATE kmq_meta_state SET view = ?, primary_node_id = ? WHERE id = 1");
-        if !kboot_ddd::is_err(err) {
-            let _ = kboot_orm::sqlite_bind_int(u, 1, st.view);
-            let _ = kboot_orm::sqlite_bind_int(u, 2, st.primary_node_id);
-            let _ = kboot_orm::sqlite_step(u);
-            kboot_orm::sqlite_finalize(u);
-        }
-        let u2, e2 = kboot_orm::db_prepare(db,
-            "UPDATE kmq_cluster_nodes SET role = CASE WHEN node_id = ? THEN 0 ELSE 1 END");
-        if !kboot_ddd::is_err(e2) {
-            let _ = kboot_orm::sqlite_bind_int(u2, 1, primary_node_id);
-            let _ = kboot_orm::sqlite_step(u2);
-            kboot_orm::sqlite_finalize(u2);
-        }
-        hot_engine::invalidate_meta_cache();
+// Compare the observed view while updating the node roles under the same
+// writer transaction. A node may learn that another candidate won a quorum
+// without changing its recorded vote. It may not elect itself against its vote.
+fn apply_view(db: const kboot_orm::Db&, observed: u32, target: u32, leader: u32, promote: bool) -> kboot_ddd::DomainError {
+    if leader == 0 || leader > 127 || target <= observed {
+        return identity_ctx::err_iggy(identity_ctx::ERR_METADATA_HISTORY_CHANGED, "invalid leader or stale view");
+    }
+    let args: i64[4] = [target, leader, observed, if promote { 1 } else { 0 }];
+    if !metadata_store::update_one(db, """
+        UPDATE kmq_meta_state SET view=?1, primary_node_id=?2
+        WHERE id=1 AND view=?3 AND voted_view<=?1 AND (?4=0 OR voted_view<?1 OR voted_for IN (0,?2))
+        """, args[..]) {
+        return identity_ctx::err_iggy(identity_ctx::ERR_METADATA_HISTORY_CHANGED, "view changed or vote conflicts");
+    }
+    using var roles = kboot_orm::db_stmt_using(db,
+        "UPDATE kmq_cluster_nodes SET role = CASE WHEN node_id = ? THEN 0 ELSE 1 END");
+    if roles.stmt == 0 || kboot_orm::sqlite_bind_int(roles.stmt, 1, leader) != kboot_orm::SQLITE_OK ||
+       kboot_orm::sqlite_step(roles.stmt) != kboot_orm::SQLITE_DONE {
+        return identity_ctx::err_iggy(identity_ctx::ERR_ERROR, "failed updating cluster roles");
     }
     return kboot_ddd::ok_err();
 }
 
-// View-change failover promotion: advances VSR view monotonically and promotes local node to Primary.
-// Anchored in MultiNodeVsrReplicationAndFailover.tla (`MonotonicClusterView`, `QuorumWriteSurvivesFailover`).
+@kboot_ddd::CommandHandlerSync("cluster.sync_leader_view")
+fn cmd_sync_view(db: const kboot_orm::Db&, incoming_view: u32, primary_node_id: u32) -> kboot_ddd::DomainError {
+    var st = cluster_ctx::VsrMetadataState { .. };
+    if !qry_local_vsr_state(db, st) {
+        return identity_ctx::err_iggy(identity_ctx::ERR_ERROR, "failed reading cluster view");
+    }
+    let verr = cluster_ctx::can_accept_leader_view(st.view, incoming_view);
+    if kboot_ddd::is_err(verr) { return verr; }
+    if incoming_view == st.view {
+        if st.primary_node_id != primary_node_id {
+            return identity_ctx::err_iggy(identity_ctx::ERR_METADATA_HISTORY_CHANGED, "conflicting leader in current view");
+        }
+        return kboot_ddd::ok_err();
+    }
+    let eb = kboot_orm::db_begin(db);
+    if kboot_ddd::is_err(eb) { return eb; }
+    var committed = false;
+    defer if !committed { let _ = kboot_orm::db_rollback(db); };
+    let change = apply_view(db, st.view, incoming_view, primary_node_id, false);
+    if kboot_ddd::is_err(change) { return change; }
+    let ec = kboot_orm::db_commit(db);
+    if kboot_ddd::is_err(ec) { return ec; }
+    committed = true;
+    hot_engine::invalidate_meta_cache();
+    return kboot_ddd::ok_err();
+}
+
 @kboot_ddd::CommandHandlerSync("cluster.promote_local_node")
 fn cmd_promote_local_node(db: const kboot_orm::Db&, local_node_id: u32, now_us: u64,
                           new_view_out: u32&) -> kboot_ddd::DomainError {
-    var st = cluster_ctx::VsrMetadataState { .. };
-    qry_local_vsr_state(db, st);
-    let target_view: u32 = st.view + 1;
-    let aerr = cluster_ctx::vsr_advance_view(st, target_view, local_node_id);
-    if kboot_ddd::is_err(aerr) { return aerr; }
     let eb = kboot_orm::db_begin(db);
     if kboot_ddd::is_err(eb) { return eb; }
-
-    let u1, e1 = kboot_orm::db_prepare(db, "UPDATE kmq_meta_state SET view = ?, primary_node_id = ? WHERE id = 1");
-    if kboot_ddd::is_err(e1) { let _ = kboot_orm::db_rollback(db); return e1; }
-    let _ = kboot_orm::sqlite_bind_int(u1, 1, st.view);
-    let _ = kboot_orm::sqlite_bind_int(u1, 2, local_node_id);
-    let _ = kboot_orm::sqlite_step(u1);
-    kboot_orm::sqlite_finalize(u1);
-
-    let u2, e2 = kboot_orm::db_prepare(db,
-        "UPDATE kmq_cluster_nodes SET role = CASE WHEN node_id = ? THEN 0 ELSE 1 END");
-    if !kboot_ddd::is_err(e2) {
-        let _ = kboot_orm::sqlite_bind_int(u2, 1, local_node_id);
-        let _ = kboot_orm::sqlite_step(u2);
-        kboot_orm::sqlite_finalize(u2);
+    var committed = false;
+    defer if !committed { let _ = kboot_orm::db_rollback(db); };
+    var st = cluster_ctx::VsrMetadataState { .. };
+    if !qry_local_vsr_state(db, st) || st.view == 0xffffffff {
+        return identity_ctx::err_iggy(identity_ctx::ERR_ERROR, "cluster view unavailable or exhausted");
     }
-
-    var req_id: u8[>..] = [];
-    format(req_id, "promote-v", st.view, "-n", local_node_id);
-    var detail: u8[>..] = [];
-    format(detail, "promoted node ", local_node_id, " to primary at view ", st.view);
-    let ins, e3 = kboot_orm::db_prepare(db,
-        "INSERT OR REPLACE INTO kmq_cluster_ops (request_id, action, state, detail, created_at_us) VALUES (?, 'promote', 'completed', ?, ?)");
-    if !kboot_ddd::is_err(e3) {
-        let _ = kboot_orm::sqlite_bind_text(ins, 1, req_id[..]);
-        let _ = kboot_orm::sqlite_bind_text(ins, 2, detail[..]);
-        let _ = kboot_orm::sqlite_bind_int(ins, 3, now_us as! i64);
-        let _ = kboot_orm::sqlite_step(ins);
-        kboot_orm::sqlite_finalize(ins);
+    let target_view: u32 = st.view + 1;
+    let change = apply_view(db, st.view, target_view, local_node_id, true);
+    if kboot_ddd::is_err(change) { return change; }
+    let req_id = str("promote-v", target_view, "-n", local_node_id);
+    let detail = str("promoted node ", local_node_id, " to primary at view ", target_view);
+    using var op = kboot_orm::db_stmt_using(db,
+        "INSERT INTO kmq_cluster_ops (request_id, action, state, detail, created_at_us) VALUES (?, 'promote', 'completed', ?, ?)");
+    if op.stmt == 0 ||
+       kboot_orm::sqlite_bind_text(op.stmt, 1, req_id[..]) != kboot_orm::SQLITE_OK ||
+       kboot_orm::sqlite_bind_text(op.stmt, 2, detail[..]) != kboot_orm::SQLITE_OK ||
+       kboot_orm::sqlite_bind_int(op.stmt, 3, now_us as! i64) != kboot_orm::SQLITE_OK ||
+       kboot_orm::sqlite_step(op.stmt) != kboot_orm::SQLITE_DONE ||
+       kboot_orm::sqlite_changes(db.handle) != 1 {
+        return identity_ctx::err_iggy(identity_ctx::ERR_ERROR, "failed recording view change");
     }
-    let _ = schema::next_meta_op(db, "cluster.promoted", local_node_id, detail[..], now_us);
+    let _, event_err = schema::next_meta_op(db, "cluster.promoted", local_node_id, detail[..], now_us);
+    if kboot_ddd::is_err(event_err) { return event_err; }
     let ec = kboot_orm::db_commit(db);
     if kboot_ddd::is_err(ec) { return ec; }
+    committed = true;
     hot_engine::invalidate_meta_cache();
-    new_view_out = st.view;
+    new_view_out = target_view;
     return kboot_ddd::ok_err();
 }
 
 fn qry_total_committed_messages(db: const kboot_orm::Db&) -> u64, bool {
     if !hot_engine::flush_all(db) { return 0, false; }
+    return read_committed_messages(db);
+}
+
+fn read_committed_messages(db: const kboot_orm::Db&) -> u64, bool {
     using var total = kboot_orm::db_stmt_using(db, "SELECT COALESCE(SUM(messages_count), 0) FROM kmq_partitions");
     if total.stmt == 0 || kboot_orm::sqlite_step(total.stmt) != kboot_orm::SQLITE_ROW { return 0, false; }
     let count = kboot_orm::sqlite_col_int(total.stmt, 0);
@@ -422,29 +449,30 @@ fn qry_total_committed_messages(db: const kboot_orm::Db&) -> u64, bool {
 @kboot_ddd::CommandHandlerSync("cluster.vote_view_change")
 fn cmd_vote_view(db: const kboot_orm::Db&, candidate_view: u32, candidate_id: u32,
                  candidate_log_len: u64, now_us: u64, local_view_out: u32&) -> bool {
-    let local_log_len, complete = qry_total_committed_messages(db);
+    local_view_out = 0;
+    if !hot_engine::flush_all(db) || kboot_ddd::is_err(kboot_orm::db_begin(db)) { return false; }
+    var committed = false;
+    defer if !committed { let _ = kboot_orm::db_rollback(db); };
+    let local_log_len, complete = read_committed_messages(db);
     if !complete { return false; }
-    var local_view: u32 = 0; var voted_view: u32 = 0; var voted_for: u32 = 0;
-    let st, err = kboot_orm::db_prepare(db, "SELECT view, voted_view, voted_for FROM kmq_meta_state WHERE id = 1");
-    if kboot_ddd::is_err(err) { local_view_out = 0; return false; }
-    if kboot_orm::sqlite_step(st) == kboot_orm::SQLITE_ROW {
-        local_view = kboot_orm::sqlite_col_int(st, 0) as! u32;
-        voted_view = kboot_orm::sqlite_col_int(st, 1) as! u32;
-        voted_for = kboot_orm::sqlite_col_int(st, 2) as! u32;
-    }
-    kboot_orm::sqlite_finalize(st);
-    local_view_out = local_view;
 
-    if !cluster_ctx::can_grant_view_vote(local_view, voted_view, voted_for, local_log_len,
-                                         candidate_view, candidate_id, candidate_log_len) {
+    var voted_view: u32 = 0; var voted_for: u32 = 0;
+    {
+        using var row = kboot_orm::db_stmt_using(db, "SELECT view, voted_view, voted_for FROM kmq_meta_state WHERE id=1");
+        if row.stmt == 0 || kboot_orm::sqlite_step(row.stmt) != kboot_orm::SQLITE_ROW { return false; }
+        local_view_out = kboot_orm::sqlite_col_int(row.stmt, 0) as! u32;
+        voted_view = kboot_orm::sqlite_col_int(row.stmt, 1) as! u32;
+        voted_for = kboot_orm::sqlite_col_int(row.stmt, 2) as! u32;
+    }
+    if candidate_id > 127 || !cluster_ctx::can_grant_view_vote(local_view_out, voted_view, voted_for,
+            local_log_len, candidate_view, candidate_id, candidate_log_len) { return false; }
+    let args: i64[5] = [candidate_view, candidate_id, local_view_out, voted_view, voted_for];
+    if !metadata_store::update_one(db,
+        "UPDATE kmq_meta_state SET voted_view=?, voted_for=? WHERE id=1 AND view=? AND voted_view=? AND voted_for=?", args[..]) {
         return false;
     }
-    let up, uerr = kboot_orm::db_prepare(db, "UPDATE kmq_meta_state SET voted_view = ?, voted_for = ? WHERE id = 1");
-    if kboot_ddd::is_err(uerr) { return false; }
-    let _ = kboot_orm::sqlite_bind_int(up, 1, candidate_view);
-    let _ = kboot_orm::sqlite_bind_int(up, 2, candidate_id);
-    let _ = kboot_orm::sqlite_step(up);
-    kboot_orm::sqlite_finalize(up);
+    if kboot_ddd::is_err(kboot_orm::db_commit(db)) { return false; }
+    committed = true;
     let _ = now_us;
     return true;
 }
@@ -537,21 +565,13 @@ fn qry_metadata_changes(db: const kboot_orm::Db&, after_op: u64, limit: u32,
 // Both the segment and the derived partition head belong to one SQLite
 // transaction. A missing row or failed statement must abort reconciliation.
 fn save_recovered_head(db: const kboot_orm::Db&, seg: const stream_ctx::SegmentMeta&) -> bool {
-    using var update = kboot_orm::db_stmt_using(db,
-        "UPDATE kmq_segments SET size_bytes=?, messages_count=?, end_offset=? WHERE stream_id=? AND topic_id=? AND partition_id=? AND start_offset=?");
-    let st = update.stmt;
-    if st == 0 ||
-       kboot_orm::sqlite_bind_int(st, 1, seg.size_bytes as i64) != kboot_orm::SQLITE_OK ||
-       kboot_orm::sqlite_bind_int(st, 2, seg.messages_count as i64) != kboot_orm::SQLITE_OK ||
-       kboot_orm::sqlite_bind_int(st, 3, seg.end_offset as i64) != kboot_orm::SQLITE_OK ||
-       kboot_orm::sqlite_bind_int(st, 4, seg.stream_id) != kboot_orm::SQLITE_OK ||
-       kboot_orm::sqlite_bind_int(st, 5, seg.topic_id) != kboot_orm::SQLITE_OK ||
-       kboot_orm::sqlite_bind_int(st, 6, seg.partition_id) != kboot_orm::SQLITE_OK ||
-       kboot_orm::sqlite_bind_int(st, 7, seg.start_offset as i64) != kboot_orm::SQLITE_OK ||
-       kboot_orm::sqlite_step(st) != kboot_orm::SQLITE_DONE ||
-       kboot_orm::sqlite_changes(db.handle) != 1 { return false; }
-
-    using var totals = kboot_orm::db_stmt_using(db, """
+    let args: i64[7] = [
+        seg.size_bytes as i64, seg.messages_count as i64, seg.end_offset as i64,
+        seg.stream_id, seg.topic_id, seg.partition_id, seg.start_offset as i64,
+    ];
+    return metadata_store::update_one(db,
+        "UPDATE kmq_segments SET size_bytes=?, messages_count=?, end_offset=? WHERE stream_id=? AND topic_id=? AND partition_id=? AND start_offset=?", args[..]) &&
+        metadata_store::update_one(db, """
         UPDATE kmq_partitions
            SET (size_bytes, messages_count, current_offset, has_messages) =
                (SELECT SUM(size_bytes), SUM(messages_count),
@@ -559,14 +579,7 @@ fn save_recovered_head(db: const kboot_orm::Db&, seg: const stream_ctx::SegmentM
                        SUM(messages_count) > 0
                 FROM kmq_segments WHERE stream_id=?1 AND topic_id=?2 AND partition_id=?3)
          WHERE stream_id=?1 AND topic_id=?2 AND partition_id=?3
-        """);
-    let pt = totals.stmt;
-    return pt != 0 &&
-        kboot_orm::sqlite_bind_int(pt, 1, seg.stream_id) == kboot_orm::SQLITE_OK &&
-        kboot_orm::sqlite_bind_int(pt, 2, seg.topic_id) == kboot_orm::SQLITE_OK &&
-        kboot_orm::sqlite_bind_int(pt, 3, seg.partition_id) == kboot_orm::SQLITE_OK &&
-        kboot_orm::sqlite_step(pt) == kboot_orm::SQLITE_DONE &&
-        kboot_orm::sqlite_changes(db.handle) == 1;
+        """, args[3..6]);
 }
 
 // Startup is log-first. Never lower an acknowledged checkpoint or accept
@@ -602,9 +615,13 @@ fn cmd_recover_all_segments(db: const kboot_orm::Db&, data_dir: const u8[:],
     }
     for seg in segments {
         var vb: u64 = 0; var vm: u64 = 0; var lo: u64 = 0; var tr = false;
-        let err = segment_store::recover_segment_tail(data_dir, seg.stream_id, seg.topic_id, seg.partition_id,
-            seg.start_offset, enc, vb, vm, lo, tr, seg.size_bytes, seg.messages_count);
+        var producers: message_ctx::BatchHeader[>..] = [];
+        let err = segment_store::reconcile_segment(data_dir, seg.stream_id, seg.topic_id, seg.partition_id,
+            seg.start_offset, enc, seg.size_bytes, seg.messages_count, false, 0, vb, vm, lo, tr, producers);
         if kboot_ddd::is_err(err) { return -1; }
+        for record in producers {
+            if !metadata_store::record_producer(db, seg.stream_id, seg.topic_id, seg.partition_id, record) { return -1; }
+        }
         if tr { repaired += 1; }
         if tr || vb != seg.size_bytes || vm != seg.messages_count || lo != seg.end_offset {
             var head = seg;

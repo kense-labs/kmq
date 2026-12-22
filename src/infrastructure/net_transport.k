@@ -252,95 +252,72 @@ fn ci_eq(a: const u8[:], b: const u8[:]) -> bool {
 // Returns: 1 = parsed one request (consumed from buf), 0 = need more bytes, -1 = bad request, -2 = payload too large
 fn try_parse_http_request(buf: u8[>..]&, req: kboot_http::RequestSync&, want_close: bool&) -> i32 {
     want_close = false;
-    let hdr_end = find(buf[..], "\r\n\r\n");
-    if hdr_end < 0 {
-        return if buf.len > 65536 { -1 } else { 0 };
-    }
-    let hdr_block = buf[..hdr_end];
-    let first_nl = find(hdr_block, "\r\n");
-    let req_line = if first_nl < 0 { hdr_block } else { hdr_block[..first_nl] };
-    let sp1 = find(req_line, " ");
-    if sp1 <= 0 { return -1; }
-    let method = req_line[..sp1];
-    let rest1 = req_line[sp1 + 1..];
-    let sp2 = find(rest1, " ");
-    if sp2 <= 0 { return -1; }
-    let raw_target = rest1[..sp2];
-    let ver = trim(rest1[sp2 + 1..]);
-    if ver == "HTTP/1.0" { want_close = true; }
+    // Share RFC 9112 framing and chunk decoding with KBoot. The 16-slot
+    // head result contains offsets into this buffer and the transfer flags.
+    var head: i64[16] = [0; 16];
+    let parsed = kboot_http::http_parse_head_fast_raw(buf[..], head);
+    if parsed < 0 { return -1; }
+    if parsed == 0 { return if buf.len > 65536 { -1 } else { 0 }; }
+    let hdr_end = head[0];
+    let body_start = hdr_end + 4;
+    let method = buf[..head[1]];
+    let raw_target = buf[head[2]..head[3]];
+    if body_start > 65536 || method.len > 15 || raw_target.len > 1023 { return -1; }
+    let flags = head[7];
+    want_close = (flags & 4) != 0 || ((flags & 32) == 0 && (flags & 8) == 0);
+    let clen = head[8];
+    if clen > MAX_HTTP_BODY_BYTES { return -2; }
 
-    var clen: i64 = 0;
-    var has_clen = false;
-    var is_chunked = false;
     kboot_http::req_reset(req);
-    var hpos: i64 = if first_nl >= 0 { first_nl + 2 } else { hdr_end };
+    var hpos = head[6];
+    var has_auth = false;
     while hpos < hdr_end {
-        let rel_nl = find(hdr_block[hpos..], "\r\n");
-        let lend = if rel_nl < 0 { hdr_end } else { hpos + rel_nl };
-        let line = hdr_block[hpos..lend];
+        let nl = find(buf[hpos..hdr_end + 2], "\r\n");
+        if nl < 0 { return -1; }
+        let line = buf[hpos..hpos + nl];
         let col = find(line, ":");
         if col <= 0 { return -1; }
-        let k = trim(line[..col]);
+        let k = line[..col];
         let v = trim(line[col + 1..]);
-        if ci_eq(k, "content-length") {
-            let n, ok = parse_int(v, 10);
-            if !ok || n < 0 { return -1; }
-            if has_clen && n != clen { return -1; }
-            has_clen = true;
-            clen = n;
-        } else if ci_eq(k, "transfer-encoding") && kboot_http::find_fold(v, "chunked") >= 0 {
-            is_chunked = true;
-        } else if ci_eq(k, "connection") && ci_eq(v, "close") {
-            want_close = true;
+        if k.len > 63 || v.len > 511 { return -1; }
+        if ci_eq(k, "authorization") {
+            if has_auth { return -1; }
+            has_auth = true;
         }
         req.headers.push(kboot_http::HeaderKV {
             name: kboot_ddd::clip(k, 63),
             value: kboot_ddd::clip(v, 511),
         });
-        hpos = if rel_nl < 0 { hdr_end } else { lend + 2 };
+        hpos += nl + 2;
     }
-    if is_chunked && has_clen { return -1; }
-    if clen > MAX_HTTP_BODY_BYTES { return -2; }
-
-    let body_start = hdr_end + 4;
     var consumed: i64 = 0;
-    if !is_chunked {
+    if (flags & 2) == 0 {
         if buf.len - body_start < clen { return 0; }
         consumed = body_start + clen;
         if clen > 0 { req.body.append(buf[body_start..body_start + clen]); }
     } else {
-        var cp = body_start;
-        var done = false;
-        while cp < buf.len {
-            let nl = find(buf[cp..], "\r\n");
-            if nl < 0 { return 0; }
-            let sz, ok = parse_int(trim(buf[cp..cp + nl]), 16);
-            if !ok || sz < 0 { return -1; }
-            cp += nl + 2;
-            if sz == 0 {
-                if cp + 2 > buf.len { return 0; }
-                consumed = cp + 2;
-                done = true;
-                break;
-            }
-            if cp + sz + 2 > buf.len { return 0; }
-            req.body.append(buf[cp..cp + sz]);
-            cp += sz + 2;
-        }
-        if !done { return 0; }
+        var used: i64 = 0;
+        let rc = kboot_http::decode_chunked_status(buf[body_start..], MAX_HTTP_BODY_BYTES, req.body, used);
+        if rc == 0 && buf.len - body_start > 2 * MAX_HTTP_BODY_BYTES { return -2; }
+        if rc != 1 { return rc; }
+        consumed = body_start + used;
     }
 
+    req.http_version = kboot_ddd::clip(buf[head[4]..head[5]], 15);
     req.method = kboot_ddd::clip(method, 15);
     req.raw_target = kboot_ddd::clip(raw_target, 1023);
     let qm = find(raw_target, "?");
     let raw_path = if qm >= 0 { raw_target[..qm] } else { raw_target };
     if find(raw_path, "%") < 0 {
+        if raw_path.len > 511 { return -1; }
         req.path = kboot_ddd::clip(raw_path, 511);
     } else {
         var dp: u8[>..] = [];
         kboot_http::url_decode(raw_path, dp, false);
+        if dp.len > 511 { return -1; }
         req.path = kboot_ddd::clip(dp[..], 511);
     }
+    if qm >= 0 && raw_target.len - qm - 1 > 511 { return -1; }
     req.query = if qm >= 0 { kboot_ddd::clip(raw_target[qm + 1..], 511) } else { "" };
 
     let rem = buf.len - consumed;

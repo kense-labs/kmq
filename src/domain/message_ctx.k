@@ -306,7 +306,8 @@ fn build_canonical_batch(partition_id: u64, base_offset: u64, base_ts: u64,
 fn verify_and_decode_batch(batch_bytes: const u8[:], hdr_out: BatchHeader&,
                            msgs_out: MessageList&) -> kboot_ddd::DomainError {
     let hdr, ok = decode_batch_header(batch_bytes, 0);
-    if !ok || (hdr.batch_length as i64) != batch_bytes.len || hdr.message_count == 0 {
+    if !ok || hdr.batch_length != (batch_bytes.len as u64) || hdr.message_count == 0 ||
+       hdr.base_offset > (0x7fffffffffffffff as u64) - hdr.message_count {
         return identity_ctx::err_iggy(identity_ctx::ERR_INVALID_FORMAT, "malformed canonical batch");
     }
     let expected_batch_csum = compute_batch_checksum(batch_bytes);
@@ -314,10 +315,13 @@ fn verify_and_decode_batch(batch_bytes: const u8[:], hdr_out: BatchHeader&,
         return identity_ctx::err_iggy(identity_ctx::ERR_INVALID_MESSAGE_CHECKSUM, "batch checksum mismatch (bitrot detected)");
     }
     var pos: i64 = BATCH_HEADER_SIZE;
-    for _ in hdr.message_count as i64 {
+    for i in hdr.message_count as i64 {
         let mh, mok = decode_msg_header(batch_bytes, pos);
         if !mok {
             return identity_ctx::err_iggy(identity_ctx::ERR_INVALID_FORMAT, "truncated message frame header");
+        }
+        if mh.offset_delta != i || mh.timestamp_delta > 0xffffffffffffffff - hdr.base_timestamp {
+            return identity_ctx::err_iggy(identity_ctx::ERR_INVALID_FORMAT, "invalid message offset or timestamp delta");
         }
         let plen = mh.payload_length as i64;
         let hlen = mh.user_headers_length as i64;

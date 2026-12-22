@@ -132,11 +132,27 @@ fn test_topology_messaging_segment_roll_and_idempotent_dedup() {
     let strat_next = message_ctx::PollingStrategy { kind: message_ctx::POLL_NEXT, value: 0 };
     var pr = messaging_service::PollResult { .. };
     var out = message_ctx::MessageList { .. };
+    // A rejected commit must not report success or advance the cursor.
+    assert(!kboot_ddd::is_err(kboot_orm::db_exec(db,
+        "CREATE TRIGGER reject_offset BEFORE INSERT ON kmq_consumer_offsets BEGIN SELECT RAISE(ABORT,'offset'); END")));
+    assert(kboot_ddd::is_err(messaging_service::cmd_store_consumer_offset(db, c1, 0, 0, sid, tid, true, 0, 1, 2900)));
+    assert(kboot_ddd::is_err(messaging_service::qry_poll_messages(db, tmp[..], no_enc, c1, 0, 0, sid, tid, true, 0, strat_next, 2, true, 2900, pr, out)));
+    assert(out.metas.len == 0 && pr.count == 0);
+    assert(!kboot_ddd::is_err(kboot_orm::db_exec(db, "DROP TRIGGER reject_offset")));
     assert(!kboot_ddd::is_err(messaging_service::qry_poll_messages(db, tmp[..], no_enc, c1, 0, 0, sid, tid, true, 0, strat_next, 2, true, 3000, pr, out)));
     assert(out.metas.len == 2 && out.metas[0].offset == 0 && out.metas[1].offset == 1);
 
     assert(!kboot_ddd::is_err(messaging_service::qry_poll_messages(db, tmp[..], no_enc, c1, 0, 0, sid, tid, true, 0, strat_next, 2, true, 3100, pr, out)));
     assert(out.metas.len == 1 && out.metas[0].offset == 2 && message_ctx::msg_payload(out, 0) == "event-payload-seq-2");
+
+    assert(!kboot_ddd::is_err(kboot_orm::db_exec(db,
+        "CREATE TRIGGER reject_delete BEFORE DELETE ON kmq_consumer_offsets BEGIN SELECT RAISE(ABORT,'delete'); END")));
+    assert(kboot_ddd::is_err(messaging_service::cmd_delete_consumer_offset(db, c1, 0, sid, tid, true, 0)));
+    assert(!kboot_ddd::is_err(kboot_orm::db_exec(db, "DROP TRIGGER reject_delete")));
+    var found = false;
+    var offset = consumer_group_ctx::ConsumerOffsetInfo { .. };
+    assert(!kboot_ddd::is_err(messaging_service::qry_get_consumer_offset(db, c1, 0, sid, tid, true, 0, found, offset)));
+    assert(found && offset.stored_offset == 2);
 
     // Delete 10 segments -> MUST delete ONLY the 2 sealed segments and keep active segment intact!
     assert(!kboot_ddd::is_err(topology_service::cmd_delete_segments(db, tmp[..], sid, tid, 0, 10, 4000, corr)));
@@ -248,4 +264,47 @@ fn test_vsr_quorum_vote_persistence_and_cg_lag_metrics() {
     assert(system_service::cmd_vote_view(db, 1, 2, 5, 3000, lv));  // up-to-date candidate 2 GRANTED!
     assert(!system_service::cmd_vote_view(db, 1, 3, 6, 3000, lv)); // conflicting candidate 3 in same view 1 REJECTED!
     assert(system_service::cmd_vote_view(db, 2, 3, 6, 3000, lv));  // higher view 2 GRANTED!
+}
+
+fn test_vote_and_view_change_failures_are_atomic_across_reopens() {
+    var uid: u8[>..] = [];
+    kboot_ddd::uuid_v4(uid);
+    let tmp = str("/tmp/kmq-vote-", uid[..]);
+    assert(segment_store::mkdir_p(tmp[..]));
+    defer segment_store::rm_rf(tmp[..]);
+    let path = str(tmp[..], "/meta.db");
+    var view: u32 = 0;
+    {
+        var db, err = kboot_orm::db_open_sqlite(path[..]);
+        assert(!kboot_ddd::is_err(err));
+        defer kboot_orm::db_close(db);
+        assert(!kboot_ddd::is_err(schema::migrate_all(db)));
+        assert(!kboot_ddd::is_err(kboot_orm::db_exec(db,
+            "CREATE TRIGGER reject_vote BEFORE UPDATE OF voted_view ON kmq_meta_state BEGIN SELECT RAISE(ABORT,'vote'); END")));
+        assert(!system_service::cmd_vote_view(db, 1, 2, 0, 1000, view));
+        assert(!kboot_ddd::is_err(kboot_orm::db_exec(db, "DROP TRIGGER reject_vote")));
+        assert(system_service::cmd_vote_view(db, 1, 3, 0, 1000, view));
+    }
+    var db, err = kboot_orm::db_open_sqlite(path[..]);
+    assert(!kboot_ddd::is_err(err));
+    defer kboot_orm::db_close(db);
+    assert(!system_service::cmd_vote_view(db, 1, 2, 0, 1001, view));
+    assert(kboot_ddd::is_err(system_service::cmd_promote_local_node(db, 2, 1001, view)));
+    assert(!kboot_ddd::is_err(system_service::cmd_sync_view(db, 1, 2)));
+    assert(kboot_ddd::is_err(system_service::cmd_sync_view(db, 1, 3)));
+    assert(!kboot_ddd::is_err(kboot_orm::db_exec(db,
+        "CREATE TRIGGER reject_change BEFORE INSERT ON kmq_meta_changes BEGIN SELECT RAISE(ABORT,'publish'); END")));
+    assert(kboot_ddd::is_err(system_service::cmd_promote_local_node(db, 3, 1002, view)));
+    var state = cluster_ctx::VsrMetadataState { .. };
+    assert(system_service::qry_local_vsr_state(db, state));
+    assert(state.view == 1 && state.primary_node_id == 2 && state.op == 0);
+    var ops: cluster_ctx::ClusterOperationEntity[>..] = [];
+    system_service::qry_list_cluster_ops(db, ops);
+    assert(ops.len == 0);
+    assert(!kboot_ddd::is_err(kboot_orm::db_exec(db, "DROP TRIGGER reject_change")));
+    assert(!kboot_ddd::is_err(system_service::cmd_promote_local_node(db, 3, 1003, view)));
+    assert(view == 2 && system_service::qry_local_vsr_state(db, state));
+    assert(state.view == 2 && state.primary_node_id == 3 && state.op == 1);
+    system_service::qry_list_cluster_ops(db, ops);
+    assert(ops.len == 1);
 }

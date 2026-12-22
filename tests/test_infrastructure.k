@@ -7,6 +7,7 @@ import std;
 import os;
 import kboot_ddd;
 import kboot_orm;
+import kboot_http;
 import kmq from "..";
 import kmq.src.domain.identity_ctx;
 import kmq.src.domain.stream_ctx;
@@ -32,7 +33,7 @@ fn test_crypto_jwt_pat_and_encryption() {
 
     // PAT generation & hashing
     var pat_raw: u8[>..] = []; var pat_h: u8[>..] = [];
-    crypto_kmq::generate_pat_token(pat_raw, pat_h);
+    assert(crypto_kmq::generate_pat_token(pat_raw, pat_h));
     assert(starts_with(pat_raw[..], "iggy_pat_") && pat_h.len == 64);
     var pat_h2: u8[>..] = [];
     crypto_kmq::hash_pat_token(pat_raw[..], pat_h2);
@@ -104,6 +105,17 @@ fn test_segment_store_index_bitrot_encryption_and_crash_recovery() {
     // Simulate torn crash write at EOF (append 27 garbage bytes) -> recover_segment_tail truncates cleanly!
     var lp: u8[>..] = []; var ip: u8[>..] = [];
     segment_store::segment_paths(tmp[..], 1, 1, 0, 0, lp, ip);
+    var stale: u64 = 0;
+    assert(kboot_ddd::is_err(segment_store::append_batch(tmp[..], 1, 1, 0, 0, 0, 2, 2000, b2[..], no_enc, true, stale)));
+    assert(stale == 0 && stat_size(lp[..], false) == (pos as i64) && stat_size(ip[..], false) == 48);
+    assert(kboot_ddd::is_err(segment_store::read_segment_messages(tmp[..], 1, 1, 0, 0, 2, false, 0, 10, no_enc, out, pos + 1)));
+    assert(kboot_ddd::is_err(segment_store::read_segment_messages(tmp[..], 1, 1, 0, 99, 2, false, 0, 10, no_enc, out)));
+    // A valid file position for the wrong batch must not skip data.
+    var index: u8[>..] = [];
+    assert(read_file(ip[..], index));
+    message_ctx::write_u64le_at(index[..], 24, 1);
+    assert(write_file_atomic(ip[..], index[..]));
+    assert(kboot_ddd::is_err(segment_store::read_segment_messages(tmp[..], 1, 1, 0, 0, 1, false, 0, 10, no_enc, out)));
     assert(append_file(lp[..], "TORN_PARTIAL_WRITE_GARBAGE!"));
     var vbytes: u64 = 0; var vmsgs: u64 = 0; var loff: u64 = 0; var trunc = false;
     assert(!kboot_ddd::is_err(segment_store::recover_segment_tail(tmp[..], 1, 1, 0, 0, no_enc, vbytes, vmsgs, loff, trunc)));
@@ -369,4 +381,34 @@ fn test_checkpoint_retries_pending_writes_and_rolls_back_failed_rolls() {
     assert(hot_engine::flush_all(db));
     assert(hot_engine::slot_next_base_offset(slot) == 3);
     assert(kboot_ddd::is_err(hot_engine::append_placed_batch(db, tmp[..], slot, 2, 1, 1000, batch[..], no_enc, written)));
+}
+
+fn test_http_framing_rejects_incomplete_or_ambiguous_input() {
+    var req = kboot_http::RequestSync { .. };
+    var close = false;
+    var buf: u8[>..] = [];
+    let chunked = "POST /users/login HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n";
+    buf.append(chunked);
+    buf.append("2\r\n{}\r\n0\r\n");
+    assert(net_transport::try_parse_http_request(buf, req, close) == 0);
+    assert(req.body.len == 0);
+    buf.append("\r\nGET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    assert(net_transport::try_parse_http_request(buf, req, close) == 1);
+    assert(req.body[..] == "{}" && req.path[..] == "/users/login" && !close);
+    assert(net_transport::try_parse_http_request(buf, req, close) == 1);
+    assert(req.path[..] == "/ping" && close && buf.len == 0);
+    buf.append(chunked);
+    buf.append("4000001\r\n");
+    assert(net_transport::try_parse_http_request(buf, req, close) == -2);
+    buf.clear();
+    buf.append("POST /users/login HTTP/1.1\r\nHost: localhost\r\nContent-Length: 67108865\r\n\r\n");
+    assert(net_transport::try_parse_http_request(buf, req, close) == -2);
+    buf.clear();
+    buf.append("GET /streams HTTP/1.1\r\nHost: localhost\r\nAuthorization: one\r\nAuthorization: two\r\n\r\n");
+    assert(net_transport::try_parse_http_request(buf, req, close) == -1);
+    buf.clear();
+    buf.append("GET /ping HTTP/1.1\r\nHost: localhost\r\nUser-Agent: ");
+    for _ in 512 { buf.push('x'); }
+    buf.append("\r\n\r\n");
+    assert(net_transport::try_parse_http_request(buf, req, close) == -1);
 }

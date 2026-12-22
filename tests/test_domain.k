@@ -141,6 +141,21 @@ fn test_canonical_batch_checksums_and_idempotent_producer() {
     assert(dec.metas.len == 2 && dec.metas[0].offset == 100 && message_ctx::msg_payload(dec, 0) == "hello kmq");
     assert(dec.metas[1].offset == 101 && message_ctx::msg_payload(dec, 1) == "second message" && message_ctx::msg_headers(dec, 1) == "hdr-bytes");
 
+    // The header and frame checksums alone do not guarantee valid offsets.
+    var malformed: u8[>..] = [];
+    malformed.append(batch[..]);
+    message_ctx::write_u64le_at(malformed[..], 8, 0x7fffffffffffffff);
+    message_ctx::write_u64le_at(malformed[..], 40, message_ctx::compute_batch_checksum(malformed[..]));
+    assert(kboot_ddd::is_err(message_ctx::verify_and_decode_batch(malformed[..], hdr, dec)));
+    malformed.clear();
+    malformed.append(batch[..]);
+    let at = message_ctx::BATCH_HEADER_SIZE;
+    message_ctx::write_u32le_at(malformed[..], at + 24, 1);
+    let sum = stream_ctx::xxhash3_64(malformed[at + 8..at + message_ctx::BATCH_MSG_HEADER_SIZE + 9]);
+    message_ctx::write_u64le_at(malformed[..], at, sum);
+    message_ctx::write_u64le_at(malformed[..], 40, message_ctx::compute_batch_checksum(malformed[..]));
+    assert(kboot_ddd::is_err(message_ctx::verify_and_decode_batch(malformed[..], hdr, dec)));
+
     // Flip 1 bit in payload -> MUST detect bitrot!
     batch[batch.len - 1] ^= 0x01;
     var dec2 = message_ctx::MessageList { .. };
@@ -257,10 +272,23 @@ fn test_cluster_replication_and_view_invariants() {
 
     // Peer spec parser
     var cfg = cluster_ctx::ClusterRuntimeConfig { .. };
-    cluster_ctx::parse_peers_spec("2=127.0.0.1:8091,3=127.0.0.1:8092", cfg);
+    assert(cluster_ctx::parse_peers_spec("2=127.0.0.1:8091,3=127.0.0.1:8092", cfg));
     assert(cfg.peer_count == 2);
     assert(cfg.peers[0].node_id == 2 && cfg.peers[0].tcp_port == 8091 && cfg.peers[0].host[..] == "127.0.0.1");
     assert(cfg.peers[1].node_id == 3 && cfg.peers[1].tcp_port == 8092);
+
+    assert(!cluster_ctx::parse_peers_spec("2=h:1,2=h:2", cfg));
+    assert(!cluster_ctx::parse_peers_spec("2=h:1,3=h:1", cfg));
+    assert(!cluster_ctx::parse_peers_spec("1=h:1", cfg));
+    assert(!cluster_ctx::parse_peers_spec("128=h:1", cfg));
+    assert(!cluster_ctx::parse_peers_spec("127=h:0", cfg));
+    assert(!cluster_ctx::parse_peers_spec("h:65536", cfg));
+    assert(!cluster_ctx::parse_peers_spec("h:1,", cfg));
+    assert(!cluster_ctx::parse_peers_spec("h:1,malformed", cfg));
+    assert(!cluster_ctx::parse_peers_spec("h:1,h:2,h:3,h:4,h:5,h:6,h:7,h:8,h:9", cfg));
+    assert(cfg.peer_count == 2 && cfg.peers[0].tcp_port == 8091 && cfg.peers[1].tcp_port == 8092);
+    assert(cluster_ctx::parse_peers_spec("127=h:65535", cfg));
+    assert(cfg.peer_count == 1 && cfg.peers[0].node_id == 127 && cfg.peers[0].tcp_port == 65535);
 
     // Auto-election deterministic lowest-ID priority guard
     assert(!cluster_ctx::should_trigger_auto_election(cluster_ctx::NODE_ROLE_FOLLOWER, 2, 2, 2, 3, 2, 2)); // below threshold
