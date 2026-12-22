@@ -5,7 +5,13 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
 export PATH="/opt/homebrew/opt/openjdk/bin:$PATH"
-export TLA2TOOLS_JAR="${TLA2TOOLS_JAR:-$ROOT/../kact/build/tla2tools.jar}"
+jar="${TLA2TOOLS_JAR:-$ROOT/../kact/build/tla2tools.jar}"
+if [[ ! -f "$jar" ]]; then
+    echo "Set TLA2TOOLS_JAR to an existing TLC jar" >&2
+    exit 2
+fi
+# Both local and CI runners execute TLC in fresh temporary directories.
+export TLA2TOOLS_JAR="$(cd "$(dirname "$jar")" && pwd)/$(basename "$jar")"
 SCRIPTS="${DMOKA_TLA_SCRIPTS:-$HOME/.gemini/config/plugins/dmoka-skills/skills/model-check-design/scripts}"
 BASE_REF="${BASE_REF:-6eb8862d083b}"
 RUNNER="${1:-local}"
