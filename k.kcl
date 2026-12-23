@@ -12,7 +12,7 @@ dependencies {
     kboot_http = { git = "kense-labs/kboot-http" ref = "main" }
     kboot_orm = { git = "kense-labs/kboot-orm" ref = "main" }
     kcli = { git = "kense-labs/kcli" ref = "main" }
-    crypto_tls = { git = "kense-labs/k-crypto-tls" ref = "main" }
+    crypto_tls = { git = "kense-labs/k-crypto-tls" ref = "d68f35e29fcee0232d19b2f8fde0f04f1845bff5" }
 }
 
 dev_dependencies {
